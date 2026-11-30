@@ -223,4 +223,30 @@ fn eviction_is_not_journalled_and_a_replay_ends_with_the_same_stored_state() {
     assert_eq!(b["Box:7"]["props"]["text"], json!("changed"));
 }
 
+#[test]
+fn unload_many_drops_cached_lazy_entries_and_stays_fast_with_many_loaded_deps() {
+    use cliffvm::fields::Fields;
+    use cliffvm::vm::Core;
+    let mut f = Fields::goalgraph();
+    f.set_pack("p1", "PACK p1 1\nBox.double getter: this.n * 2\nBox.solo lazy cached getter: this.n * 7\n").unwrap();
+    f.set_pack("p2", "PACK p2 1\nIMPORT p1 1\nBox.double getter: this.n * 3\n").unwrap();
+    let mut c = Core::new();
+    c.set_lazy(f.lazy_handle());
+    for i in 0..6000 {
+        c.load(format!("Box:{i}"), "Box".into(), props(json!({"n": i})), None, 0.0);
+    }
+    let mut seq = 0;
+    f.rebuild(&mut c, 1.0, &mut seq);
+    for i in 0..200 {
+        let _ = c.eval_traced(&format!("${{'Box:{i}'}}['solo']"), &[], &[], None, "test");
+    }
+    assert_eq!(f.lazy_handle().cache.lock().unwrap().len(), 200, "all 200 cached lazy values are kept");
+    let batch: Vec<String> = (0..200).map(|i| format!("Box:{i}")).collect();
+    let t0 = std::time::Instant::now();
+    f.unload_many(&mut c, &batch);
+    let ms = t0.elapsed().as_millis();
+    assert_eq!(f.lazy_handle().cache.lock().unwrap().len(), 0, "unloaded entities take their cached lazy values with them");
+    assert!(ms < 100, "unload_many of 200 out of 6000 must stay O(batch), took {ms} ms");
+}
+
 

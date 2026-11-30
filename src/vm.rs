@@ -88,6 +88,12 @@ impl LazyCache {
         let ks: Vec<(String, String)> = self.entries.keys().filter(|k| k.0 == eid).cloned().collect();
         for k in ks { self.drop_key(&k); }
     }
+    /// Many entities left the engine (`unload_many`): drop what they kept in one pass over `entries`.
+    pub fn forget_entities(&mut self, eids: &std::collections::HashSet<&str>) {
+        if self.entries.is_empty() || eids.is_empty() { return; }
+        let ks: Vec<(String, String)> = self.entries.keys().filter(|k| eids.contains(k.0.as_str())).cloned().collect();
+        for k in ks { self.drop_key(&k); }
+    }
     pub fn clear(&mut self) { self.entries.clear(); self.subs.clear(); }
 }
 pub type MembersMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Vec<String>, Vec<(String, String)>)>>>;

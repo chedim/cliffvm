@@ -420,7 +420,7 @@ pub struct Fields {
     pub getters: Vec<Getter>,
     glevel: Vec<usize>,
     deps: crate::fastmap::Map<(String, String), std::collections::BTreeSet<(String, usize)>>,
-    reads: crate::fastmap::Map<(String, usize), Vec<(String, String)>>,
+    reads: crate::fastmap::Map<String, crate::fastmap::Map<usize, Vec<(String, String)>>>,
     /// AN EVICTED ENTITY STAYS SUBSCRIBED: when the memory policy unloads an entity, what its getters read is remembered here (what is read -> the sleeping readers). A change of it wakes them (`woken`), so a change travels through a chain of evicted entities.
     sleeping: std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
     sleep_keys: std::collections::HashMap<String, Vec<(String, String)>>,
@@ -455,8 +455,8 @@ pub struct Fields {
     /// entities that arrived (restored, loaded) holding a `failed`: its entries are checked against the getters at the next run
     recon: std::collections::BTreeSet<String>,
     in_run: bool,
-    /// LAYERS: (eid, prop) -> the pack whose arm supplied a layered getter's value
-    layer_of: std::collections::HashMap<(String, String), String>,
+    /// LAYERS: eid -> prop -> the pack whose arm supplied a layered getter's value
+    layer_of: crate::fastmap::Map<String, crate::fastmap::Map<String, String>>,
     /// the target (eid, prop) -> the (pack, setter) that wrote it FIRST this round: a stacked setter of another pack skips its write to it
     claimed: std::collections::HashMap<(String, String), (String, String, String, String)>,   // (target, prop) -> (pack, setter, the trigger's entity, the trigger's property): who wrote it first, and for which write
     /// skipped writes (eid, prop, pack, setter) -> the pack that overrode it, as `why_layer` tells
@@ -875,7 +875,10 @@ impl Fields {
         }
         for set in self.deps.values_mut() { *set = std::mem::take(set).into_iter().filter_map(|(e, gi)| map.get(&gi).map(|n| (e, *n))).collect(); }
         self.deps.retain(|_, s| !s.is_empty());
-        self.reads = std::mem::take(&mut self.reads).into_iter().filter_map(|((e, gi), v)| map.get(&gi).map(|n| ((e, *n), v))).collect();
+        self.reads = std::mem::take(&mut self.reads).into_iter().filter_map(|(e, m)| {
+            let nm: crate::fastmap::Map<usize, Vec<(String, String)>> = m.into_iter().filter_map(|(gi, v)| map.get(&gi).map(|n| (*n, v))).collect();
+            (!nm.is_empty()).then_some((e, nm))
+        }).collect();
         self.dirty = std::mem::take(&mut self.dirty).into_iter().filter_map(|(_, e, gi)| map.get(&gi).map(|n| (glevel[*n], e, *n))).collect();
         self.glevel = glevel;
         self.getters = gs;
@@ -1271,7 +1274,10 @@ impl Fields {
         let Evaluated { r, reads, nil, locals, layer, nested, reads_clock } = ev;
         if self.getter_threads > 1 { self.commit_log.push((eid.to_string(), g.prop.clone())); }   // a getter's own cell is written by its commit even when its value did not change (a null's reason): a read of it is stale
         let key2 = (eid.to_string(), g.prop.clone());
-        match layer { Some(p) => { self.layer_of.insert(key2.clone(), p); } None => { self.layer_of.remove(&key2); } }
+        match layer {
+            Some(p) => { self.layer_of.entry(eid.to_string()).or_default().insert(g.prop.clone(), p); }
+            None => { if let Some(m) = self.layer_of.get_mut(eid) { m.remove(&g.prop); if m.is_empty() { self.layer_of.remove(eid); } } }
+        }
         if locals.is_empty() { core.locals.remove(&key2); } else {
             core.locals.insert(key2.clone(), locals.iter().map(|(k, v)| (k.clone(), match v {
                 crate::expr::V::Nil(why) => J::String(format!("null ({why})")),
@@ -1279,12 +1285,21 @@ impl Fields {
                 v => crate::expr::to_json(v).unwrap_or(J::Null),
             })).collect());
         }
-        if let Some(old) = self.reads.remove(&key) { for k in old { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); } } }
+        if let Some(old) = self.reads.get_mut(eid).and_then(|m| m.remove(&gi)) {
+            for k in old {
+                if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; }
+                if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); if s.is_empty() { self.deps.remove(&k); } }
+            }
+        }
         let mut ins: Vec<(String, String)> = reads.into_iter().filter(|(e, p)| !(e == eid && *p == g.prop)).collect();
         if reads_clock { ins.push((CLOCK.into(), String::new())); }
         ins.sort(); ins.dedup();
         for k in &ins { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } self.deps.entry(k.clone()).or_default().insert(key.clone()); }
-        self.reads.insert(key, ins);
+        if ins.is_empty() {
+            if let Some(m) = self.reads.get_mut(eid) { if m.is_empty() { self.reads.remove(eid); } }
+        } else {
+            self.reads.entry(eid.to_string()).or_default().insert(gi, ins);
+        }
         match r {
             Ok(v) => {
                 let mut fail: Option<crate::expr::Reason> = None;
@@ -1323,7 +1338,7 @@ impl Fields {
             out.push(node);
             let Some(r) = reason else { break };
             // the input that is itself a null getter with the same reason is where this one came from
-            let next = self.reads.get(&(cur.0.clone(), gi.unwrap())).and_then(|ins| ins.iter().find(|k| {
+            let next = self.reads.get(&cur.0).and_then(|m| m.get(&gi.unwrap())).and_then(|ins| ins.iter().find(|k| {
                 core.reason_of(k).as_ref() == Some(&r) && core.docs.get(&k.0).map(|e| e.props.get(&k.1).map(|v| v.is_null()).unwrap_or(true)).unwrap_or(false)
             }).cloned());
             match next { Some(n) => cur = n, None => break }
@@ -1335,7 +1350,7 @@ impl Fields {
     pub fn why_layer(&self, core: &Core, eid: &str, prop: &str) -> Vec<String> {
         let mut out = vec![];
         if core.docs.get(eid).map_or(false, |e| e.props.contains_key(prop)) {
-            if let Some(p) = self.layer_of.get(&(eid.to_string(), prop.to_string())) { out.push(format!("layer: {p}")); }
+            if let Some(p) = self.layer_of.get(eid).and_then(|m| m.get(prop)) { out.push(format!("layer: {p}")); }
             else if let Some(gi) = self.getters_of(core, eid).into_iter().find(|&i| self.getters[i].prop == prop) {
                 if !self.getters[gi].pack.is_empty() { out.push(format!("layer: {}", self.getters[gi].pack)); }
             }
@@ -1726,12 +1741,14 @@ impl Fields {
         // what its getters read is forgotten with it: a reload under another class must not run the old class's getters
         // `deps[k]` holds a reader exactly when `reads[reader]` holds `k`: the reader's own record names the sets to leave, so no pass over all of `deps`
         for name in &names {
-            for gi in 0..self.getters.len() {
-                let key = (name.to_string(), gi);
-                let Some(ks) = self.reads.remove(&key) else { continue };
-                for k in ks {
-                    if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; }
-                    if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); }
+            self.layer_of.remove(*name);
+            if let Some(gs) = self.reads.remove(*name) {
+                for (gi, ks) in gs {
+                    let key = ((*name).to_string(), gi);
+                    for k in ks {
+                        if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; }
+                        if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); if s.is_empty() { self.deps.remove(&k); } }
+                    }
                 }
             }
         }
@@ -1749,16 +1766,21 @@ impl Fields {
         self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_entity(eid);
         self.known.remove(eid);
         self.dirty.retain(|(_, e, _)| e != eid);
-        self.reads.retain(|(e, _), _| e != eid);
-        for set in self.deps.values_mut() { set.retain(|(e, _)| e != eid); }
-        self.link.dirty = true;
-        self.layer_of.retain(|(e, _), _| e != eid);
+        if let Some(gs) = self.reads.remove(eid) {
+            for (gi, ks) in gs {
+                let key = (eid.to_string(), gi);
+                for k in ks {
+                    if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; }
+                    if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); if s.is_empty() { self.deps.remove(&k); } }
+                }
+            }
+        }
+        self.layer_of.remove(eid);
         true
     }
 
-    /// Unload many entities with ONE pass over each bookkeeping table (the same forgetting as `unload`, per entity). `unload` retains over the whole of `dirty`, `reads`, `deps`
-    /// and `layer_of` for each entity: a batch of N costs N passes (measured 2026-11-14 on a history import that unloads ~100 entities a page: the retains were the top of the
-    /// profile and a page took seconds). Here the passes are one, whatever N.
+    /// Unload many entities with O(evicted) bookkeeping updates (`reads` and `layer_of` indexed by entity, `deps` updated directly from `reads`,
+    /// `lazy.cache` dropped in one pass): no full scans of `deps`, `reads`, `dirty` or `layer_of` per batch.
     pub fn unload_many(&mut self, core: &mut Core, eids: &[String]) {
         // an entity whose getters are still waiting to be computed does not leave yet: it has read nothing, so nothing could keep it subscribed (it leaves in a later pass, once it has computed)
         let pending: std::collections::HashSet<&str> = self.dirty.iter().map(|(_, e, _)| e.as_str()).collect();
@@ -1767,17 +1789,31 @@ impl Fields {
         // an evicted reader stays subscribed to what its getters read: a change of an input wakes the reader; the value of a getter that has a setter is remembered, and it fires only if its value changed while the entity was away
         let leaving: std::collections::HashSet<&str> = eids.iter().filter(|e| core.docs.contains_key(e.as_str())).map(|e| e.as_str()).collect();
         let setter_props: std::collections::HashSet<&str> = self.setters.iter().map(|st| st.prop.as_str()).collect();
-        let keep: Vec<(String, String, Vec<(String, String)>, Option<J>)> = self.reads.iter()
-            .filter(|((e, _), _)| leaving.contains(e.as_str()))
-            .map(|((e, gi), keys)| {
-                let p = self.getters[*gi].prop.clone();
-                // the value is remembered only for a getter that has a setter (it decides whether the setter fires when the entity is back)
+        let mut keep: Vec<(String, String, Vec<(String, String)>, Option<J>)> = Vec::new();
+        for &e in &leaving {
+            let Some(gs) = self.reads.get(e) else { continue };
+            for (&gi, keys) in gs {
+                let p = self.getters[gi].prop.clone();
                 let v = if setter_props.contains(p.as_str()) { Some(core.docs.get(e).and_then(|d| d.props.get(&p)).cloned().unwrap_or(J::Null)) } else { None };
-                (e.clone(), p, keys.clone(), v)
-            }).collect();
+                keep.push((e.to_string(), p, keys.clone(), v));
+            }
+        }
         let gone: std::collections::HashSet<&str> = eids.iter().filter(|e| core.unload(e)).map(|e| e.as_str()).collect();
         if gone.is_empty() { return; }
-        for e in &gone { self.known.remove(*e); }
+        self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_entities(&gone);
+        for e in &gone {
+            self.known.remove(*e);
+            self.layer_of.remove(*e);
+            if let Some(gs) = self.reads.remove(*e) {
+                for (gi, ks) in gs {
+                    let key = ((*e).to_string(), gi);
+                    for k in ks {
+                        if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; }
+                        if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); if s.is_empty() { self.deps.remove(&k); } }
+                    }
+                }
+            }
+        }
         for (e, p, keys, v) in keep {
             if !gone.contains(e.as_str()) { continue; }
             if let Some(v) = v { self.sleep_old.insert((e.clone(), p), v); }
@@ -1787,11 +1823,6 @@ impl Fields {
                 if !sk.contains(&k) { sk.push(k); }
             }
         }
-        self.dirty.retain(|(_, e, _)| !gone.contains(e.as_str()));
-        self.reads.retain(|(e, _), _| !gone.contains(e.as_str()));
-        for set in self.deps.values_mut() { set.retain(|(e, _)| !gone.contains(e.as_str())); }
-        self.link.dirty = true;
-        self.layer_of.retain(|(e, _), _| !gone.contains(e.as_str()));
     }
 
     // ---- the graph link (docs/graph-link.md, "Slice 2: engine interface"; link.rs) ---------------------------------------------------------------------
@@ -2494,10 +2525,10 @@ impl Fields {
         v.push(("fields.out".into(), self.out.len() as u64, self.out.iter().map(jsize).sum()));
         v.push(("fields.calls+method_calls".into(), (self.calls.len() + self.method_calls.len()) as u64, self.calls.iter().chain(self.method_calls.iter()).map(jsize).sum()));
         v.push(("fields.deps".into(), self.deps.len() as u64, self.deps.iter().map(|((a, b), s)| (a.len() + b.len() + 64) as u64 + s.iter().map(|(e, _)| e.len() as u64 + 40).sum::<u64>()).sum()));
-        v.push(("fields.reads".into(), self.reads.len() as u64, self.reads.iter().map(|((e, _), l)| e.len() as u64 + 64 + l.iter().map(|(a, b)| (a.len() + b.len() + 48) as u64).sum::<u64>()).sum()));
+        v.push(("fields.reads".into(), self.reads.values().map(|m| m.len() as u64).sum(), self.reads.iter().map(|(e, m)| e.len() as u64 + 64 + m.values().map(|l| 48 + l.iter().map(|(a, b)| (a.len() + b.len() + 48) as u64).sum::<u64>()).sum::<u64>()).sum()));
         v.push(("fields.dirty".into(), self.dirty.len() as u64, self.dirty.iter().map(|(_, e, _)| e.len() as u64 + 48).sum()));
         v.push(("fields.known".into(), self.known.len() as u64, self.known.iter().map(|e| e.len() as u64 + 40).sum()));
-        v.push(("fields.layer_of".into(), self.layer_of.len() as u64, 0));
+        v.push(("fields.layer_of".into(), self.layer_of.values().map(|m| m.len() as u64).sum(), 0));
         v.push(("fields.visited+claimed".into(), (self.visited.len() + self.claimed.len()) as u64, 0));
         v.push(("fields.accepted".into(), self.accepted.len() as u64, self.accepted.values().map(jsize).sum()));
         v.push(("fields.refusals".into(), self.refusals.len() as u64, self.refusals.iter().map(jsize).sum()));
