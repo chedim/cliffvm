@@ -45,6 +45,8 @@ enum State { Pending, Done(Result<Vec<J>, String>) }
 /// the number of Command / File / Fetch effects that run at once (operator-approved 2026-11-13; the boot fact `effect_workers` changes it)
 pub const DEFAULT_EFFECT_WORKERS: usize = 4;
 
+type EffectJob = (String, String, Box<dyn FnOnce(&Arc<(Mutex<Shared>, Condvar)>, &str) -> J + Send>);
+
 #[derive(Default)]
 pub struct Shared {
     results: HashMap<String, State>,
@@ -67,6 +69,8 @@ pub struct Shared {
     /// the cap on the effect workers of the slow drivers (Command, File, Fetch): the boot fact `effect_workers` (0 = the default, 4), and how many run now
     workers_cap: usize,
     workers_active: usize,
+    effect_queue: std::collections::VecDeque<EffectJob>,
+    effect_workers_spawned: usize,
     /// the boot fact `command_timeout_s` (0 = the default, drivers::DEFAULT_COMMAND_TIMEOUT_S): the limit of a Command run that states no `timeout_s`
     command_timeout_s: f64,
     /// the HTTP door (http.rs): requests that arrived (taken by the engine's next round as entities), the connections held
@@ -314,25 +318,14 @@ impl Store {
         }).expect("a thread for an effect");
     }
 
-    /// An effect of a SLOW driver (Command, File, Fetch): the same as `effect`, but its job starts only when fewer than the cap of such jobs are
-    /// running (the boot fact `effect_workers`, default 4): the thread waits for a slot. A held door request or an open stream is no worker.
+    /// An effect of a SLOW driver (Command, File, Fetch): queued in memory and run by at most `workers_cap` (boot fact `effect_workers`, default 4) worker threads,
+    /// so a burst of effects never spawns thousands of parked OS threads. A held door request or an open stream is no worker.
     pub fn effect_limited(&self, eid: &str, verb: &str, job: Box<dyn FnOnce(&Arc<(Mutex<Shared>, Condvar)>, &str) -> J + Send>) {
-        { let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()); g.effects_running += 1; *g.in_flight.entry(eid.to_string()).or_insert(0) += 1; }
-        let (sh, eid, verb) = (self.sh.clone(), eid.to_string(), verb.to_string());
-        std::thread::Builder::new().name("membrane-effect".into()).spawn(move || {
-            {
-                let mut g = sh.0.lock().unwrap_or_else(|e| e.into_inner());
-                while g.workers_active >= (if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap }) { g = sh.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
-                g.workers_active += 1;
-            }
-            let rec = job(&sh, &eid);
-            let mut g = sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            g.workers_active -= 1;
-            g.effects_running -= 1;
-            g.receipts.push((eid, verb, rec));
-            g.done += 1;
-            sh.1.notify_all();
-        }).expect("a thread for an effect");
+        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.effects_running += 1;
+        *g.in_flight.entry(eid.to_string()).or_insert(0) += 1;
+        g.effect_queue.push_back((eid.to_string(), verb.to_string(), job));
+        spawn_effect_workers(&self.sh, &mut g);
     }
 
     /// The Cron driver's timer: wake `eid` at epoch second `at`, once. A second `arm` for the same entity REPLACES the first (a write of a schedule re-arms);
@@ -385,7 +378,12 @@ impl Store {
     pub fn command_timeout(&self) -> f64 { let t = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).command_timeout_s; if t > 0.0 { t } else { crate::drivers::DEFAULT_COMMAND_TIMEOUT_S } }
 
     /// The cap on the slow drivers' workers (the boot fact `effect_workers`).
-    pub fn set_effect_workers(&self, n: usize) { let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()); g.workers_cap = n; g.done += 0; self.sh.1.notify_all(); }
+    pub fn set_effect_workers(&self, n: usize) {
+        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.workers_cap = n;
+        spawn_effect_workers(&self.sh, &mut g);
+        self.sh.1.notify_all();
+    }
 
     /// Drop the kept answers of every asker whose name starts with `prefix` (a banner build starts fresh); a job
     /// still running finishes and its answer is dropped.
@@ -547,5 +545,87 @@ pub(crate) fn child_slot(sh: &Arc<(Mutex<Shared>, Condvar)>, eid: &str) -> Arc<M
 }
 pub(crate) fn child_done(sh: &Arc<(Mutex<Shared>, Condvar)>, eid: &str) {
     sh.0.lock().unwrap_or_else(|e| e.into_inner()).children.remove(eid);
+}
+
+fn spawn_effect_workers(sh: &Arc<(Mutex<Shared>, Condvar)>, g: &mut Shared) {
+    let cap = if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap };
+    let want = cap.min(g.workers_active + g.effect_queue.len());
+    while g.effect_workers_spawned < want {
+        g.effect_workers_spawned += 1;
+        let sh2 = sh.clone();
+        if let Err(e) = std::thread::Builder::new().name("membrane-effect".into()).spawn(move || {
+            loop {
+                let item = {
+                    let mut g = sh2.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let cap = if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap };
+                    if g.workers_active >= cap {
+                        g.effect_workers_spawned -= 1;
+                        break;
+                    }
+                    match g.effect_queue.pop_front() {
+                        Some(it) => { g.workers_active += 1; it }
+                        None => { g.effect_workers_spawned -= 1; break; }
+                    }
+                };
+                let (eid, verb, job) = item;
+                let rec = job(&sh2, &eid);
+                let mut g = sh2.0.lock().unwrap_or_else(|e| e.into_inner());
+                g.workers_active -= 1;
+                g.effects_running -= 1;
+                g.receipts.push((eid, verb, rec));
+                g.done += 1;
+                sh2.1.notify_all();
+            }
+        }) {
+            g.effect_workers_spawned -= 1;
+            if g.effect_workers_spawned == 0 { panic!("a thread for an effect: {e}"); }
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn effect_limited_reuses_bounded_worker_threads_instead_of_spawning_per_job() {
+        let dir = std::env::temp_dir();
+        let st = Store::io_only(dir.to_str().unwrap());
+        st.set_effect_workers(2);
+
+        let n = 200usize;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let tids = Arc::new(Mutex::new(HashSet::new()));
+
+        for i in 0..n {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let tids = tids.clone();
+            st.effect_limited(&format!("Fetch:t:{i}"), "request", Box::new(move |_, _| {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                tids.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(1));
+                active.fetch_sub(1, Ordering::SeqCst);
+                serde_json::json!({"ok": true})
+            }));
+        }
+
+        let mut got = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while got < n && std::time::Instant::now() < deadline {
+            let r = st.take_receipts();
+            got += r.len();
+            if got < n { std::thread::sleep(Duration::from_millis(5)); }
+        }
+        assert_eq!(got, n, "all queued receipts must land");
+        assert!(max_active.load(Ordering::SeqCst) <= 2, "must respect workers_cap=2");
+        let thread_count = tids.lock().unwrap().len();
+        assert!(thread_count <= 2, "must not spawn a thread per queued effect (saw {thread_count} threads for {n} jobs)");
+    }
 }
 
