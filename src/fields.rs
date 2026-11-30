@@ -29,9 +29,47 @@ pub struct OnSet {
     pub els: Vec<(String, Vec<(String, String, String)>)>,
     /// the pack it came from ("" for one built outside a pack: no class checks)
     pub pack: String,
+    /// the setter of the same class, property and name in the layer BELOW, which a line `super` runs (its own `below` is the next one down)
+    pub below: Option<Box<OnSet>>,
 }
 
 /// The names a setter's expressions use for the entity written: `this`, and `x` for scripts written before the rename.
+/// One arm of a getter: its pack, its WHEN, its expression, the rank of its class on the entity (0 = nearest) and the property it gives.
+#[derive(Clone)]
+struct Arm { pack: String, when: Option<String>, expr: String, rank: usize, prop: String }
+
+/// The names read as `super.<name>` in an expression text (each once, in order of first use). `super` must stand alone (not the tail of a longer word).
+fn super_names(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let (mut v, mut i) = (vec![], 0);
+    while let Some(k) = text[i..].find("super.") {
+        let at = i + k;
+        let alone = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'.');
+        let st = at + 6;
+        let en = st + text[st..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+        if alone && en > st { let n = text[st..en].to_string(); if !v.contains(&n) { v.push(n); } }
+        i = en.max(at + 1);
+    }
+    v
+}
+fn has_super(text: &str) -> bool { !super_names(text).is_empty() }
+/// `super.<name>` replaced by `local` (only where `super` stands alone and the name ends there).
+fn replace_super(text: &str, name: &str, local: &str) -> String {
+    let pat = format!("super.{name}");
+    let b = text.as_bytes();
+    let (mut out, mut i) = (String::new(), 0);
+    while let Some(k) = text[i..].find(&pat) {
+        let at = i + k; let end = at + pat.len();
+        let alone = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'.');
+        let ends = end >= b.len() || !(b[end].is_ascii_alphanumeric() || b[end] == b'_');
+        out.push_str(&text[i..at]);
+        if alone && ends { out.push_str(local); } else { out.push_str(&pat); }
+        i = end;
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
 fn me(eid: &str) -> [(&'static str, &str); 2] { [("this", eid), ("x", eid)] }
 fn is_me(target: &str) -> bool { target == "this" || target == "x" }
 
@@ -47,6 +85,8 @@ fn scope<'a>(eid: &'a str, binds: &'a [(String, crate::vm::Item)], now: f64) -> 
 
 
 pub const LLM_CALL: &str = "membrane::llm.call";
+/// the class a pack OWNS to handle the model calls: the host births one `LlmCall:<n>` entity per queued call (host.rs `pump`), the pack calls the model and writes the receipt
+pub const LLM_CLASS: &str = "LlmCall";
 
 /// The entities a getter of `cls` applies to: that class, or an entity with it among its ISA parents.
 fn of_kind(core: &Core, cls: &str) -> Vec<String> {
@@ -117,6 +157,10 @@ pub struct Getter {
     /// arm whose WHEN holds is evaluated, so the layer that supplied the value is known (`Why`); `expr` is the same list folded into one
     /// expression (for the levels and the type inference).
     pub layers: Vec<(String, Option<String>, String)>,
+    /// `X.f lazy getter:`: computed where it is read, never stored, cached or computed in a round (the engine's `lazy_value`)
+    pub lazy: bool,
+    /// `X.f lazy cached getter:`: the value is kept with the cells it read and dropped when one changes (`vm::LazyCache`)
+    pub cached: bool,
 }
 
 /// The input key of a getter that reads `clock`.
@@ -289,11 +333,56 @@ const REBUILD_PASSES: usize = 16;
 /// What the link's owner says about a foreign entity (`Fields::apply_val`).
 pub enum LinkVal { Props(serde_json::Map<String, J>), Gone, Refused(String) }
 
+/// a block's result that is a write: the target gets what the written property holds once the round is quiet (`Fields::settle_deferred`)
+struct Deferred { eid: String, wprop: String, name: String, pack: String, binds: Vec<(String, crate::vm::Item)>, lhs: String, src: Result<(String, String), String> }
+/// What one setter run read and wrote (docs/waves.md, section 5c: the record the setter frontier needs; recording is `Fields::record_setters`, off by default).
+/// `round` counts `run` calls, `phase` the dirty getters taken in the round (the write queue drains between two getters), `depth` the steps down the cascade from the write that began the phase (an outside write, or a getter's value): the setters of one (round, phase, depth) are one frontier.
+/// `reads`/`writes` are (entity, property) pairs, sorted, each once; a birth is written as (entity, "#born"). `ran` is whether a `WHEN` branch held (a setter whose condition is false still read what the condition read).
+pub(crate) struct Evaluated { r: Result<J, String>, reads: Vec<(String, String)>, nil: Option<crate::vm::Note>, locals: Vec<(String, crate::expr::V)>, layer: Option<String>, nested: Vec<(String, crate::expr::Reason)>, reads_clock: bool }
+/// An evaluation made ahead: what it produced, the mutation counter and the commit counters when it was made (`Fields::spec_valid`)
+pub(crate) struct Spec { ev: Evaluated, version: u64, commit_bumps: u64, commit_at: usize }
+/// how many times a getter is evaluated again after a read loaded a stored entity it found missing
+const FAULT_RETRIES_GETTER: usize = 8;
+
+/// What one getter compute was (the same diagnostic): `level` is its place in the dependency order, `same_level` how many dirty getters of that level there were when it was taken (itself included), `us` the time of the compute,
+/// `changed` whether its value differed from the stored one (and so was written). `order` is ONE counter for setter and getter records: getters of one level that follow each other with no setter between them are a wave a parallel engine could compute together.
+#[derive(Clone, Debug)]
+pub struct GetterRecord { pub order: u64, pub round: u64, pub phase: u64, pub level: usize, pub same_level: usize, pub eid: String, pub cls: String, pub prop: String, pub us: u64, pub changed: bool }
+
+#[derive(Clone, Debug)]
+pub struct SetterRecord { pub order: u64, pub eid: String, pub trigger: String, pub name: String, pub pack: String, pub seq: i64, pub round: u64, pub phase: u64, pub depth: u32, pub ran: bool, pub reads: Vec<(String, String)>, pub writes: Vec<(String, String)> }
+
 pub struct Fields {
+    /// PARALLEL GETTERS (docs/waves.md, 5e): with `getter_threads` > 1 the dirty getters behind the one the loop takes are evaluated ahead on that many threads (the first of them, this thread among them) against the state of the moment, and
+    /// kept in `spec` with the mutation counter and the cells they read. The loop still takes the getters in the serial order and uses a kept evaluation only if nothing it depends on has changed since (`spec_valid`); a getter
+    /// of which nothing is kept is computed as before. 1 = off.
+    pub getter_threads: usize,
+    pool: Option<crate::pool::Pool>,
+    /// a getter is evaluated ahead only when the batch is expected to take at least this many microseconds (its own last times, summed): threads cost a few tens of microseconds to start
+    pub prefetch_min_us: u64,
+    spec: std::collections::HashMap<(usize, String, usize), Spec>,
+    last_us: std::collections::HashMap<usize, u64>,
+    commit_log: Vec<(String, String)>,
+    commit_bumps: u64,
+    /// evaluations made ahead / used / dropped as stale (`Host::parallel_stats`)
+    pub spec_stats: (u64, u64, u64),
+    spec_log: Option<std::time::Instant>,
+    /// Record, for every setter run, what it read and wrote (`SetterRecord`); off by default and then free. The records wait in `setter_records` until the host takes them.
+    pub record_setters: bool,
+    pub setter_records: Vec<SetterRecord>,
+    rec_writes: Option<Vec<(String, String)>>,
+    pub getter_records: Vec<GetterRecord>, rec_order: u64,
+    rec_round: u64, rec_phase: u64, cur_depth: u32, depth_of: std::collections::HashMap<i64, u32>,
     pub setters: Vec<OnSet>,
     /// the llm calls the plan fields asked for (the effect that is not a prop write)
     pub calls: Vec<J>,
+    /// the writes setters made to an entity ANOTHER namespace owns (`(id, prop, value, the writer's entity)`): not made here, handed over by the host to the owner (docs/graph-link.md, "Writes are forwarded to the owner")
+    pub fwd: Vec<(String, String, J, String)>,
     pub writes: u64,
+    /// how many entities a pack's install or removal looked a `failed` key up for (`reconcile_failed`): the cost a scratch pack must not pay per entity of the store
+    pub reconcile_checks: u64,
+    /// how many times `getters_of` asked how near a getter's class is to an entity (the cost of an entity arriving: one per getter was hundreds of ISA walks per entity)
+    pub rank_checks: std::sync::atomic::AtomicU64,
     /// row 4: the recall policy's guard setters and RecallAsk getters (recall.rs) are on
     pub recall: bool,
     /// row 5: written calls (adapters.rs) are on; the calls they asked the host to run
@@ -316,14 +405,30 @@ pub struct Fields {
     pub inbound_by_host: bool,
     /// the native seat has no model-call effect (the host drops `calls`): a write of `membrane::llm.call` is refused with a receipt there; the browser engine hands `calls` to its page
     pub calls_refused: bool,
+    /// how many `APPLY` blocks are being run inside one another (a guard: 32)
+    apply_depth: u32,
+    /// the last write a block made (the entity and the property), or the refusal of it: what `<target> = eval(<text>)` hands back when the block ends in a write
+    last: Option<Result<(String, String), String>>,
+    /// results waiting for the round to be quiet: each is the target to write, and the property whose value (after the whole setter hierarchy ran) it gets
+    deferred: Vec<Deferred>,
+    /// the setter below the one that is running (what `super` runs); saved and restored around each run of one
+    below: Option<Box<OnSet>>,
     /// eid -> (setter, reason, the receipt's own number): the last `refused` receipt a setter left on its entity, so the setter's next good write can clear it (RAM only)
     refused_by: std::collections::HashMap<String, (String, String)>,
     receipt_n: u64,
     /// getters declared in cliffhanger, their levels, and their inputs: (eid, field) read -> instances (eid, getter)
     pub getters: Vec<Getter>,
     glevel: Vec<usize>,
-    deps: std::collections::HashMap<(String, String), std::collections::BTreeSet<(String, usize)>>,
-    reads: std::collections::HashMap<(String, usize), Vec<(String, String)>>,
+    deps: crate::fastmap::Map<(String, String), std::collections::BTreeSet<(String, usize)>>,
+    reads: crate::fastmap::Map<(String, usize), Vec<(String, String)>>,
+    /// AN EVICTED ENTITY STAYS SUBSCRIBED: when the memory policy unloads an entity, what its getters read is remembered here (what is read -> the sleeping readers). A change of it wakes them (`woken`), so a change travels through a chain of evicted entities.
+    sleeping: std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
+    sleep_keys: std::collections::HashMap<String, Vec<(String, String)>>,
+    woken: std::collections::BTreeSet<String>,
+    /// a wake chain is under way in this run (a result arrived and woke someone): the changes it causes wake their sleepers too
+    wake_chain: bool,
+    /// the value a sleeping getter had when its entity left: when the entity is back, the getter fires its setters only if its value is NOT this one (it changed while the entity was away); a plain load is quiet
+    sleep_old: std::collections::HashMap<(String, String), J>,
     dirty: std::collections::BTreeSet<(usize, String, usize)>,
     /// entities whose getters are registered; `primed` once the start-up rebuild ran
     known: std::collections::HashSet<String>,
@@ -359,6 +464,9 @@ pub struct Fields {
     /// class -> its storage mode, from the active owner packs' VIRTUAL / RESIDENT header lines (`compose`)
     storage: crate::vm::StorageMap,
     members: crate::vm::MembersMap,
+    lazy: crate::vm::LazyMap,
+    /// the lazy getters as written (their expressions are read by the eager ones that read them: the levels see through them)
+    lazy_getters: Vec<Getter>,
     /// stored entities loaded in the middle of a round whose getters have no value yet (a row holds none): the first write that reaches one computes them before its setters run (`compute_dirty_of`)
     loaded: std::collections::HashSet<String>,
     /// stored entities loaded this run: the FIRST value a getter gets after a load is not a change (the row used to hold it), so no setter hears it (`emit_getter`); cleared when the run is quiet
@@ -412,12 +520,14 @@ impl Fields {
     /// The class table the engine's core reads too (`Core::storage`): one shared map, written by `compose`.
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
     pub fn members_handle(&self) -> crate::vm::MembersMap { self.members.clone() }
+    /// The lazy getters of the loaded packs (the core reads them at a read: `Core::set_lazy`).
+    pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { link: Default::default(), setters: on_setters(), calls: vec![], writes: 0, recall: false, adapters: false, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -494,13 +604,14 @@ impl Fields {
 
     fn clear_gone(&mut self, core: &mut Core, host: &dyn Host, gone: Vec<(String, String)>, now: f64, seq: &mut i64) {
         let mut work = VecDeque::new();
+        let keys: std::collections::HashSet<String> = gone.iter().map(|(_, p)| p.clone()).collect();
         for (cls, prop) in gone {
             if self.has_getter(&cls, &prop) { continue; }
             let mut eids: Vec<String> = core.docs.iter().filter(|(_, e)| e.in_classes(&cls) && e.props.contains_key(&prop)).map(|(k, _)| k.clone()).collect();
             eids.sort();
             for e in eids { self.emit_unchecked(core, &mut work, &e, &prop, J::Null, "pack-removed", seq, now); }
         }
-        self.reconcile_all(core, seq, now);       // a failure of a getter the field no longer has leaves with it
+        self.reconcile_keys(core, &keys, seq, now);       // a failure of a getter the field no longer has leaves with it: only a `failed` key of a property the pack had can have lost its getter
         work.extend(std::mem::take(&mut self.late));
         if !work.is_empty() { self.new_round(); self.run(core, host, work, now, seq); }
     }
@@ -563,9 +674,19 @@ impl Fields {
         // Setters: top layer first; a setter of the same class, property and name as one in a higher layer is replaced (dropped here).
         let mut setters: Vec<OnSet> = vec![];
         let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        let mut at_key: HashMap<(String, String, String), usize> = HashMap::new();
         for n in active.iter().rev() {
             for st in &self.packs[n].setters {
-                if !seen.insert((st.cls.clone(), st.prop.clone(), st.name.clone())) { continue; }
+                let key = (st.cls.clone(), st.prop.clone(), st.name.clone());
+                if !seen.insert(key.clone()) {
+                    // replaced by a higher layer: it never runs on its own, but the replacing setter's `super` runs it (the deepest `below` takes it)
+                    let mut low = st.clone(); low.pack = n.clone();
+                    let mut slot = &mut setters[at_key[&key]].below;
+                    while let Some(b) = slot { slot = &mut b.below; }
+                    *slot = Some(Box::new(low));
+                    continue;
+                }
+                at_key.insert(key, setters.len());
                 let mut st = st.clone();
                 st.pack = n.clone();
                 setters.push(st);
@@ -590,10 +711,9 @@ impl Fields {
             if layers.len() > 1 {
                 layers.reverse();                                   // the top layer first
                 let mut list: Vec<(String, Option<String>, String)> = vec![];
-                'stack: for (pack, lg) in &layers {
+                for (pack, lg) in &layers {
                     for (when, e) in &lg.parts {
-                        list.push((pack.clone(), when.clone(), e.clone()));
-                        if when.is_none() { break 'stack; }         // a default ends the search: nothing below it answers
+                        list.push((pack.clone(), when.clone(), e.clone()));   // a default ends the SEARCH (`run_arms`), but the arms below it stay: `super` reads them
                     }
                 }
                 let parts: Vec<(Option<String>, String)> = list.iter().map(|(_, w, e)| (w.clone(), e.clone())).collect();
@@ -617,6 +737,11 @@ impl Fields {
             *self.members.write().unwrap_or_else(|e| e.into_inner()) = m;
         }
         self.setters = setters;
+        // the lazy getters are not the field's to compute: the core evaluates them where they are read (`Core::lazy_value`)
+        let (lazy, getters): (Vec<Getter>, Vec<Getter>) = getters.into_iter().partition(|g| g.lazy);
+        *self.lazy.table.write().unwrap_or_else(|e| e.into_inner()) = lazy.iter().map(|g| ((g.cls.to_ascii_lowercase(), g.prop.clone()), (g.expr.clone(), g.cached))).collect();
+        self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();   // the getters changed: what they kept is not theirs
+        self.lazy_getters = lazy;
         self.set_getters(getters);
     }
 
@@ -714,8 +839,19 @@ impl Fields {
     /// values, its inputs): only the getters this load changed or added are computed again (`fresh`, by `sync`). "Unchanged" is by property name: the getters of
     /// one property stack their arms across classes, so every getter of a name whose set of getters moved counts as changed. The first set (nothing primed
     /// yet) starts from nothing, as before. An idle seat evaluates no getter, and neither does a seat whose pack load touched none of the getters it reads.
+    /// The levels of the eager getters, with the lazy ones in the graph: an eager getter that reads a lazy one is above what the lazy body reads (it is computed in the reader's own evaluation).
+    fn levels_through_lazy(&self, gs: &[Getter]) -> Vec<usize> {
+        if self.lazy_getters.is_empty() { return levels(gs); }
+        let mut all: Vec<Getter> = gs.to_vec();
+        all.extend(self.lazy_getters.iter().cloned());
+        let mut l = levels(&all);
+        l.truncate(gs.len());
+        l
+    }
+    /// The level of a getter of the field (None for a lazy one or an unknown one): for tests and `meta`.
+    pub fn level_of(&self, cls: &str, prop: &str) -> Option<usize> { self.getters.iter().position(|g| g.cls == cls && g.prop == prop).map(|i| self.glevel[i]) }
     pub fn set_getters(&mut self, gs: Vec<Getter>) {
-        let glevel = levels(&gs);
+        let glevel = self.levels_through_lazy(&gs);
         if !self.primed || self.getters.is_empty() {
             self.glevel = glevel;
             self.getters = gs;
@@ -833,9 +969,19 @@ impl Fields {
     fn reconcile_failed(&mut self, core: &mut Core, eid: &str, seq: &mut i64, now: f64) {
         let Some(e) = core.docs.get(eid) else { return };
         let Some(f) = e.props.get("failed").and_then(|f| f.as_object()) else { return };
+        self.reconcile_checks += 1;
         let live: std::collections::HashSet<String> = self.getters_of(core, eid).into_iter().map(|i| self.getters[i].prop.clone()).collect();
         let gone: Vec<String> = f.keys().filter(|k| !live.contains(*k)).cloned().collect();
         for k in gone { self.set_failure(core, eid, &k, None, seq, now); }
+    }
+
+    /// `reconcile_all` for the entities whose `failed` names one of `keys` (a pack's install or removal changes the getters of those properties only: the lookup of the
+    /// other entities, each against every getter, was the cost of a scratch pack, #1143).
+    fn reconcile_keys(&mut self, core: &mut Core, keys: &std::collections::HashSet<String>, seq: &mut i64, now: f64) {
+        if keys.is_empty() { return; }
+        let mut es: Vec<String> = core.docs.iter().filter(|(_, e)| e.props.get("failed").and_then(|f| f.as_object()).map_or(false, |f| f.keys().any(|k| keys.contains(k)))).map(|(k, _)| k.clone()).collect();
+        es.sort();
+        for e in es { self.reconcile_failed(core, &e, seq, now); }
     }
 
     fn reconcile_all(&mut self, core: &mut Core, seq: &mut i64, now: f64) {
@@ -862,8 +1008,12 @@ impl Fields {
         let Some(e) = core.docs.get(eid) else { return vec![] };
         if core.is_replica(eid) { return vec![]; }
         let mut best: std::collections::HashMap<&str, (usize, usize)> = Default::default();
+        let names = e.class_names();
+        let mut rank_of: std::collections::HashMap<&str, Option<usize>> = Default::default();   // how near a CLASS is to this entity: asked once per class, not once per getter
         for i in 0..self.getters.len() {
-            let Some(r) = class_rank(core, eid, e, &self.getters[i].cls) else { continue };
+            let gcls = self.getters[i].cls.as_str();
+            let r = *rank_of.entry(gcls).or_insert_with(|| { self.rank_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed); class_rank_in(core, eid, e, &names, gcls) });
+            let Some(r) = r else { continue };
             let b = best.entry(self.getters[i].prop.as_str()).or_insert((r, i));
             if (r, i) < *b { *b = (r, i); }
         }
@@ -899,47 +1049,227 @@ impl Fields {
         g.parts.iter().map(|(w, e)| (g.pack.clone(), w.clone(), e.clone())).collect()
     }
 
-    /// Evaluate one getter instance, record what it read as its inputs, and return its value (None on an error,
-    /// with a receipt). Its own field is never an input (rule 3: own name = previous value).
-    fn compute(&mut self, core: &mut Core, host: Option<&dyn Host>, eid: &str, gi: usize, now: f64, seq: &mut i64) -> Option<J> {
-        let g = self.getters[gi].clone();
-        let key = (eid.to_string(), gi);
-        let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);   // eval accounting (stats.rs): this run, counted when it ends
+    /// The arms that give `prop` on this entity, in order: the nearest class's first, within a class the top layer first (a default arm still ends the SEARCH, in `run_arms`, but the arms below it stay in the list: `super` reads them).
+    /// `below`: only the classes FARTHER than this rank (what `super.<prop>` of another property reads).
+    fn arms_for(&self, core: &Core, eid: &str, prop: &str, below: Option<usize>) -> Vec<Arm> {
+        let Some(e) = core.docs.get(eid) else { return vec![] };
+        let mut list = vec![];
+        for ci in self.chain(core, eid, prop) {
+            let rank = class_rank(core, eid, e, &self.getters[ci].cls).unwrap_or(0);
+            if below.map_or(false, |b| rank <= b) { continue; }
+            for (pack, when, expr) in Self::arms_of(&self.getters[ci]) {
+                list.push(Arm { pack, when, expr, rank, prop: prop.to_string() });
+            }
+        }
+        list
+    }
+
+    /// Run a list of arms: the first whose WHEN holds supplies the value (None when no arm held). `super.<name>` inside an arm is the value of the
+    /// arms BELOW it (`name` is this property: the rest of the list; another property: its arms in the classes below this arm's class), bound before the arm runs.
+    fn run_arms(&self, core: &Core, host: Option<&dyn Host>, eid: &str, arms: &[Arm], now: f64, asker: &str, reads_all: &mut Vec<(String, String)>, nested: &mut Vec<(String, crate::expr::Reason)>)
+        -> Option<(Result<J, String>, Option<crate::vm::Note>, Vec<(String, crate::expr::V)>, Option<String>)> {
+        for (i, arm) in arms.iter().enumerate() {
+            if let Some(c) = &arm.when {
+                let (text, vars) = match self.bind_super(core, host, eid, arm, &arms[i + 1..], c, now, asker, reads_all, nested) {
+                    Ok(x) => x, Err(n) => return Some((Ok(J::Null), Some(n), vec![], Some(arm.pack.clone()))) };
+                let mut extra: Vec<(&str, J)> = vec![("clock", json!(now))];
+                for (k, v) in &vars { extra.push((k.as_str(), v.clone())); }
+                let ro = core.eval_traced_ro(&text, &me(eid), &extra, host, asker);
+                let (rc, rd, cnil) = (ro.r, ro.reads, ro.nil);
+                *nested = ro.nested;
+                reads_all.extend(rd);
+                // a condition over an Error is that Error: the getter is it, no arm is chosen (the next arm would hide it)
+                if let Some(n @ crate::vm::Note::Error(_)) = cnil { return Some((Ok(J::Null), Some(n), vec![], Some(arm.pack.clone()))); }
+                match rc {
+                    Ok(v) if crate::expr::truthy(&crate::expr::from_json(&v)) => {}
+                    Ok(_) => continue,
+                    Err(e) => return Some((Err(e), None, vec![], Some(arm.pack.clone()))),
+                }
+            }
+            let (text, vars) = match self.bind_super(core, host, eid, arm, &arms[i + 1..], &arm.expr, now, asker, reads_all, nested) {
+                Ok(x) => x, Err(n) => return Some((Ok(J::Null), Some(n), vec![], Some(arm.pack.clone()))) };
+            let mut extra: Vec<(&str, J)> = vec![("clock", json!(now))];
+            for (k, v) in &vars { extra.push((k.as_str(), v.clone())); }
+            let ro = core.eval_traced_ro(&text, &me(eid), &extra, host, asker);
+            *nested = ro.nested;
+            let (r, rd, nil, locals) = (ro.r, ro.reads, ro.nil, ro.locals);
+            reads_all.extend(rd);
+            return Some((r, nil, locals, Some(arm.pack.clone())));
+        }
+        None
+    }
+
+    /// The text of an arm with each `super.<name>` turned into a local, and the locals' values. A value from below that is still PENDING makes the
+    /// whole getter pending (Err(that null)); any other null (nothing below, absent) is a null the arm reads.
+    fn bind_super(&self, core: &Core, host: Option<&dyn Host>, eid: &str, arm: &Arm, rest: &[Arm], text: &str, now: f64, asker: &str, reads_all: &mut Vec<(String, String)>, nested: &mut Vec<(String, crate::expr::Reason)>)
+        -> Result<(String, Vec<(String, J)>), crate::vm::Note> {
+        let names = super_names(text);
+        if names.is_empty() { return Ok((text.to_string(), vec![])); }
+        let mut out = text.to_string();
+        let mut vars = vec![];
+        for name in names {
+            let sub: Vec<Arm> = if name == arm.prop { rest.to_vec() } else { self.arms_for(core, eid, &name, Some(arm.rank)) };
+            let local = format!("__super_{name}");
+            out = replace_super(&out, &name, &local);
+            let v = if sub.is_empty() { J::Null } else {
+                match self.run_arms(core, host, eid, &sub, now, asker, reads_all, nested) {
+                    Some((Ok(v), nil, _, _)) => {
+                        if v.is_null() { if let Some(n @ crate::vm::Note::Null(crate::expr::Reason::Ent(e))) = &nil { if e.starts_with("Pending:") { return Err(n.clone()); } } }
+                        if let Some(n @ crate::vm::Note::Error(_)) = nil { return Err(n); }
+                        v
+                    }
+                    Some((Err(_), _, _, _)) | None => J::Null,
+                }
+            };
+            vars.push((local, v));
+        }
+        Ok((out, vars))
+    }
+
+    /// What one evaluation of a getter produced, before anything is committed (docs/waves.md, 5e). `reads_clock`: the getter (or one it layers over) reads the clock.
+    /// An evaluation reads the engine through `&Core` and writes nothing of its own, so it can be made on another thread and committed later, in the serial order.
+    fn evaluate(&self, core: &Core, host: Option<&dyn Host>, eid: &str, gi: usize, now: f64) -> Evaluated {
+        let g = &self.getters[gi];
         let asker = format!("{}\u{0}{}.{}", eid, g.cls, g.prop);
         // the arms of every class that applies, the nearest class's first; the first arm whose WHEN holds wins, a default ends the search
         let chain = self.chain(core, eid, &g.prop);
-        let lone = chain.len() <= 1 && g.layers.is_empty();
-        let all_arms: Vec<(String, Option<String>, String)> = if lone { vec![] } else {
-            let mut list = vec![];
-            'cls: for &ci in &chain { for a in Self::arms_of(&self.getters[ci]) { let end = a.1.is_none(); list.push(a); if end { break 'cls; } } }
-            list
-        };
+        let uses_super = |g: &Getter| Self::arms_of(g).iter().any(|(_, w, e)| has_super(e) || w.as_deref().map_or(false, has_super));
+        let lone = chain.len() <= 1 && g.layers.is_empty() && !uses_super(g);
+        let all_arms: Vec<Arm> = if lone { vec![] } else { self.arms_for(core, eid, &g.prop, None) };
+        // ONE scope for the whole getter: the arms (each `WHEN`, then the value) ask in turn, and what the asker wants is what ALL of them asked; an arm that asks nothing must not let go of what the one before it asked
+        #[cfg(feature = "store")]
+        if let Some(st) = &core.store { st.begin_eval(&asker); }
+        let mut nested = vec![];
         let (r, reads, nil, locals, layer) = if lone {
-            let (r, reads, nil, locals) = core.eval_traced(&g.expr, &me(eid), &[("clock", json!(now))], host, &asker);
-            (r, reads, nil, locals, None)
+            let ro = core.eval_traced_ro(&g.expr, &me(eid), &[("clock", json!(now))], host, &asker);
+            nested = ro.nested;
+            (ro.r, ro.reads, ro.nil, ro.locals, None)
         } else {
             // several layers define it: the arms in order, the top layer's first; the first WHEN that holds supplies the value
-            let (mut reads_all, mut res) = (vec![], None);
-            for (pack, when, expr) in &all_arms {
-                if let Some(c) = when {
-                    let (rc, rd, cnil, _) = core.eval_traced(c, &me(eid), &[("clock", json!(now))], host, &asker);
-                    reads_all.extend(rd);
-                    // a condition over an Error is that Error: the getter is it, no arm is chosen (the next arm would hide it)
-                    if let Some(n @ crate::vm::Note::Error(_)) = cnil { res = Some((Ok(J::Null), Some(n), vec![], Some(pack.clone()))); break; }
-                    match rc {
-                        Ok(v) if crate::expr::truthy(&crate::expr::from_json(&v)) => {}
-                        Ok(_) => continue,
-                        Err(e) => { res = Some((Err(e), None, vec![], Some(pack.clone()))); break; }
-                    }
-                }
-                let (r, rd, nil, locals) = core.eval_traced(expr, &me(eid), &[("clock", json!(now))], host, &asker);
-                reads_all.extend(rd);
-                res = Some((r, nil, locals, Some(pack.clone())));
-                break;
-            }
+            let mut reads_all = vec![];
+            let res = self.run_arms(core, host, eid, &all_arms, now, &asker, &mut reads_all, &mut nested);
             let (r, nil, locals, layer) = res.unwrap_or((Ok(J::Null), None, vec![], None));   // no arm held: none, as a lone getter with no default
             (r, reads_all, nil, locals, layer)
         };
+        #[cfg(feature = "store")]
+        if let Some(st) = &core.store { st.end_eval(&asker); }
+        let reads_clock = reads_name(&g.expr, "clock") || chain.iter().any(|&c| reads_name(&self.getters[c].expr, "clock"));
+        Evaluated { r, reads, nil, locals, layer, nested, reads_clock }
+    }
+
+    /// Evaluate one getter instance, record what it read as its inputs, and return its value (None on an error,
+    /// with a receipt). Its own field is never an input (rule 3: own name = previous value).
+    /// A read that found a stored entity missing loads it and the whole getter is evaluated again (as the evaluator did per expression before).
+    fn compute(&mut self, core: &mut Core, host: Option<&dyn Host>, eid: &str, gi: usize, now: f64, seq: &mut i64) -> Option<J> {
+        let g = self.getters[gi].clone();
+        let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);   // eval accounting (stats.rs): this run, counted when it ends
+        let mut tries = 0;
+        let ev = loop {
+            let ev = self.evaluate(core, host, eid, gi, now);
+            tries += 1;
+            if tries >= FAULT_RETRIES_GETTER || !core.fault_now() { break ev; }   // loaded what it looked for: once more, on it
+        };
+        self.commit_eval(core, eid, gi, ev, seq, now)
+    }
+
+    /// The getter the loop has taken: computed from an evaluation kept ahead of its turn when one is valid, else evaluated now. With `getter_threads` > 1 and other dirty getters behind it, those are evaluated ahead first.
+    fn compute_or_spec(&mut self, core: &mut Core, host: &dyn Host, key: (usize, String, usize), now: f64, seq: &mut i64) -> Option<J> {
+        let (_, e, gi) = &key;
+        if self.getter_threads > 1 && !self.spec.contains_key(&key) { self.prefetch(core, host, &key, now); }
+        if self.getter_threads > 1 && std::env::var("CLIFFVM_PAR_LOG").is_ok() && self.spec_log.map_or(true, |t| t.elapsed().as_secs() >= 2) { self.spec_log = Some(std::time::Instant::now()); eprintln!("parallel-getters made={} used={} dropped={} spec_kept_now={}", self.spec_stats.0, self.spec_stats.1, self.spec_stats.2, self.spec.len()); }
+        if let Some(sp) = self.spec.remove(&key) {
+            if !self.spec_valid(core, &sp) { self.spec_stats.2 += 1; }
+            else {
+                self.spec_stats.1 += 1;
+                // (the evaluation was counted when it was made, on its thread)
+                let v0 = core.version.load(std::sync::atomic::Ordering::Relaxed);
+                let v = self.commit_eval(core, e, *gi, sp.ev, seq, now);
+                self.commit_bumps += core.version.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(v0);
+                return v;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let v0 = core.version.load(std::sync::atomic::Ordering::Relaxed);
+        let v = self.compute(core, Some(host), e, *gi, now, seq);
+        // (a getter's load of a stored entity bumps the counter too: such a bump is not a commit, and the evaluations kept before it are then invalid, which they must be)
+        if self.getter_threads > 1 { self.last_us.insert(*gi, t0.elapsed().as_micros() as u64); if !self.loaded_in_compute(core, v0) { self.commit_bumps += core.version.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(v0); } }
+        v
+    }
+
+    /// Whether the compute that began at counter `v0` loaded a stored entity (`core.arrived` holds what it loaded): then its bumps are not all a getter's commit.
+    fn loaded_in_compute(&self, core: &Core, _v0: u64) -> bool { !core.arrived.is_empty() }
+
+    /// Nothing the evaluation read has changed since it was made: every mutation of the entities since is a getter's own commit (counted in `commit_bumps`), and no cell those commits wrote is something it read.
+    /// The reads that are not one cell have their own trigger: the class lists (`instances`) change with births, removals and class changes (the first two bump the counter outside a commit; the third is a write of `parents`),
+    /// the references (`referencing(x, 'prop')`) with a write of that property, the vectors (`near`) with a write of the vector property; the answers of the store (`sql`) and the clock do not change within a run.
+    fn spec_valid(&self, core: &Core, sp: &Spec) -> bool {
+        let since = &self.commit_log[sp.commit_at.min(self.commit_log.len())..];
+        let bumped = core.version.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(sp.version);
+        if bumped != self.commit_bumps.wrapping_sub(sp.commit_bumps) { return false; }   // something other than a getter's commit changed the entities (a setter, a load, a removal)
+        if since.is_empty() { return true; }
+        let cells: std::collections::HashSet<&(String, String)> = since.iter().collect();
+        let wrote_prop = |p: &str| since.iter().any(|(_, q)| q == p);
+        for r in &sp.ev.reads {
+            let (e, p) = (r.0.as_str(), r.1.as_str());
+            if e == crate::vm::SQL || e == CLOCK { continue; }
+            if e == crate::vm::CLASS_READ { if wrote_prop("parents") { return false; } continue; }
+            if e == crate::vm::VECTORS_READ { if wrote_prop(crate::vm::VECTOR_PROP) { return false; } continue; }
+            if e == crate::vm::REFS { if wrote_prop(p.split('\u{0}').next().unwrap_or("")) { return false; } continue; }
+            if e.starts_with('\u{0}') { return false; }   // a kind of read this check does not know: not kept
+            if cells.contains(r) { return false; }
+        }
+        true
+    }
+
+    /// Evaluate the getters behind the one just taken on `getter_threads` threads, against the state as it is, and keep them. Only when the batch is expected to be worth the threads (the getters' own last times), and never a getter whose
+    /// class the entity no longer has or whose entity is a replica (the loop skips those). If any read looked for a stored entity that is not loaded, nothing is kept: the loop loads and evaluates serially, as ever.
+    fn prefetch(&mut self, core: &mut Core, host: &dyn Host, taken: &(usize, String, usize), now: f64) {
+        let want = self.getter_threads * 4;
+        let mut cand: Vec<(usize, String, usize)> = vec![taken.clone()];
+        for k in self.dirty.iter() {
+            if cand.len() >= want { break; }
+            if self.spec.contains_key(k) { continue; }
+            let (_, e, gi) = k;
+            if core.is_replica(e) || !core.docs.get(e).map_or(false, |d| class_rank(core, e, d, &self.getters[*gi].cls).is_some()) { continue; }
+            cand.push(k.clone());
+        }
+        if cand.len() < 2 { return; }
+        let est: u64 = cand.iter().map(|k| self.last_us.get(&k.2).copied().unwrap_or(0)).sum();
+        if est < self.prefetch_min_us { return; }
+        let n = self.getter_threads.min(cand.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out: Vec<std::sync::Mutex<Option<Evaluated>>> = (0..cand.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        if self.pool.is_none() { self.pool = Some(crate::pool::Pool::new(self.getter_threads - 1)); }
+        let me: &Fields = &*self;
+        let corer: &Core = &*core;
+        let work = || { crate::vm::PAR.with(|p| p.set(true)); loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= cand.len() { break; }
+            let (_, e, gi) = &cand[i];
+            let g = &me.getters[*gi];
+            let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);
+            let ev = me.evaluate(corer, Some(host), e, *gi, now);
+            *out[i].lock().unwrap_or_else(|x| x.into_inner()) = Some(ev);
+        } crate::vm::PAR.with(|p| p.set(false)); };
+        me.pool.as_ref().expect("pool").run(n - 1, &work);
+        if core.has_wanted() { core.wanted.borrow_mut().clear(); return; }   // a read found a stored entity missing: serial from here (it is loaded when the getter is taken)
+        if self.spec.is_empty() { self.commit_log.clear(); }
+        let version = core.version.load(std::sync::atomic::Ordering::Relaxed);
+        let at = self.commit_log.len();
+        for (k, slot) in cand.into_iter().zip(out) {
+            let Some(ev) = slot.into_inner().unwrap_or_else(|x| x.into_inner()) else { continue };
+            self.spec_stats.0 += 1;
+            self.spec.insert(k, Spec { ev, version, commit_bumps: self.commit_bumps, commit_at: at });
+        }
+    }
+
+    /// Commit an evaluation: the layer it came from, its locals, the inputs it read, its value (a null remembers why, a failure goes to `failed`), the receipt of an error. The one place a getter's result enters the engine,
+    /// for an evaluation made here and for one made ahead on another thread.
+    fn commit_eval(&mut self, core: &mut Core, eid: &str, gi: usize, ev: Evaluated, seq: &mut i64, now: f64) -> Option<J> {
+        let g = self.getters[gi].clone();
+        let key = (eid.to_string(), gi);
+        let Evaluated { r, reads, nil, locals, layer, nested, reads_clock } = ev;
+        if self.getter_threads > 1 { self.commit_log.push((eid.to_string(), g.prop.clone())); }   // a getter's own cell is written by its commit even when its value did not change (a null's reason): a read of it is stale
         let key2 = (eid.to_string(), g.prop.clone());
         match layer { Some(p) => { self.layer_of.insert(key2.clone(), p); } None => { self.layer_of.remove(&key2); } }
         if locals.is_empty() { core.locals.remove(&key2); } else {
@@ -951,7 +1281,7 @@ impl Fields {
         }
         if let Some(old) = self.reads.remove(&key) { for k in old { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } if let Some(s) = self.deps.get_mut(&k) { s.remove(&key); } } }
         let mut ins: Vec<(String, String)> = reads.into_iter().filter(|(e, p)| !(e == eid && *p == g.prop)).collect();
-        if reads_name(&g.expr, "clock") || chain.iter().any(|&c| reads_name(&self.getters[c].expr, "clock")) { ins.push((CLOCK.into(), String::new())); }
+        if reads_clock { ins.push((CLOCK.into(), String::new())); }
         ins.sort(); ins.dedup();
         for k in &ins { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } self.deps.entry(k.clone()).or_default().insert(key.clone()); }
         self.reads.insert(key, ins);
@@ -959,7 +1289,7 @@ impl Fields {
             Ok(v) => {
                 let mut fail: Option<crate::expr::Reason> = None;
                 match &nil { Some(n) if v.is_null() => { core.note_why(&key2, Some(n)); core.nulled.remove(&key2); if let crate::vm::Note::Error(r) = n { fail = Some(r.clone()); } } _ => { core.note_why(&key2, None); if v.is_null() { core.nulled.insert(key2.clone()); } else { core.nulled.remove(&key2); } } }   // a null remembers why; a failure goes to the entity's `failed`
-                { let nested = if v.is_array() || v.is_object() { std::mem::take(&mut core.nested_last) } else { vec![] }; core.set_nested(eid, &g.prop, nested); }
+                { let nested = if v.is_array() || v.is_object() { nested } else { vec![] }; core.set_nested(eid, &g.prop, nested); }
                 self.set_failure(core, eid, &g.prop, fail.as_ref(), seq, now);
                 Some(v)
             }
@@ -1021,11 +1351,34 @@ impl Fields {
         self.mark_key(&(eid.to_string(), prop.to_string()));
     }
 
-    fn mark_key(&mut self, k: &(String, String)) {
+    fn mark_key(&mut self, k: &(String, String)) { self.mark_key_with(k, true) }
+
+    /// A LOAD marks what it loaded so the loaded readers recompute, but it is not a change: it wakes no sleeper (`wake` false). Waking on a load would load every sleeper that read what was loaded, and those would wake theirs: an avalanche.
+    fn mark_key_with(&mut self, k: &(String, String), wake: bool) {
+        self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate(k);   // what a cached lazy getter kept of this cell is dropped (nothing is recomputed)
         if let Some(s) = self.deps.get(k) {
             let hit: Vec<(String, usize)> = s.iter().cloned().collect();
             for (e, gi) in hit {
                 self.dirty.insert((self.glevel[gi], e, gi));
+            }
+        }
+        // WHO WAKES THE SLEEPERS: a RESULT arriving (`request_result`, `run_result`, ...: what an effect hands back) and the changes that chain causes. A write of a setting, a banner or the clock wakes nobody: a seat that
+        // woke every evicted entity that ever read the thing written would load its whole history again (Memo, 2026-11-29: 635 messages back in memory, on a machine that was swapping)
+        if wake && (k.1.ends_with("_result") || self.wake_chain) {
+            if let Some(s) = self.sleeping.get(k) { for e in s { self.woken.insert(e.clone()); } }
+        }
+    }
+
+    /// The sleepers a change woke (`sleeping`): each is loaded (unless it came back already) and its getters recomputed; a getter whose value is not what it was when the entity left fires its setters (`emit_getter`), the others stay quiet.
+    fn wake_sleepers(&mut self, core: &mut Core, now: f64) {
+        if !self.woken.is_empty() { self.wake_chain = true; }
+        for e in std::mem::take(&mut self.woken) {
+            for k in self.sleep_keys.remove(&e).unwrap_or_default() {
+                if let Some(s) = self.sleeping.get_mut(&k) { s.remove(&e); if s.is_empty() { self.sleeping.remove(&k); } }
+            }
+            if !core.docs.contains_key(&e) { self.ensure(core, &e, now); }
+            if core.docs.contains_key(&e) {
+                for gi in self.getters_of(core, &e) { self.dirty.insert((self.glevel[gi], e.clone(), gi)); }
             }
         }
     }
@@ -1082,7 +1435,8 @@ impl Fields {
                 if core.docs.get(&e).and_then(|d| d.props.get(&prop)) != Some(&v) { self.dirty.insert((self.glevel[gi], e, gi)); }
             }
         }
-        self.reconcile_all(core, seq, now);
+        let keys: std::collections::HashSet<String> = only.iter().map(|&i| self.getters[i].prop.clone()).collect();
+        self.reconcile_keys(core, &keys, seq, now);
         self.flush_late();
     }
 
@@ -1236,7 +1590,11 @@ impl Fields {
     /// recompute, but no setter hears it. Any other value is a write the setters hear.
     fn emit_getter(&mut self, core: &mut Core, work: &mut VecDeque<Write>, eid: &str, prop: &str, new: J, seq: &mut i64, now: f64) {
         let writer = format!("getter:{}", prop);
-        if self.quiet_load.contains(eid) && core.docs.get(eid).map_or(false, |d| !d.props.contains_key(prop)) {
+        // the remembered value is used up only by a CHANGE: an equal recompute (the inputs are not all back yet) leaves it, so the change that comes later in the same run still fires
+        let skey = (eid.to_string(), prop.to_string());
+        let changed_while_away = self.sleep_old.get(&skey).map_or(false, |old| *old != new);
+        if changed_while_away { self.sleep_old.remove(&skey); }
+        if !changed_while_away && self.quiet_load.contains(eid) && core.docs.get(eid).map_or(false, |d| !d.props.contains_key(prop)) {
             let mut tmp = VecDeque::new();
             self.emit_as(core, &mut tmp, eid, prop, new.clone(), &writer, seq, now, false);
             self.mark(eid, prop);
@@ -1253,6 +1611,7 @@ impl Fields {
     /// A receipt that a setter wrote nothing (an error in a condition): recorded, and written as `refused` on the
     /// entity. Not queued: it triggers nothing.
     fn receipt(&mut self, core: &mut Core, eid: &str, writer: &str, reason: String, refused: J, seq: &mut i64, now: f64) {
+        self.last = Some(Err(reason.clone()));
         self.refusals.push(json!({"eid": eid, "prop": "", "refused": refused, "writer": writer, "reason": reason}));
         self.receipt_n += 1;
         self.refused_by.insert(eid.to_string(), (writer.to_string(), reason.clone()));
@@ -1306,6 +1665,9 @@ impl Fields {
         if self.from_virtual(core, eid) { o["virt"] = json!(true); }
         self.out.push(o);
         core.hear(w.clone(), None, now);
+        if let Some(r) = self.rec_writes.as_mut() { r.push((w.eid.clone(), w.prop.clone())); }
+        if self.getter_threads > 1 { self.commit_log.push((w.eid.clone(), w.prop.clone())); }
+        if self.record_setters { self.depth_of.insert(w.seq, self.cur_depth + 1); }
         work.push_back(w);
     }
 
@@ -1384,6 +1746,7 @@ impl Fields {
     /// the read loads it again (`Core::fault_now`); when it loads, the readers of its fields recompute as they do for any arrival (`complete_arrivals`).
     pub fn unload(&mut self, core: &mut Core, eid: &str) -> bool {
         if !core.unload(eid) { return false; }
+        self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_entity(eid);
         self.known.remove(eid);
         self.dirty.retain(|(_, e, _)| e != eid);
         self.reads.retain(|(e, _), _| e != eid);
@@ -1397,9 +1760,33 @@ impl Fields {
     /// and `layer_of` for each entity: a batch of N costs N passes (measured 2026-11-14 on a history import that unloads ~100 entities a page: the retains were the top of the
     /// profile and a page took seconds). Here the passes are one, whatever N.
     pub fn unload_many(&mut self, core: &mut Core, eids: &[String]) {
+        // an entity whose getters are still waiting to be computed does not leave yet: it has read nothing, so nothing could keep it subscribed (it leaves in a later pass, once it has computed)
+        let pending: std::collections::HashSet<&str> = self.dirty.iter().map(|(_, e, _)| e.as_str()).collect();
+        let eids: Vec<String> = eids.iter().filter(|e| !pending.contains(e.as_str())).cloned().collect();
+        let eids = &eids[..];
+        // an evicted reader stays subscribed to what its getters read: a change of an input wakes the reader; the value of a getter that has a setter is remembered, and it fires only if its value changed while the entity was away
+        let leaving: std::collections::HashSet<&str> = eids.iter().filter(|e| core.docs.contains_key(e.as_str())).map(|e| e.as_str()).collect();
+        let setter_props: std::collections::HashSet<&str> = self.setters.iter().map(|st| st.prop.as_str()).collect();
+        let keep: Vec<(String, String, Vec<(String, String)>, Option<J>)> = self.reads.iter()
+            .filter(|((e, _), _)| leaving.contains(e.as_str()))
+            .map(|((e, gi), keys)| {
+                let p = self.getters[*gi].prop.clone();
+                // the value is remembered only for a getter that has a setter (it decides whether the setter fires when the entity is back)
+                let v = if setter_props.contains(p.as_str()) { Some(core.docs.get(e).and_then(|d| d.props.get(&p)).cloned().unwrap_or(J::Null)) } else { None };
+                (e.clone(), p, keys.clone(), v)
+            }).collect();
         let gone: std::collections::HashSet<&str> = eids.iter().filter(|e| core.unload(e)).map(|e| e.as_str()).collect();
         if gone.is_empty() { return; }
         for e in &gone { self.known.remove(*e); }
+        for (e, p, keys, v) in keep {
+            if !gone.contains(e.as_str()) { continue; }
+            if let Some(v) = v { self.sleep_old.insert((e.clone(), p), v); }
+            for k in keys {
+                self.sleeping.entry(k.clone()).or_default().insert(e.clone());
+                let sk = self.sleep_keys.entry(e.clone()).or_default();
+                if !sk.contains(&k) { sk.push(k); }
+            }
+        }
         self.dirty.retain(|(_, e, _)| !gone.contains(e.as_str()));
         self.reads.retain(|(e, _), _| !gone.contains(e.as_str()));
         for set in self.deps.values_mut() { set.retain(|(e, _)| !gone.contains(e.as_str())); }
@@ -1481,6 +1868,8 @@ impl Fields {
     fn run(&mut self, core: &mut Core, host: &dyn Host, mut work: VecDeque<Write>, now: f64, seq: &mut i64) {
         crate::span!("run");
         core.last_now = now;
+        if self.record_setters { self.rec_round += 1; self.rec_phase = 0; self.cur_depth = 0; self.depth_of.clear(); }
+        self.spec.clear(); self.commit_log.clear();   // what was kept ahead belongs to one run
         self.in_run = true;
         self.complete_arrivals(core, now);
         self.sync(core, now, seq);
@@ -1502,6 +1891,9 @@ impl Fields {
                 self.step(core, host, &mut work, w, now, seq);
                 continue;
             }
+            if !self.woken.is_empty() { self.wake_sleepers(core, now); continue; }
+            if self.dirty.is_empty() && !self.deferred.is_empty() { self.settle_deferred(core, &mut work, now, seq); continue; }
+            if self.record_setters && !self.dirty.is_empty() { self.rec_phase += 1; self.cur_depth = 0; }   // the queue is empty: a getter's value begins a new phase
             let Some((_, e, gi)) = self.dirty.pop_first() else {
                 // the run is quiet: an entity whose class entry flipped too often settles to what its `failed` says, without waking anyone
                 let held = std::mem::take(&mut self.class_deferred);
@@ -1510,15 +1902,42 @@ impl Fields {
             };
             // a getter of a class the entity no longer has (its `parents` changed after something marked it) computes nothing
             if core.is_replica(&e) || !core.docs.get(&e).map_or(false, |d| class_rank(core, &e, d, &self.getters[gi].cls).is_some()) { continue; }
-            let v = self.compute(core, Some(host), &e, gi, now, seq);
+            let (t0, lvl) = (std::time::Instant::now(), self.glevel[gi]);
+            let same = if self.record_setters { 1 + self.dirty.range((lvl, String::new(), 0)..(lvl + 1, String::new(), 0)).count() } else { 0 };
+            let v = self.compute_or_spec(core, host, (lvl, e.clone(), gi), now, seq);
             work.extend(std::mem::take(&mut self.late));   // what the compute wrote for a failure (`failed`, the class entry) is heard like any write
             let Some(v) = v else { continue };
             let prop = self.getters[gi].prop.clone();
+            if self.record_setters {
+                let changed = core.docs.get(&e).map_or(true, |d| d.props.get(&prop) != Some(&v));
+                self.rec_order += 1;
+                self.getter_records.push(GetterRecord { order: self.rec_order, round: self.rec_round, phase: self.rec_phase, level: lvl, same_level: same, eid: e.clone(), cls: self.getters[gi].cls.clone(), prop: prop.clone(), us: t0.elapsed().as_micros() as u64, changed });
+            }
+            let v0 = core.version.load(std::sync::atomic::Ordering::Relaxed);
             self.emit_getter(core, &mut work, &e, &prop, v, seq, now);
+            self.commit_bumps += core.version.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(v0);
         }
+        self.spec.clear(); self.commit_log.clear();
         self.quiet_load.clear();
+        self.wake_chain = false;
+        // an entity that is back and has settled keeps no remembered values: what changes from now on fires as any change does
+        self.sleep_old.retain(|(e, _), _| !core.docs.contains_key(e));
         self.in_run = false;
         self.link_round(core, now);
+    }
+
+    /// The round is quiet (every setter and getter of the cascade has run): each deferred result reads what its written property holds NOW and is written to its target as if the block had said `<target> = <that value>`.
+    /// A refused write gives null, and the reason is the receipt it left on the entity that ran the setter (`refused`).
+    fn settle_deferred(&mut self, core: &mut Core, work: &mut VecDeque<Write>, now: f64, seq: &mut i64) {
+        for d in std::mem::take(&mut self.deferred) {
+            let v = match &d.src {
+                Ok((e, p)) => core.docs.get(e).and_then(|x| x.props.get(p)).cloned().unwrap_or(J::Null),
+                Err(_) => J::Null,   // refused: nothing was set; the refusal is the `refused` receipt on the entity that ran the setter
+            };
+            let mut binds = d.binds.clone();
+            binds.push(("__eval".to_string(), crate::vm::Item::Val(v)));
+            if let Ok(st) = crate::syntax::assignment(&d.lhs, "__eval") { let _ = self.run_writes(core, work, &d.eid, &d.wprop, &d.name, &d.pack, &[st], &binds, now, seq); }
+        }
     }
 
     /// Load a stored entity that is not loaded yet (a lazy class), as a restore does: its row's properties (a getter's value is computed again), its `updated`, its
@@ -1534,18 +1953,19 @@ impl Fields {
     /// values were read right away, the recompute corrects what changed since), what listed their class (`instances`) or read their fields recalculates.
     pub fn complete_arrivals(&mut self, core: &mut Core, now: f64) {
         let _ = now;
-        for e in std::mem::take(&mut core.arrived) {
+        let arrived = std::mem::take(&mut core.arrived);
+        for e in arrived {
             let Some(d) = core.docs.get(&e) else { continue };
             let (cls, keys): (String, Vec<String>) = (d.cls.clone(), d.props.keys().cloned().collect());
-            self.mark_key(&(crate::vm::CLASS_READ.to_string(), cls));
+            self.mark_key_with(&(crate::vm::CLASS_READ.to_string(), cls), false);
             self.known.insert(e.clone());
             self.loaded.insert(e.clone());
             self.quiet_load.insert(e.clone());
             if d.props.contains_key("failed") { self.recon.insert(e.clone()); }
             for gi in self.getters_of(core, &e) { self.dirty.insert((self.glevel[gi], e.clone(), gi)); }
-            for p in keys { self.mark(&e, &p); }
+            for p in keys { self.mark_key_with(&(e.clone(), p), false); }
             // what read this eid while it was not there (its `eid`, its class) reads it now
-            for k in ["eid", "cls", crate::vm::UPDATED, crate::vm::BORN_BY] { self.mark(&e, k); }
+            for k in ["eid", "cls", crate::vm::UPDATED, crate::vm::BORN_BY] { self.mark_key_with(&(e.clone(), k.to_string()), false); }
         }
     }
 
@@ -1578,6 +1998,7 @@ impl Fields {
     }
 
     fn step(&mut self, core: &mut Core, host: &dyn Host, work: &mut VecDeque<Write>, w: Write, now: f64, seq: &mut i64) {
+        if self.record_setters { self.cur_depth = self.depth_of.remove(&w.seq).unwrap_or(0); }
         // a write that lands on a REPLICA only wakes what reads it: no setter, no driver, no learner (docs/graph-link.md, section 2)
         if core.is_replica(&w.eid) { self.mark(&w.eid, &w.prop); self.mark_refs(&w.prop, &w.old, &w.new); return; }
         // A getter is computed when it is wanted (operator 2026-11-24): the setters of this write read the entity's getters, and a getter of an entity that has no value yet (a stored
@@ -1617,29 +2038,18 @@ impl Fields {
             for i in hits {
                 let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &self.setters[i].prop, &self.setters[i].pack);   // eval accounting (stats.rs)
                 let name = self.setters[i].name.clone();
-                let truthy = |v: &J| match v {
-                    J::Bool(b) => *b, J::String(s) => !s.is_empty(), J::Number(n) => n.as_f64().map_or(false, |f| f != 0.0), _ => false };
-                // WHEN / ELSE WHEN / ELSE: the first true branch runs, only it. A condition that errors stops the
-                // setter: nothing is written and a receipt says why (it never falls through to ELSE).
-                let branches: Vec<(String, Vec<(String, String, String)>)> =
-                    std::iter::once((self.setters[i].when.clone(), self.setters[i].writes.clone())).chain(self.setters[i].els.clone()).collect();
-                let mut chosen = None;
-                for (c, wr) in branches {
-                    match core.eval_json(&c, &me(&w.eid), &[("clock", json!(now))]) {
-                        Ok(v) if truthy(&v) => { chosen = Some(wr); break; }
-                        Ok(_) => {}
-                        Err(e) => {
-                            let reason = format!("error in setter {}: WHEN {}: {}; the setter wrote nothing", name, c, e);
-                            self.receipt(core, &w.eid, &name, reason, J::Null, seq, now);
-                            break;
-                        }
-                    }
-                }
-                let Some(writes) = chosen else { continue };
+                let st_now = self.setters[i].clone();
+                if self.record_setters { core.rec_begin(); self.rec_writes = Some(vec![]); }   // the read and write sets of THIS run (docs/waves.md, 5c)
+                let chosen = self.choose_branch(core, &w.eid, &st_now, now, seq);
+                let Some(writes) = chosen else { self.finish_record(core, &w, &name, i, false); continue };
                 let pack = self.setters[i].pack.clone();
                 // in written order; a FOR's list is read when the FOR is reached (it sees what the writes above made)
                 let (writes0, receipts0) = (self.writes, self.receipt_n);
-                if let Err(e) = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &[], now, seq) {
+                let outer = std::mem::replace(&mut self.below, st_now.below.clone());
+                let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &[], now, seq);
+                self.below = outer;
+                self.finish_record(core, &w, &name, i, true);
+                if let Err(e) = ran {
                     let reason = format!("error in setter {}: {}; the setter stopped there", name, e);
                     self.receipt(core, &w.eid, &name, reason, J::Null, seq, now);
                 } else if self.writes > writes0 && self.receipt_n == receipts0 {
@@ -1655,6 +2065,35 @@ impl Fields {
             self.trigger_virtual = false;
     }
 
+    /// Close the window `step` opened for one setter run and keep its record.
+    fn finish_record(&mut self, core: &Core, w: &Write, name: &str, i: usize, ran: bool) {
+        if !self.record_setters { return; }
+        let reads = core.rec_end();
+        let mut writes = self.rec_writes.take().unwrap_or_default();
+        writes.sort(); writes.dedup();
+        self.rec_order += 1; self.setter_records.push(SetterRecord { order: self.rec_order, eid: w.eid.clone(), trigger: w.prop.clone(), name: name.to_string(), pack: self.setters[i].pack.clone(), seq: w.seq, round: self.rec_round, phase: self.rec_phase, depth: self.cur_depth, ran, reads, writes });
+    }
+
+    /// WHEN / ELSE WHEN / ELSE of a setter: the first true branch's writes, only it. A condition that errors stops the setter: nothing is written and a
+    /// receipt says why (it never falls through to ELSE).
+    fn choose_branch(&mut self, core: &mut Core, eid: &str, st: &OnSet, now: f64, seq: &mut i64) -> Option<Vec<(String, String, String)>> {
+        let truthy = |v: &J| match v {
+            J::Bool(b) => *b, J::String(s) => !s.is_empty(), J::Number(n) => n.as_f64().map_or(false, |f| f != 0.0), _ => false };
+        let branches: Vec<(String, Vec<(String, String, String)>)> = std::iter::once((st.when.clone(), st.writes.clone())).chain(st.els.clone()).collect();
+        for (c, wr) in branches {
+            match core.eval_json(&c, &me(eid), &[("clock", json!(now))]) {
+                Ok(v) if truthy(&v) => return Some(wr),
+                Ok(_) => {}
+                Err(e) => {
+                    let reason = format!("error in setter {}: WHEN {}: {}; the setter wrote nothing", st.name, c, e);
+                    self.receipt(core, eid, &st.name, reason, J::Null, seq, now);
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     /// A chosen branch's writes, in order: FOR blocks run their body once per item of their list, read when the
     /// FOR is reached, the loop name bound to the item (an entity, or a value); nested FORs too. An error in a FOR's
     /// list stops here (the writes above it stand).
@@ -1665,6 +2104,7 @@ impl Fields {
         while k < ws.len() {
             let (target, prop, value) = &ws[k];
             if target == crate::syntax::LET {
+                self.last = None;
                 let item = { let (vars, extra) = scope(eid, &binds, now); core.eval_item(value, &vars, &extra).map_err(|e| format!("{} = {}: {}", prop, value, e))? };
                 binds.retain(|(n, _)| n != prop);
                 binds.push((prop.clone(), item));
@@ -1692,6 +2132,55 @@ impl Fields {
                 continue;
             }
             k += 1;
+            if target == crate::syntax::APPLY {
+                // `APPLY <expr>` runs a text of statements; `<target> = eval(<text>)` (the target is `prop`) runs it and gives the target the RESULT of its last line: a bare expression's value; a write's value
+                // as the property holds it once the whole setter hierarchy ran (the target is written when the round is quiet); a refused write's null (its reason is the `refused` receipt on this entity); null for anything else
+                let kw = if prop.is_empty() { "APPLY" } else { "eval" };
+                if self.apply_depth >= 32 { return Err(format!("{} {}: statements applying statements deeper than 32 (a block applies itself?)", kw, value)); }
+                let text = { let (vars, extra) = scope(eid, &binds, now); match core.eval_json(value, &vars, &extra) { Ok(J::String(t)) => t, Ok(J::Null) => String::new(), Ok(o) => return Err(format!("{} {}: a text of statements, got {}", kw, value, o)), Err(e) => return Err(format!("{} {}: {}", kw, value, e)) } };
+                if prop.is_empty() && text.is_empty() { continue; }
+                // a `<target> = eval(<text>)` that fails leaves the receipt and the setter goes on (as a refused write does); a bare `APPLY` stops the setter
+                let parsed = if prop.is_empty() {
+                    crate::syntax::parse_block(&text).map(|b| (b, None))
+                } else {
+                    crate::syntax::parse_block_value(&text).and_then(|(mut b, tail)| { if let Some(t) = &tail { b.push(crate::syntax::assignment(prop, t)?); } Ok((b, tail)) })
+                };
+                let (block, tail): (Vec<(String, String, String)>, Option<String>) = match parsed {
+                    Ok(x) => x,
+                    Err(e) => { if prop.is_empty() { return Err(format!("{} {}: {}", kw, value, e)); } self.receipt(core, eid, name, format!("error: {} {}: {}", kw, value, e), J::Null, seq, now); continue; }
+                };
+                self.last = None;
+                self.apply_depth += 1;
+                let r = self.run_writes(core, work, eid, wprop, name, pack, &block, &binds, now, seq);
+                self.apply_depth -= 1;
+                if let Err(e) = r {
+                    if prop.is_empty() { return Err(format!("{} {}: {}", kw, value, e)); }
+                    self.receipt(core, eid, name, format!("error: {} {}: {}", kw, value, e), J::Null, seq, now);
+                    continue;
+                }
+                if !prop.is_empty() && tail.is_none() {
+                    match self.last.take() {
+                        Some(src) => self.deferred.push(Deferred { eid: eid.to_string(), wprop: wprop.to_string(), name: name.to_string(), pack: pack.to_string(), binds: binds.clone(), lhs: prop.clone(), src }),
+                        None => {
+                            let none = crate::syntax::assignment(prop, "None").map_err(|e| format!("{} {}: {}", kw, value, e))?;
+                            self.run_writes(core, work, eid, wprop, name, pack, &[none], &binds, now, seq)?;
+                        }
+                    }
+                }
+                continue;
+            }
+            if target == crate::syntax::SUPER {
+                // the setter this one replaced, here: its own WHEN decides, its writes run as this one's, its `super` runs the next one down
+                let Some(low) = self.below.take() else { continue };
+                let chosen = self.choose_branch(core, eid, &low, now, seq);
+                if let Some(lw) = chosen {
+                    self.below = low.below.clone();
+                    let r = self.run_writes(core, work, eid, wprop, name, &low.pack, &lw, &binds, now, seq);
+                    self.below = Some(low);
+                    r?;
+                } else { self.below = Some(low); }
+                continue;
+            }
             if target == crate::syntax::END { continue; }
             if prop == crate::syntax::CTOR {
                 self.construct(core, work, eid, name, pack, target, value, &binds, now, seq);
@@ -1749,23 +2238,27 @@ impl Fields {
                 self.receipt(core, eid, name, format!("refused: `{prop}` is provided by the VM (the reason an entity cannot be unloaded) and is read-only: no setter writes it"), J::Null, seq, now);
                 continue;
             }
+            let mut nil: Option<crate::expr::Reason> = None;   // a null that has a reason keeps it on the property (`why(x)` reads it), and so do the reasoned nulls inside a list or a dict
+            let mut nested: Vec<(String, crate::expr::Reason)> = vec![];
             let v = match core.eval_value(value, &vars, &extra) {
                 Ok(crate::expr::V::Error(r)) => {
                     // an Error is never stored: the write is refused, loudly, and the old value stays
                     self.receipt(core, eid, name, format!("refused: {target}.{prop} = {r} (an Error is never stored: the write was not made; read it with `is Error` or `why(x)`, or fix what failed)"), J::Null, seq, now);
                     continue;
                 }
-                Ok(v) => match crate::expr::to_json(&v) { Ok(j) => j, Err(_) => continue },
-                Err(_) => continue,
+                Ok(v) => { if let crate::expr::V::Nil(r) = &v { nil = Some(r.clone()); } nested = crate::expr::nested_nulls(&v); match crate::expr::to_json(&v) { Ok(j) => j, Err(_) => continue } }
+                Err(e) => { self.receipt(core, eid, name, format!("error: {target}.{prop} = {value}: {}", e.strip_prefix("error: ").unwrap_or(&e)), J::Null, seq, now); continue }   // a write whose value cannot be computed says so
             };
             if let Some(k) = claim { self.claimed.insert(k, (pack.to_string(), name.to_string(), eid.to_string(), wprop.to_string())); }   // a write that was made: it is the first of its trigger's siblings
             if target == LLM_CALL {
-                if self.calls_refused { self.receipt(core, eid, name, format!("refused: `{LLM_CALL}` does nothing on this seat (it has no model-call effect): the call was not made; ask the model through a chat message instead"), J::Null, seq, now); continue; }
+                if self.calls_refused && self.owner_of(LLM_CLASS).is_none() { self.receipt(core, eid, name, format!("refused: `{LLM_CALL}` does nothing on this seat (it has no model-call effect): the call was not made; ask the model through a chat message instead"), J::Null, seq, now); continue; }
                 self.calls.push(v);
                 continue;
             }
             let tgt = if is_me(target) { Some(eid.to_string()) } else { core.eval_ref(target, &vars, &extra) };
             let Some(tgt) = tgt else { continue };
+            // an entity another namespace owns is not this VM's to change: the write goes to its owner (the host appends it to the pending writes of the owner's link, which carries it; the owner decides)
+            if self.forward(core, eid, name, &tgt, prop, v.clone(), seq, now) { continue; }
             let tgt_cls = crate::vm::class_of_eid(&tgt);
             if let Some(why) = match (tgt_cls.as_str(), prop.as_str()) {
                 ("Pack", "granted_by" | "loaded" | "error" | "state") => Some("the host writes it from what it did with the pack's text; read it, and write `text` to change the pack"),
@@ -1809,8 +2302,12 @@ impl Fields {
                 continue;
             }
             if tgt == eid && prop == wprop {   // rule 6: own name inside its setter stores directly
+                self.last = Some(Ok((tgt.clone(), prop.clone())));
+                { let note = nil.clone().map(crate::vm::Note::Null); core.note_why(&(tgt.clone(), prop.clone()), note.as_ref()); core.set_nested(&tgt, prop, nested.clone()); }
                 self.emit_unchecked(core, work, &tgt, prop, v.clone(), &format!("direct:{}", name), seq, now);
             } else {
+                self.last = Some(Ok((tgt.clone(), prop.clone())));
+                { let note = nil.clone().map(crate::vm::Note::Null); core.note_why(&(tgt.clone(), prop.clone()), note.as_ref()); core.set_nested(&tgt, prop, nested.clone()); }
                 self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
             }
             if let Some(n) = grant {
@@ -1818,6 +2315,16 @@ impl Fields {
             }
         }
         Ok(())
+    }
+
+    /// A write, a birth (`prop` "", value `{cls, props}`) or a death (`prop` "", value null) aimed at an entity ANOTHER namespace owns is not made here: with no link up to that namespace the writer is refused in the round (as for any
+    /// refused write), else it is kept for the owner's link (`fwd`: the host hands it to the driver that carries it). -> whether it was a foreign id (the caller stops).
+    fn forward(&mut self, core: &mut Core, eid: &str, name: &str, tgt: &str, prop: &str, value: J, seq: &mut i64, now: f64) -> bool {
+        if !core.is_foreign(tgt) { return false }
+        let ns = tgt.split_once("::").map_or("", |x| x.0).to_string();
+        if !core.linked.contains(&ns) { self.receipt(core, eid, name, format!("refused: {ns} is not connected: nothing owns {tgt}, the write was not made"), J::Null, seq, now); return true }
+        self.fwd.push((tgt.to_string(), prop.to_string(), value, eid.to_string()));
+        true
     }
 
     /// `<target> = None`: the mirror of a birth (operator, 2026-11-14). Only a PLAIN None destroys: a reasoned null (`pending:`, `absent:`, ...), an Error or any other value is refused
@@ -1835,6 +2342,7 @@ impl Fields {
             Ok(crate::expr::V::Error(r)) => { self.receipt(core, eid, name, format!("refused: {tgt} = {r}: an Error never destroys; nothing was destroyed"), J::Null, seq, now); return; }
             Ok(_) | Err(_) => { self.receipt(core, eid, name, format!("refused: {tgt} = {value}: an entity on the left of `=` takes a constructor (`Class(name: value)`) or a plain `None` (destroy it); nothing was changed"), J::Null, seq, now); return; }
         }
+        if self.forward(core, eid, name, &tgt, "", J::Null, seq, now) { return; }   // another namespace's entity: its owner destroys it
         self.ensure(core, &tgt, now);
         if !core.docs.contains_key(&tgt) { return; }      // nothing there: the death of what does not exist is no news
         if let Err(why) = self.may_write_ent(core, pack, &tgt) { self.receipt(core, eid, name, why, J::Null, seq, now); return; }
@@ -1862,6 +2370,8 @@ impl Fields {
             return;
         }
         if let Err(why) = self.may_write(pack, &cls) { self.receipt(core, eid, name, why, J::Null, seq, now); return; }
+        // another namespace's entity: its owner makes it (the class and the arguments go as `{cls, props}`)
+        { let props: serde_json::Map<String, J> = args.iter().cloned().collect(); if self.forward(core, eid, name, &tgt, "", json!({"cls": cls, "props": props}), seq, now) { return; } }
         let mut args = args;
         self.ensure(core, &tgt, now);   // stored but not loaded: it loads, it is not created anew
         if !core.docs.contains_key(&tgt) {
@@ -1874,6 +2384,7 @@ impl Fields {
             core.load(tgt.clone(), own.clone(), Default::default(), None, now);
             let by = Self::cause_of(core, eid);
             core.born_by.insert(tgt.clone(), by.clone());
+            if let Some(r) = self.rec_writes.as_mut() { r.push((tgt.clone(), "#born".to_string())); }
             self.out.push(self.born_entry(core, &tgt, &own, &by));
             self.birth(core, &tgt, now, seq);
         } else {
@@ -1928,6 +2439,9 @@ impl Fields {
                     props.insert("source_eid".into(), json!(src));
                     for (k, p) in [("path", "source_path"), ("mode", "source_mode")] { if let Some(v) = s.props.get(k) { props.insert(p.into(), v.clone()); } }
                 }
+            }
+            if cls == "Channel" && w.prop == "open" {
+                if let Some(c) = w.new.get("cmd").filter(|c| !c.is_null()) { self.emit_unchecked(core, work, &w.eid, "cmd", c.clone(), "driver:cmd", seq, now); }   // `open = {id, cmd}`: the cmd is kept on the entity, so a later open needs none
             }
             if cls == "Command" && w.prop == "run" {
                 if let Some(c) = w.new.get("cmd").filter(|c| !c.is_null()) { self.emit_unchecked(core, work, &w.eid, "cmd", c.clone(), "driver:cmd", seq, now); }   // `run = {id, cmd}`: the cmd is kept on the entity
