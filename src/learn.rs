@@ -123,7 +123,7 @@ impl Learner {
             if core.docs.contains_key(&eid) { continue }
             if self.guessed.get(ch).copied().unwrap_or(0) >= GUESS_PER_CHAIN || !self.awake { return }
             if self.cands.len() >= CANDIDATES_MAX {
-                let worst = self.cands.iter().min_by(|a, b| a.bal.partial_cmp(&b.bal).unwrap()).map(|c| (c.eid.clone(), c.bal));
+                let worst = self.cands.iter().min_by(|a, b| a.bal.total_cmp(&b.bal)).map(|c| (c.eid.clone(), c.bal));
                 match worst { Some((e, b)) if b < 0.0 => self.remove(core, &e), _ => return }
             }
             self.cands.push(Cand { eid: eid.clone(), cls: ce.clone(), cause: c.prop.clone(), target: if same_e { None } else { Some(w.eid.clone()) }, to: w.prop.clone(), copy, lit, bal: 0.0, hits: 0 });
@@ -160,7 +160,7 @@ impl Learner {
     /// Sleep: a candidate whose balance is below -1 x WRITE_COST goes (untested ones stay).
     pub fn prune(&mut self, core: &mut Core) -> Vec<String> {
         let mut bad: Vec<(f64, String)> = self.cands.iter().filter(|c| c.bal < -WRITE_COST).map(|c| (c.bal, c.eid.clone())).collect();
-        bad.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        bad.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (_, e) in &bad { self.remove(core, e); }
         bad.into_iter().map(|(_, e)| e).collect()
     }

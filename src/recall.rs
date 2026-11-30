@@ -93,7 +93,7 @@ pub fn fuse(core: &Core, lists: &[Vec<String>], k: Option<f64>) -> Vec<(String, 
         *score.entry(r.clone()).or_insert(0.0) += 1.0 / (k + (i + 1) as f64);
     } }
     let mut v: Vec<(String, f64)> = order.into_iter().map(|r| { let s = score[&r]; (r, s) }).collect();
-    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());   // stable, like python's sorted
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));   // stable, like python's sorted
     v
 }
 

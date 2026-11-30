@@ -1047,6 +1047,81 @@ fn py_cmp(a: &V, b: &V) -> Option<std::cmp::Ordering> {
     }
 }
 
+/// Strict total order over all `V` values for sorting (`sort_by`, `match ... order by`):
+/// nulls (`None`/`Nil`) come first ascending (last descending), numbers compare by exact mathematical value
+/// (with `-0.0 == 0.0` and `NaN`s equal to each other after `+inf`), and mixed types separate by kind rank
+/// so `slice::sort_by` never sees a non-transitive comparator.
+fn cmp_total(a: &V, b: &V) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn rank(v: &V) -> u8 {
+        match v {
+            V::None | V::Nil(_) => 0,
+            V::Bool(_) | V::Int(_) | V::Float(_) => 1,
+            V::Str(_) => 2,
+            V::Ent(_) => 3,
+            V::List(_) => 4,
+            V::Dict(_) => 5,
+            V::Error(_) => 6,
+        }
+    }
+    fn cmp_int_float(i: i64, f: f64) -> Ordering {
+        if f.is_nan() { return Ordering::Less; }
+        if f.is_infinite() { return if f.is_sign_positive() { Ordering::Less } else { Ordering::Greater }; }
+        if f >= 9223372036854775808.0 { return Ordering::Less; }
+        if f < -9223372036854775808.0 { return Ordering::Greater; }
+        let t = f.trunc() as i64;
+        i.cmp(&t).then_with(|| {
+            let fr = f.fract();
+            if fr > 0.0 { Ordering::Less } else if fr < 0.0 { Ordering::Greater } else { Ordering::Equal }
+        })
+    }
+    fn cmp_float(x: f64, y: f64) -> Ordering {
+        match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => if x == 0.0 && y == 0.0 { Ordering::Equal } else { x.total_cmp(&y) },
+        }
+    }
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb { return ra.cmp(&rb); }
+    match (a, b) {
+        (V::None | V::Nil(_), V::None | V::Nil(_)) => Ordering::Equal,
+        (V::Bool(x), V::Bool(y)) => x.cmp(y),
+        (V::Bool(x), V::Int(y)) => i64::from(*x).cmp(y),
+        (V::Int(x), V::Bool(y)) => x.cmp(&i64::from(*y)),
+        (V::Bool(x), V::Float(y)) => cmp_int_float(i64::from(*x), *y),
+        (V::Float(x), V::Bool(y)) => cmp_int_float(i64::from(*y), *x).reverse(),
+        (V::Int(x), V::Int(y)) => x.cmp(y),
+        (V::Int(x), V::Float(y)) => cmp_int_float(*x, *y),
+        (V::Float(x), V::Int(y)) => cmp_int_float(*y, *x).reverse(),
+        (V::Float(x), V::Float(y)) => cmp_float(*x, *y),
+        (V::Str(x), V::Str(y)) => x.cmp(y),
+        (V::Ent(x), V::Ent(y)) => x.cmp(y),
+        (V::List(xs), V::List(ys)) => {
+            for (p, q) in xs.iter().zip(ys) {
+                let o = cmp_total(p, q);
+                if o != Ordering::Equal { return o; }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (V::Dict(xs), V::Dict(ys)) => {
+            let mut da: Vec<(&str, &V)> = xs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut db: Vec<(&str, &V)> = ys.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            da.sort_by(|p, q| p.0.cmp(q.0));
+            db.sort_by(|p, q| p.0.cmp(q.0));
+            for ((ka, va), (kb, vb)) in da.iter().zip(db.iter()) {
+                let o = ka.cmp(kb).then_with(|| cmp_total(va, vb));
+                if o != Ordering::Equal { return o; }
+            }
+            da.len().cmp(&db.len())
+        }
+        (V::Error(x), V::Error(y)) => x.text().cmp(&y.text()),
+        _ => unreachable!(),
+    }
+}
+
 fn contains(a: &V, b: &V) -> Option<bool> {
     match b {
         V::List(l) => Some(l.iter().any(|x| py_eq(a, x))),
@@ -1289,13 +1364,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let mut out = l.clone();
             // None first going up, last going down; ties keep their order
             out.sort_by(|x, y| {
-                let (p, q) = (field(x), field(y));
-                let o = match (&p, &q) {
-                    (a, b) if nullish(a) && nullish(b) => std::cmp::Ordering::Equal,
-                    (a, _) if nullish(a) => std::cmp::Ordering::Less,
-                    (_, b) if nullish(b) => std::cmp::Ordering::Greater,
-                    _ => py_cmp(&p, &q).unwrap_or(std::cmp::Ordering::Equal),
-                };
+                let o = cmp_total(&field(x), &field(y));
                 if desc { o.reverse() } else { o }
             });
             Ok(V::List(out))
@@ -1404,7 +1473,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             // optional {head, head_slot}: a group's heading (DECIDED:), costed and shown once, with its first kept line
             let mut rows: Vec<(f64, f64, String, String, f64)> = l.iter().map(|r| (num(get(r, "prio")), num(get(r, "slot")), py_str(&get(r, "text")),
                 match get(r, "head") { V::Str(h) => h, _ => String::new() }, num(get(r, "head_slot")))).collect();
-            rows.sort_by(|x, y| (x.0, x.1).partial_cmp(&(y.0, y.1)).unwrap_or(std::cmp::Ordering::Equal));
+            rows.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
             let mut used = match a.get(2) { Some(V::Int(n)) => *n as f64, Some(V::Float(f)) => *f, _ => 0.0 };
             let mut kept: Vec<(f64, String)> = vec![];
             let mut heads: std::collections::HashSet<String> = Default::default();
@@ -1417,7 +1486,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
                 if new_head { heads.insert(head.clone()); kept.push((hslot, head)); }
                 kept.push((slot, t));
             }
-            kept.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+            kept.sort_by(|x, y| x.0.total_cmp(&y.0));
             Ok(V::List(kept.into_iter().map(|(_, t)| V::Str(t)).collect()))
         }
         "clip" => {
@@ -1821,7 +1890,7 @@ fn ev_match(sp: &MatchSpec, env: &Env, w: &dyn World, m: &mut Meter) -> Result<V
     if !sp.order.is_empty() {
         rows.sort_by(|a, b| {
             for (i, (_, desc)) in sp.order.iter().enumerate() {
-                let o = py_cmp(&a.0[i], &b.0[i]).unwrap_or(std::cmp::Ordering::Equal);
+                let o = cmp_total(&a.0[i], &b.0[i]);
                 if o != std::cmp::Ordering::Equal { return if *desc { o.reverse() } else { o }; }
             }
             std::cmp::Ordering::Equal
@@ -1993,5 +2062,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cmp_total_is_a_strict_total_order_across_all_value_kinds() {
+        use super::{cmp_total, V};
+        use std::cmp::Ordering;
+        let samples = vec![
+            V::None,
+            V::nil("absent"),
+            V::Bool(false),
+            V::Bool(true),
+            V::Int(i64::MIN),
+            V::Int(-1),
+            V::Int(0),
+            V::Float(-0.0),
+            V::Float(0.0),
+            V::Float(1.5),
+            V::Int(1),
+            V::Int(9_007_199_254_740_992),
+            V::Float(9_007_199_254_740_992.0),
+            V::Int(9_007_199_254_740_993),
+            V::Int(i64::MAX),
+            V::Float(f64::NEG_INFINITY),
+            V::Float(f64::INFINITY),
+            V::Float(f64::NAN),
+            V::Float(-f64::NAN),
+            V::Str(String::new()),
+            V::Str("a".into()),
+            V::Str("b".into()),
+            V::Ent("A:1".into()),
+            V::Ent("B:2".into()),
+            V::List(vec![]),
+            V::List(vec![V::None]),
+            V::List(vec![V::Int(1), V::Str("x".into())]),
+            V::Dict(vec![("b".into(), V::Int(1)), ("a".into(), V::None)]),
+            V::Dict(vec![("a".into(), V::None), ("b".into(), V::Int(2))]),
+            V::err("alpha"),
+            V::err("beta"),
+        ];
+        for (i, a) in samples.iter().enumerate() {
+            assert_eq!(cmp_total(a, a), Ordering::Equal, "reflexivity at {i}");
+            for (j, b) in samples.iter().enumerate() {
+                let ab = cmp_total(a, b);
+                let ba = cmp_total(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry at ({i}, {j})");
+                for (k, c) in samples.iter().enumerate() {
+                    let bc = cmp_total(b, c);
+                    let ac = cmp_total(a, c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity < at ({i},{j},{k})");
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(ac, Ordering::Equal, "transitivity == at ({i},{j},{k})");
+                    }
+                    if ab == Ordering::Equal {
+                        assert_eq!(ac, bc, "congruence == at ({i},{j},{k})");
+                    }
+                }
+            }
+        }
+        // Repeatedly sort permutations to exercise smallsort/driftsort's total-order guard.
+        let mut big: Vec<V> = samples.iter().chain(samples.iter().rev()).cloned().collect();
+        big.sort_by(cmp_total);
+        big.sort_by(|a, b| cmp_total(b, a));
     }
 }

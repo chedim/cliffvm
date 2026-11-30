@@ -166,3 +166,46 @@ fn the_errors_name_what_is_wrong() {
     let r = e("match (a:Task) return a.name + '!'");
     assert!(r.contains("as <name>") || r.contains("as name"), "an expression column says how to name it: {r}");
 }
+
+#[test]
+fn order_by_and_sort_by_tolerate_nulls_and_mixed_types_as_a_total_order() {
+    let mut c = Core::new();
+    // Enough mixed rows to trigger Rust's smallsort/driftsort total-order check (reproduces Memo's Chat query crash):
+    // some Chat entities have `name` strings, others have `name: None` (missing), plus numbers, booleans and entities.
+    for i in 0..40 {
+        let mut props = json!({"text": format!("msg {i}")}).as_object().unwrap().clone();
+        if i % 4 == 0 { props.insert("name".into(), json!(format!("room-{i:02}"))); }
+        c.load(format!("Chat:m{i:02}"), "Chat".into(), props, None, 0.0);
+    }
+    let res = read(&mut c, "match (a:Chat) where a.text != null return a.name, a.text order by a.name desc limit 6");
+    let rows = res.as_array().expect("order by with nulls must not panic");
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["a.name"], json!("room-36"));
+    assert_eq!(rows[1]["a.name"], json!("room-32"));
+    assert_eq!(rows[2]["a.name"], json!("room-28"));
+    assert_eq!(rows[3]["a.name"], json!("room-24"));
+    assert_eq!(rows[4]["a.name"], json!("room-20"));
+    assert_eq!(rows[5]["a.name"], json!("room-16"));
+
+    // Mixed types in both `order by` and `sort_by`: ints, floats, strings, nulls, bools, entities
+    for (i, v) in [json!(null), json!("b"), json!(10), json!("a"), json!(2.5), json!(true), json!(1), json!(null), json!("c"), json!(0)].into_iter().enumerate() {
+        let mut props = json!({"k": i}).as_object().unwrap().clone();
+        if !v.is_null() { props.insert("v".into(), v); }
+        c.load(format!("Mix:{i}"), "Mix".into(), props, None, 0.0);
+    }
+    let asc = read(&mut c, "match (m:Mix) return m.v order by m.v");
+    let desc = read(&mut c, "match (m:Mix) return m.v order by m.v desc");
+    assert_eq!(asc.as_array().unwrap().len(), 10);
+    assert_eq!(desc.as_array().unwrap().len(), 10);
+    // Nulls first ascending, last descending
+    assert!(asc[0].is_null() && asc[1].is_null());
+    assert!(desc[8].is_null() && desc[9].is_null());
+
+    // sort_by builtin on mixed types
+    let sb_asc = read(&mut c, "sort_by([{'v': None}, {'v': 'b'}, {'v': 10}, {'v': 'a'}, {'v': 2}, {'v': True}, {'v': None}, {'v': 'c'}, {'v': 0}], 'v', False)");
+    let sb_desc = read(&mut c, "sort_by([{'v': None}, {'v': 'b'}, {'v': 10}, {'v': 'a'}, {'v': 2}, {'v': True}, {'v': None}, {'v': 'c'}, {'v': 0}], 'v', True)");
+    assert_eq!(sb_asc.as_array().unwrap().len(), 9);
+    assert_eq!(sb_desc.as_array().unwrap().len(), 9);
+    assert!(sb_asc[0]["v"].is_null() && sb_asc[1]["v"].is_null());
+    assert!(sb_desc[7]["v"].is_null() && sb_desc[8]["v"].is_null());
+}

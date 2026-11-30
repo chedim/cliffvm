@@ -15,7 +15,7 @@ pub fn scores_cpu(rows: &[f32], dim: usize, q: &[f32]) -> Vec<f32> {
 /// Top-k ids from scores: score desc, id asc on ties.
 pub fn top_k(scores: &[f32], k: usize) -> Vec<usize> {
     let mut ids: Vec<usize> = (0..scores.len()).collect();
-    let cmp = |a: &usize, b: &usize| scores[*b].partial_cmp(&scores[*a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b));
+    let cmp = |a: &usize, b: &usize| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b));
     let k = k.min(ids.len());
     if k == 0 { return vec![]; }
     if k < ids.len() { ids.select_nth_unstable_by(k - 1, cmp); ids.truncate(k); }
