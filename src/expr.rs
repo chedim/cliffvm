@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval", "changes",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -941,6 +941,8 @@ pub trait World {
     fn meta(&self, _eid: &str) -> V { V::None }
     /// `eval(entity, text)`: evaluate a block of text with `this` = the entity, in the reader's own evaluation (what it reads is read by the reader). An Error value when it cannot be.
     fn eval_text(&self, _eid: &str, _src: &str) -> V { V::err("eval is not available in this evaluation") }
+    /// `changes(since)`: the AUTHORED changes since the round `since` (#1143), `{head, rows: [{seq, eid, prop, new, by}]}`. Authored = outside + setter-origin; a getter recompute and a VIRTUAL entity are not changes.
+    fn changes(&self, _since: i64) -> V { V::None }
 }
 
 pub fn nullish(v: &V) -> bool { matches!(v, V::None | V::Nil(_)) }
@@ -1328,6 +1330,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "keys" => { argn(1)?; match &a[0] { V::Dict(d) => Ok(V::List(d.iter().map(|(k, _)| V::Str(k.clone())).collect())), V::None | V::Nil(_) => Ok(V::List(vec![])), _ => Err("keys(d): d is a dict".into()) } }
         "eval" => { argn(2)?; match (&a[0], &a[1]) { (V::Str(id), V::Str(src)) | (V::Ent(id), V::Str(src)) => Ok(w.eval_text(id, src)), (V::None, _) | (V::Nil(_), _) | (_, V::None) | (_, V::Nil(_)) => Ok(V::None), _ => Err("eval(entity, text): an entity (this) and a text (a block: locals, then the value)".into()) } }
         "meta" => { argn(1)?; match &a[0] { V::Str(id) => Ok(w.meta(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("meta(eid): eid is an entity id".into()) } }
+        "changes" => { argn(1)?; let since = match &a[0] { V::Int(n) => *n, V::Float(f) => *f as i64, _ => 0 }; Ok(w.changes(since)) }
         "words" => { argn(1)?; Ok(V::List(text_of(&a[0])?.split_whitespace().map(|w| V::Str(w.to_string())).collect())) }
         "spans" => {      // the tokenizer (#1143): [{start, end, text}] of a layer, offsets in chars (docs/semtext-and-legs.md)
             argn(2)?;

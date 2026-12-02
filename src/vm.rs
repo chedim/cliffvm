@@ -279,6 +279,9 @@ pub struct Core {
     /// the namespaces some link is up to (a peer said hello; a page is talking): a write to another namespace's entity is carried only to one of these
     pub linked: std::collections::BTreeSet<String>,
     pub foreign_reads: crate::fastmap::Locked<std::collections::BTreeSet<(String, String)>>,
+    /// THE AUTHORED CHANGE FEED (#1143): the writes the seat DECIDED on - outside (person/host/driver/link) and a setter's - since the run began, as `{seq, eid, prop, new, by}`.
+    /// RAM only (a ring, 4096), never journalled; a getter's recompute and a VIRTUAL entity are NOT changes. `changes(since)` reads it (the mind's window).
+    pub changes: std::collections::VecDeque<serde_json::Value>,
     pub loader: Option<Loader>,
     /// stored entities a read loaded in the middle of an evaluation (`fault_now`): in `docs` already, still to be registered with the field (`Fields::complete_arrivals`)
     pub arrived: Vec<String>,
@@ -411,6 +414,12 @@ thread_local! { pub static PAR: std::cell::Cell<bool> = const { std::cell::Cell:
 struct View<'a> { core: &'a Core }
 
 impl<'a> expr::World for View<'a> {
+    fn changes(&self, since: i64) -> V {
+        let head = self.core.changes.back().and_then(|c| c.get("seq").and_then(|s| s.as_i64())).unwrap_or(0);
+        let rows: Vec<V> = self.core.changes.iter().filter(|c| c.get("seq").and_then(|s| s.as_i64()).unwrap_or(0) > since).map(|c| crate::expr::from_json(c)).collect();
+        V::Dict(vec![("head".into(), V::Int(head)), ("rows".into(), V::List(rows))])
+    }
+
     fn attr(&self, eid: &str, attr: &str) -> V {
         let eid = &*self.core.resolved(eid);   // a bare id some twin holds reads the twin (#1143)
         self.core.rec_read(eid, attr);
@@ -507,6 +516,7 @@ pub const VECTOR_PROP: &str = "v";
 pub const CLASS_READ: &str = "\u{0}class";
 
 impl<'a> expr::World for Traced<'a> {
+    fn changes(&self, since: i64) -> V { self.inner.changes(since) }
     fn attr(&self, eid: &str, attr: &str) -> V {
         self.reads.borrow_mut().push((eid.to_string(), attr.to_string()));
         if let Some(t) = self.inner.core.twin_key(eid) { self.reads.borrow_mut().push((t, attr.to_string())); }   // a bare id nobody holds: also read under its twin (born later, changed)
@@ -618,7 +628,7 @@ impl Core {
         Core {
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
