@@ -35,11 +35,13 @@ use crate::fields::{Getter, OnSet, LLM_CALL};
 
 type W = (String, String, String);
 
-/// Cut a `--` comment, outside quotes.
+/// Cut a `--` comment, outside quotes. A backslash inside a quote escapes the next character (`'it\'s'`), as the string lexer reads it: a `\'` does not end the string.
 fn strip_comment(line: &str) -> &str {
-    let (mut q, b) = (None::<char>, line.as_bytes());
+    let (mut q, mut esc, b) = (None::<char>, false, line.as_bytes());
     for (i, c) in line.char_indices() {
+        if esc { esc = false; continue; }
         match q {
+            Some(_) if c == '\\' => esc = true,
             Some(o) if c == o => q = None,
             Some(_) => {}
             None if c == '\'' || c == '"' => q = Some(c),
@@ -52,10 +54,11 @@ fn strip_comment(line: &str) -> &str {
 
 /// Byte index of the first character at bracket depth 0, outside quotes, for which `hit` is true.
 fn top_level(s: &str, hit: impl Fn(&str, usize) -> bool) -> Option<usize> {
-    let (mut q, mut depth) = (None::<char>, 0i32);
+    let (mut q, mut esc, mut depth) = (None::<char>, false, 0i32);
     for (i, c) in s.char_indices() {
+        if esc { esc = false; continue; }
         match q {
-            Some(o) => { if c == o { q = None; } continue; }
+            Some(o) => { if c == '\\' { esc = true; } else if c == o { q = None; } continue; }
             None if c == '\'' || c == '"' => { q = Some(c); continue; }
             _ => {}
         }
@@ -80,10 +83,11 @@ fn branch_colon(s: &str) -> Option<usize> { top_level(s, |s, i| s.as_bytes()[i] 
 
 /// The last `.` at bracket depth 0 outside quotes: the property of a write's target (`Goal:g[a.b].status`, `(x.y).status`).
 fn last_top_dot(s: &str) -> Option<usize> {
-    let (mut q, mut depth, mut last) = (None::<char>, 0i32, None);
+    let (mut q, mut esc, mut depth, mut last) = (None::<char>, false, 0i32, None);
     for (i, c) in s.char_indices() {
+        if esc { esc = false; continue; }
         match q {
-            Some(o) => { if c == o { q = None; } continue; }
+            Some(o) => { if c == '\\' { esc = true; } else if c == o { q = None; } continue; }
             None if c == '\'' || c == '"' => { q = Some(c); continue; }
             _ => {}
         }
@@ -103,6 +107,10 @@ fn assign_eq(s: &str) -> Option<usize> {
 /// The markers of a FOR block in a setter's writes: `(FOR, var, iterable)` ... `(END, "", "")`.
 pub const FOR: &str = "FOR";
 pub const END: &str = "END";
+/// `APPLY <expr>` in a setter's writes: `(APPLY, "", expr)`. The text the expression gives is read as a setter's statements and run right there (fields.rs `run_writes`), with the setter's `this`; nothing is installed.
+pub const APPLY: &str = "APPLY";
+/// A line `super` in a setter: run the setter this one replaced (same class, property and name in a lower layer) at this place.
+pub const SUPER: &str = "SUPER";
 /// A local in a setter's writes: `(LET, name, expr)`.
 pub const LET: &str = "LET";
 /// A constructor in a setter's writes: `(<entity>, CTOR, "Class(name: value, ...)")`, written `<entity> = Class(name: value, ...)`.
@@ -189,10 +197,35 @@ fn dashed_id(tgt: &str) -> Option<&str> {
     None
 }
 
+/// `name(<one argument>)` as a whole text: the argument, or None (another shape, a second argument, text after the call)
+fn one_arg_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let inner = s.strip_prefix(name)?.strip_prefix('(')?;
+    let (mut q, mut esc, mut depth) = (None::<char>, false, 1i32);
+    for (i, c) in inner.char_indices() {
+        if esc { esc = false; continue; }
+        match q { Some(o) => { if c == '\\' { esc = true; } else if c == o { q = None; } continue; } None if c == '\'' || c == '"' => { q = Some(c); continue; } _ => {} }
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => { depth -= 1; if depth == 0 { return if i == inner.len() - 1 && !inner[..i].trim().is_empty() { Some(inner[..i].trim()) } else { None }; } }
+            ',' if depth == 1 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn statement(s: &str, at: usize) -> Result<W, String> {
+    if s == "super" { return Ok((SUPER.into(), String::new(), String::new())); }
+    if let Some(e) = s.strip_prefix("APPLY ") {
+        let e = e.trim();
+        if e.is_empty() { return Err(format!("line {}: `APPLY` needs an expression (the text of the statements to run)", at)); }
+        return Ok((APPLY.into(), String::new(), e.into()));
+    }
     let eq = assign_eq(s).ok_or(format!("line {}: expected `<target>.<field> = <expr>`, got `{}`", at, s))?;
     let (lhs, rhs) = (s[..eq].trim(), s[eq + 1..].trim());
     if rhs.is_empty() { return Err(format!("line {}: `{}` has no value", at, lhs)); }
+    // `<target> = eval(<text>)` (ONE argument; the two-argument `eval(entity, text)` is the pure getter-side form): the text runs as this setter's statements and the target gets the value of its last line, null when it ends in a statement
+    if let Some(inner) = one_arg_call(rhs, "eval") { return Ok((APPLY.into(), lhs.into(), inner.into())); }
     let rhs = for_expr(rhs, at)?;
     let rhs = rhs.as_str();
     if lhs == LLM_CALL { return Ok((LLM_CALL.into(), String::new(), rhs.into())); }
@@ -327,7 +360,30 @@ fn reserved_class(cls: &str, at: usize, root: bool) -> Result<(), String> {
 pub fn parse_pack(src: &str) -> Result<(Vec<OnSet>, Vec<Getter>), String> { parse_pack_as(src, false) }
 
 /// `parse_pack`, for the root pack when `root` (it may declare the class `Error`).
-fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), String> {
+/// The lines of a text as statements read them: a line whose brackets are still open continues on the next lines (a list, a dict or a call may span lines, as in any expression). Each is
+/// (the number of its first physical line, its text with the comment cut).
+fn logical_lines(src: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = vec![];
+    let (mut cur, mut start, mut depth) = (String::new(), 0usize, 0i32);
+    for (n, raw) in src.lines().enumerate() {
+        let line = strip_comment(raw).trim_end().to_string();
+        if depth <= 0 { cur = line.clone(); start = n + 1; } else { cur.push(' '); cur.push_str(line.trim()); }
+        let mut q = None::<char>;
+        let mut it = line.chars();
+        while let Some(c) = it.next() {
+            match q {
+                Some(o) => { if c == '\\' { it.next(); } else if c == o { q = None; } }   // inside a text a backslash escapes the next character
+                None => match c { '\'' | '"' => q = Some(c), '(' | '[' | '{' => depth += 1, ')' | ']' | '}' => depth -= 1, _ => {} },
+            }
+        }
+        if depth <= 0 { depth = 0; out.push((start, std::mem::take(&mut cur))); }
+    }
+    if !cur.is_empty() { out.push((start, cur)); }
+    out
+}
+fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), String> { parse_pack_in(src, root, true) }
+/// `strict` = a pack's text: a setter that writes nothing is its author's mistake. A BLOCK (`eval`'s text, `parse_block`) may write nothing: its value is its result.
+fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec<Getter>), String> {
     let mut getters: Vec<Getter> = vec![];
     // each getter definition's arm: its WHEN condition (None: the default) and the line it starts on
     let mut arms: Vec<(Option<String>, usize)> = vec![];
@@ -356,9 +412,8 @@ fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), Str
         last.when = when; last.writes = writes; last.els = it.collect();
         Ok(())
     }
-    for (n, raw) in src.lines().enumerate() {
-        let at = n + 1;
-        let line = strip_comment(raw).trim_end();
+    for (at, text) in logical_lines(src) {
+        let line = text.as_str();
         if line.trim().is_empty() { continue; }
         if !line.starts_with(char::is_whitespace) {
             // `<Class>.<field> getter: <expr>`, or an arm: `<Class>.<field> getter WHEN <cond>: <expr>`
@@ -372,10 +427,15 @@ fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), Str
                 end_fors(&mut fors, &mut branches, None);
                 if !in_getter { close(&mut out, &mut branches)?; }
                 if let Some(g) = getters.last() { if g.expr.trim().is_empty() { return Err(format!("getter {}.{} has no expression", g.cls, g.prop)); } }
+                // `X.f lazy getter:` and `X.f lazy cached getter:`
+                let (path, lazy, cached) = match path.trim_end().strip_suffix(" cached") {
+                    Some(q) => match q.trim_end().strip_suffix(" lazy") { Some(r) => (r, true, true), None => return Err(format!("line {}: `cached` goes with `lazy`: `<Class>.<field> lazy cached getter:` (an eager getter is always cached)", at)) },
+                    None => match path.trim_end().strip_suffix(" lazy") { Some(r) => (r, true, false), None => (path, false, false) },
+                };
                 let (cls, prop) = path.trim().split_once('.').ok_or(format!("line {}: expected `<Class>.<field> getter:`", at))?;
                 reserved_class(cls, at, root)?;
                 if when == Some("") { return Err(format!("line {}: the getter arm `WHEN` has no condition (or no `:` after it)", at)); }
-                getters.push(Getter { cls: cls.into(), prop: prop.into(), expr: expr.trim().into(), arms: 1, ..Default::default() });
+                getters.push(Getter { cls: cls.into(), prop: prop.into(), expr: expr.trim().into(), arms: 1, lazy, cached, ..Default::default() });
                 arms.push((when.map(|w| w.to_string()), at));
                 in_getter = true;
                 gstate = 0;
@@ -416,7 +476,7 @@ fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), Str
                         g.expr = e; *arms.last_mut().unwrap() = (when, at); gstate = 1;
                     }
                     ("WHEN", _) => return Err(format!("line {}: a second WHEN in one getter: use ELSE WHEN", at)),
-                    (_, 1) => { getters.push(Getter { cls, prop, expr: e, arms: 1, ..Default::default() }); arms.push((when, at)); if k == "ELSE" { gstate = 2; } }
+                    (_, 1) => { let lz = getters.last().map_or(false, |g| g.lazy); let ca = getters.last().map_or(false, |g| g.cached); getters.push(Getter { cls, prop, expr: e, arms: 1, lazy: lz, cached: ca, ..Default::default() }); arms.push((when, at)); if k == "ELSE" { gstate = 2; } }
                     _ => return Err(format!("line {}: {} must follow a WHEN", at, k)),
                 }
                 continue;
@@ -476,14 +536,14 @@ fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), Str
     for s in &out {
         for ws in std::iter::once(&s.writes).chain(s.els.iter().map(|(_, w)| w)) {
             for (i, (t, v, _)) in ws.iter().enumerate() {
-                if t == FOR && ws.get(i + 1).map_or(true, |n| n.0 == END) {
+                if strict && t == FOR && ws.get(i + 1).map_or(true, |n| n.0 == END) {
                     return Err(format!("setter {}: `FOR {} IN ...:` has no writes under it", s.name, v));
                 }
             }
         }
     }
     let real = |w: &Vec<W>| w.iter().any(|x| x.0 != FOR && x.0 != END && x.0 != LET);
-    if let Some(s) = out.iter().find(|s| !real(&s.writes) && s.els.iter().all(|(_, w)| !real(w))) {
+    if let Some(s) = out.iter().find(|s| strict && !real(&s.writes) && s.els.iter().all(|(_, w)| !real(w))) {
         return Err(format!("setter {} writes nothing", s.name));
     }
     if let Some(g) = getters.iter().find(|g| g.expr.trim().is_empty()) { return Err(format!("getter {}.{} has no expression", g.cls, g.prop)); }
@@ -504,9 +564,13 @@ fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), Str
 /// arm: None. A default must be the last arm, and there is one at most.
 fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result<Vec<Getter>, String> {
     let mut order: Vec<(String, String)> = vec![];
+    let mut lazy_keys: std::collections::HashSet<(String, String)> = Default::default();   // `X.f lazy getter:` on any arm makes the getter lazy
+    let mut cached_keys: std::collections::HashSet<(String, String)> = Default::default();   // and `lazy cached` on any arm makes it cached
     let mut by: std::collections::HashMap<(String, String), Vec<(Option<String>, usize, String)>> = Default::default();
     for (g, (when, at)) in getters.into_iter().zip(arms) {
         let k = (g.cls.clone(), g.prop.clone());
+        if g.lazy { lazy_keys.insert(k.clone()); }
+        if g.cached { cached_keys.insert(k.clone()); }
         if !by.contains_key(&k) { order.push(k.clone()); }
         let v = by.entry(k).or_default();
         if let Some((None, first, _)) = v.iter().find(|a| a.0.is_none()) {
@@ -521,7 +585,9 @@ fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result
     Ok(order.into_iter().map(|k| {
         let v = by.remove(&k).unwrap();
         let parts: Vec<(Option<String>, String)> = v.iter().map(|(w, _, e)| (w.clone(), e.clone())).collect();
-        Getter { cls: k.0, prop: k.1, expr: fold_parts(&parts), arms: v.len(), parts, ..Default::default() }
+        let lazy = lazy_keys.contains(&k);
+        let cached = cached_keys.contains(&k);
+        Getter { cls: k.0, prop: k.1, expr: fold_parts(&parts), arms: v.len(), parts, lazy, cached, ..Default::default() }
     }).collect())
 }
 
@@ -540,6 +606,8 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
         if t == FOR { out.push_str(&format!("{}FOR {} IN {}:\n", ind, p, v)); ind.push_str("  "); }
         else if t == END { ind.truncate(ind.len().saturating_sub(2)); }
         else if t == LET { out.push_str(&format!("{}{} = {}\n", ind, p, v)); }
+        else if t == APPLY { out.push_str(&format!("{}APPLY {}\n", ind, v)); }
+        else if t == SUPER { out.push_str(&format!("{}super\n", ind)); }
         else if t == LLM_CALL { out.push_str(&format!("{}{} = {}\n", ind, LLM_CALL, v)); }
         else if p == CTOR || p == KILL { out.push_str(&format!("{}{} = {}\n", ind, t, v)); }
         else { out.push_str(&format!("{}{}.{} = {}\n", ind, t, p, v)); }
@@ -592,7 +660,7 @@ fn check_locals(setters: &[OnSet], getters: &[Getter]) -> Result<(), String> {
         this_names(&st.when, e);
         for (c, ws) in std::iter::once((&st.when, &st.writes)).chain(st.els.iter().map(|(c, w)| (c, w))) {
             this_names(c, e);
-            for (t, f, v) in ws { this_names(v, e); if t == "this" || t == "x" { e.insert(f.clone()); } else if t != FOR && t != END && t != LET { this_names(t, e); } }
+            for (t, f, v) in ws { this_names(v, e); if t == "this" || t == "x" { e.insert(f.clone()); } else if t != FOR && t != END && t != LET && t != APPLY { this_names(t, e); } }
         }
     }
     let none = std::collections::BTreeSet::new();
@@ -625,4 +693,38 @@ fn check_locals(setters: &[OnSet], getters: &[Getter]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The statements of a text, as a setter body would hold them (`ALWAYS:` and the lines): `APPLY` runs these. A text that does not parse is an Err with the line.
+/// A text for `<target> = eval(<text>)`: its statements, and the text of its last line when that is a bare expression (the value). A text with no value, or empty, has none.
+pub fn parse_block_value(text: &str) -> Result<(Vec<W>, Option<String>), String> {
+    if text.trim().is_empty() { return Ok((vec![], None)); }
+    if let Ok(w) = parse_block(text) { return Ok((w, None)); }
+    let ls: Vec<&str> = text.lines().collect();
+    for k in (0..ls.len()).rev() {
+        let tail = ls[k..].join("\n");
+        if crate::expr::parse(tail.trim()).is_err() { continue; }
+        let head = ls[..k].join("\n");
+        let w = if head.trim().is_empty() { vec![] } else { match parse_block(&head) { Ok(w) => w, Err(_) => continue } };
+        return Ok((w, Some(tail)));
+    }
+    // nothing fit: when the rest is fine, say what is wrong with the last line
+    if let Some(last) = ls.last() {
+        let head = ls[..ls.len() - 1].join("\n");
+        if head.trim().is_empty() || parse_block(&head).is_ok() {
+            if let Err(e) = crate::expr::parse(last.trim()) { return Err(format!("the last line is not a write, a local or a value: {}", e)); }
+        }
+    }
+    parse_block(text).map(|w| (w, None))
+}
+/// `<lhs> = <rhs>` as one statement
+pub fn assignment(lhs: &str, rhs: &str) -> Result<W, String> { statement(&format!("{} = {}", lhs, rhs), 0) }
+
+pub fn parse_block(text: &str) -> Result<Vec<W>, String> {
+    let body: String = text.lines().map(|l| format!("    {}\n", l)).collect();
+    let src = format!("Block.go on-setter apply:\n  ALWAYS:\n{}", body);
+    let (setters, _) = parse_pack_in(&src, false, false).map_err(|e| e.replace("line ", "block line ").to_string())?;
+    let st = setters.into_iter().next().ok_or("the block has no statements")?;
+    if !st.els.is_empty() { return Err("the block has more than one branch".into()); }
+    Ok(st.writes)
 }

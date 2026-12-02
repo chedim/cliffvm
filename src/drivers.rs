@@ -126,7 +126,7 @@ fn ephemeral_why(p: &std::path::Path) -> String {
              .worktrees/<name>, or another folder that survives a reboot", p.display())
 }
 
-fn receipt(id: &J, rc: i64, head: String, extra: Map<String, J>) -> J {
+pub(crate) fn receipt(id: &J, rc: i64, head: String, extra: Map<String, J>) -> J {
     let mut m = Map::new();
     m.insert("id".into(), id.clone());
     m.insert("status".into(), json!(if rc == 0 { "ok" } else { "error" }));
@@ -139,7 +139,7 @@ fn receipt(id: &J, rc: i64, head: String, extra: Map<String, J>) -> J {
 }
 
 /// The driver verbs the engine runs: (class, verb).
-pub const VERBS: [(&str, &str); 16] = [("Cron", "arm"), ("File", "write"), ("File", "move"), ("File", "delete"), ("Command", "run"), ("Command", "stop"), ("Store", "run"), ("Http", "listen"), ("Request", "respond"), ("Request", "verify"), ("Request", "mint"), ("Request", "stream"), ("Request", "send"), ("Request", "end"), ("Fetch", "request"), ("SqlQuery", "run")];
+pub const VERBS: [(&str, &str); 20] = [("Channel", "open"), ("Channel", "send"), ("Channel", "read"), ("Channel", "close"), ("Cron", "arm"), ("File", "write"), ("File", "move"), ("File", "delete"), ("Command", "run"), ("Command", "stop"), ("Store", "run"), ("Http", "listen"), ("Request", "respond"), ("Request", "verify"), ("Request", "mint"), ("Request", "stream"), ("Request", "send"), ("Request", "end"), ("Fetch", "request"), ("SqlQuery", "run")];
 
 /// Run one effect (the engine calls this for a write of a driver verb). `props` are the entity's.
 pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map<String, J>) {
@@ -214,6 +214,10 @@ pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map
         }
         ("Cron", "arm") => {                               // a timer (store.rs `arm_timer`): no effect thread; the host's loop fires it
             st.arm_timer(eid, &id, req.get("at").and_then(|a| a.as_f64()));
+        }
+        ("Channel", "open") | ("Channel", "send") | ("Channel", "read") | ("Channel", "close") => {   // a long-lived port to a program (channel.rs): its own thread, no worker slot (a send may wait for its answer)
+            let (req2, props2, dir2, verb2) = (req.clone(), props.clone(), dir.clone(), verb.to_string());
+            st.effect(eid, verb, Box::new(move |_, eid| crate::channel::run(eid, &verb2, &req2, &props2, &dir2)));
         }
         ("Command", "stop") => {
             let killed = st.kill(eid);

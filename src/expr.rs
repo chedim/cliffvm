@@ -228,9 +228,27 @@ pub enum Node {
     /// `Class(name: value, ...)`: a constructor (named arguments only). It means something only as the right of `<entity> = ...`,
     /// where the entity on the left is its identity (fields.rs); anywhere else it is a reasoned error.
     Ctor(String, Vec<(String, Node)>),
+    /// `match (a:Class)-[:prop]->(b) where ... return ... order by ... skip n limit n` (#1143): a Cypher-shaped pattern over the graph the language already reads
+    Match(Box<MatchSpec>),
 }
 
 /// A piece of an entity literal: text as written (`membrane::Chat:message`, `:response`), or a `[key]` to evaluate.
+/// One node of a `match` pattern, in the order it is bound: where its candidates come from.
+#[derive(Debug)]
+struct MStep { var: String, label: Option<String>, via: MVia }
+#[derive(Debug)]
+enum MVia { Class, Fwd(usize, String), Back(usize, String) }
+#[derive(Debug)]
+pub struct MatchSpec { steps: Vec<MStep>, cond: Option<Node>, items: Vec<(String, MItem)>, distinct: bool, order: Vec<(MOrd, bool)>, skip: usize, limit: Option<usize> }
+/// A return item: a value, or an aggregate over the rows (`count`, `sum`, `avg`, `min`, `max`, `collect`; `distinct`; `count(*)` has no argument). With an aggregate, the plain items are the groups.
+#[derive(Debug)]
+enum MItem { Plain(Node), Agg(AggKind, bool, Option<Node>) }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AggKind { Count, Sum, Avg, Min, Max, Collect }
+/// `order by`: an expression read per row, or a returned column (by its name or its text).
+#[derive(Debug)]
+enum MOrd { Expr(Node), Col(usize) }
+
 #[derive(Debug)]
 pub enum EntPart { Lit(String), Key(Node) }
 
@@ -249,6 +267,7 @@ impl Node {
             Node::If(a, c, d) => { b(a); b(c); b(d); }
             Node::Ent(parts) => for p in parts.drain(..) { if let EntPart::Key(n) = p { out.push(n); } },
             Node::Ctor(_, args) => out.extend(args.drain(..).map(|(_, n)| n)),
+            Node::Match(sp) => { if let Some(c) = sp.cond.take() { out.push(c); } for (_, it) in sp.items.drain(..) { match it { MItem::Plain(n) => out.push(n), MItem::Agg(_, _, Some(n)) => out.push(n), _ => {} } } for (o, _) in sp.order.drain(..) { if let MOrd::Expr(n) = o { out.push(n); } } }
         }
     }
 }
@@ -379,7 +398,7 @@ fn lex(s: &str, block: bool) -> Result<Vec<Tok>, Err> {
 
 // ---- parser (Python's precedence) -------------------------------------------------------------
 
-struct P { t: Vec<Tok>, i: usize, depth: usize, block: bool }
+struct P { t: Vec<Tok>, i: usize, depth: usize, block: bool, in_match: bool }
 
 const IS_NAMES: &str = "`is` takes a kind or class name (Error, Int, Float, Num, Text, Bool, List, Dict, or a class like Trip), or a list of them: `x is (Trip, Place)`";
 const IS_CHAIN: &str = "not allowed in an expression: `is` cannot chain with another comparison (write `(a == b) is Error`, or use `and`)";
@@ -394,10 +413,10 @@ fn kinds_compatible(a: &str, b: &str) -> bool { a == b || (a == "Error" && !VALU
 /// (keep in step with `call`: a test reads its arms)
 pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
-    "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "lines", "words", "spans",
+    "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -469,6 +488,18 @@ impl P {
     }
     fn comparison(&mut self) -> Result<Node, Err> {
         let a = self.arith()?;
+        if self.in_match {
+            if self.is_ci("contains") { self.next(); let b = self.arith()?; return Ok(Node::Compare(Box::new(b), vec![(Cmp::In, a)])); }
+            if self.is_ci("starts") || self.is_ci("ends") {
+                let f = if self.is_ci("starts") { "startswith" } else { "endswith" };
+                self.next();
+                if !self.is_ci("with") { return Err(format!("match: `{}` is followed by `with`", if f == "startswith" { "starts" } else { "ends" })); }
+                self.next();
+                let b = self.arith()?;
+                return Ok(Node::Call(f.into(), vec![a, b]));
+            }
+            if self.is_p("=") && matches!(self.t.get(self.i + 1), Some(Tok::P("~"))) { return Err("match: `=~` (a regex test) is not built: use `contains`, `starts with` or `ends with`".into()); }
+        }
         if self.is_kw("is") { return self.is_clause(a); }
         let mut ops = Vec::new();
         while let Some(c) = self.comp_op()? { let b = self.arith()?; ops.push((c, b)); }
@@ -553,6 +584,7 @@ impl P {
             } else if self.is_p("(") {
                 let f = match a { Node::Name(ref n) => n.clone(), Node::Const(V::None) => "None".to_string(), Node::Attr(..) => return Err("there are no methods: call a built-in as a function, `lower(x)` and not `x.lower()`; the built-ins are listed in docs/cliffvm.md".into()), _ => return Err("only the built-ins may be called: a call is `name(args)` with the name of a built-in".into()) };
                 self.next();
+                self.skip_nl();
                 let mut args = Vec::new();
                 let mut named: Vec<(String, Node)> = Vec::new();
                 while !self.is_p(")") {
@@ -569,7 +601,9 @@ impl P {
                     } else {
                         args.push(self.expr()?);
                     }
+                    self.skip_nl();
                     if !self.is_p(")") { self.expect(",")?; }
+                    self.skip_nl();
                 }
                 self.next();
                 if named.is_empty() { a = Node::Call(f, args); }
@@ -586,6 +620,116 @@ impl P {
             }
         }
         Ok(a)
+    }
+    fn is_ci(&self, k: &str) -> bool { matches!(self.peek(), Tok::Name(x) if x.eq_ignore_ascii_case(k)) }
+    /// `(var:Class)`, `(var)`, `(:Class)` or `()`: the name (made up when there is none) and the label.
+    fn m_node(&mut self, n: usize) -> Result<(String, Option<String>), Err> {
+        self.expect("(")?;
+        let anon = format!("_m{n}");
+        let r = match self.next() {
+            Tok::Ent(t) => match t.split_once(':') { Some((v, l)) if !l.contains(':') && !l.is_empty() => (v.to_string(), Some(l.to_string())), _ => return Err(format!("match: a node is (name:Class), not ({t})")) },
+            Tok::Name(v) => (v, None),
+            Tok::P(":") => match self.next() { Tok::Name(l) => (anon, Some(l)), _ => return Err("match: a label is a class name, (:Class)".into()) },
+            Tok::P(")") => { self.i -= 1; (anon, None) }
+            _ => return Err("match: a node is (name:Class)".into()),
+        };
+        self.expect(")")?;
+        Ok(r)
+    }
+    fn m_edge(&mut self) -> Result<Option<(bool, String)>, Err> {
+        let back = if self.is_p("<") { self.next(); true } else { false };
+        if !self.is_p("-") { if back { return Err("match: an edge is <-[:property]- or -[:property]->".into()); } return Ok(None); }
+        self.next();
+        if !self.is_p("[") { return Err("match: an edge is -[:property]-> or <-[:property]-".into()); }
+        self.next();
+        if !self.is_p(":") { return Err("match: an edge names its property after a colon, -[:property]->".into()); }
+        self.next();
+        let prop = match self.next() { Tok::Name(p) => p, _ => return Err("match: an edge names its property, -[:property]->".into()) };
+        self.expect("]")?;
+        if !self.is_p("-") { return Err("match: an edge ends with - or ->".into()); }
+        self.next();
+        if back { return Ok(Some((true, prop))); }
+        if !self.is_p(">") { return Err("match: an edge has a direction, -[:property]-> or <-[:property]-".into()); }
+        self.next();
+        Ok(Some((false, prop)))
+    }
+    fn parse_match(&mut self) -> Result<Node, Err> {
+        let was = self.in_match;
+        self.in_match = true;
+        let r = self.parse_match_clauses();
+        self.in_match = was;
+        r
+    }
+    fn tok_text(&self) -> String { match self.peek() { Tok::Name(n) => format!("`{n}`"), Tok::P(p) => format!("`{p}`"), Tok::Int(n) => n.to_string(), Tok::Float(f) => f.to_string(), Tok::Str(t) => format!("{t:?}"), Tok::Ent(t) | Tok::Seg(t) => format!("`{t}`"), Tok::End => "the end of the expression".into() } }
+    /// `count(x)`, `count(distinct x)`, `count(*)`, `sum(e)`, `avg(e)`, `min(e)`, `max(e)`, `collect(e)`: its kind, distinct, its argument and the text a column of it is named by.
+    fn m_agg(&mut self) -> Result<Option<(AggKind, bool, Option<Node>, String)>, Err> {
+        let kind = match self.peek() { Tok::Name(n) if matches!(self.t.get(self.i + 1), Some(Tok::P("("))) => match n.to_ascii_lowercase().as_str() { "count" => AggKind::Count, "sum" => AggKind::Sum, "avg" => AggKind::Avg, "min" => AggKind::Min, "max" => AggKind::Max, "collect" => AggKind::Collect, _ => return Ok(None) }, _ => return Ok(None) };
+        let name = match self.next() { Tok::Name(n) => n.to_ascii_lowercase(), _ => unreachable!() };
+        self.next();
+        let distinct = if self.is_ci("distinct") { self.next(); true } else { false };
+        let (arg, text) = if self.is_p("*") {
+            if kind != AggKind::Count { return Err(format!("match: `{name}(*)`: only count takes *")); }
+            self.next(); (None, "*".to_string())
+        } else {
+            let e = self.expr()?;
+            let t = match &e { Node::Name(n) => n.clone(), Node::Attr(b, a) => match &**b { Node::Name(n) => format!("{n}.{a}"), _ => String::new() }, _ => String::new() };
+            (Some(e), t)
+        };
+        self.expect(")")?;
+        let key = if text.is_empty() { String::new() } else { format!("{name}({}{text})", if distinct { "distinct " } else { "" }) };
+        Ok(Some((kind, distinct, arg, key)))
+    }
+    fn parse_match_clauses(&mut self) -> Result<Node, Err> {
+        let mut steps: Vec<MStep> = vec![];
+        let (v, l) = self.m_node(0)?;
+        if l.is_none() { return Err("match: the first node needs a class, (name:Class): it is what the rows are listed from".into()); }
+        steps.push(MStep { var: v, label: l, via: MVia::Class });
+        while let Some((back, prop)) = self.m_edge()? {
+            let (v, l) = self.m_node(steps.len())?;
+            if steps.iter().any(|s| s.var == v) { return Err(format!("match: {v} is named twice in the pattern: a name is bound once")); }
+            let from = steps.len() - 1;
+            steps.push(MStep { var: v, label: l, via: if back { MVia::Back(from, prop) } else { MVia::Fwd(from, prop) } });
+        }
+        let cond = if self.is_ci("where") { self.next(); Some(self.expr()?) } else { None };
+        if !self.is_ci("return") { return Err(format!("match: the pattern is followed by `where ...` or `return ...`, not {}", self.tok_text())); }
+        self.next();
+        let distinct = if self.is_ci("distinct") { self.next(); true } else { false };
+        let mut items: Vec<(String, MItem)> = vec![];
+        loop {
+            if matches!(self.peek(), Tok::End | Tok::P(")") | Tok::P("]") | Tok::P(";")) { return Err("match: `return` needs an item to return".into()); }
+            let (item, auto) = match self.m_agg()? {
+                Some((k, d, arg, key)) => (MItem::Agg(k, d, arg), key),
+                None => { let e = self.expr()?; let key = match &e { Node::Name(n) => n.clone(), Node::Attr(b, a) => match &**b { Node::Name(n) => format!("{n}.{a}"), _ => String::new() }, _ => String::new() }; (MItem::Plain(e), key) }
+            };
+            let key = if self.is_ci("as") { self.next(); match self.next() { Tok::Name(a) => a, _ => return Err("match: `as` names the column".into()) } } else if auto.is_empty() { return Err("match: write `<expression> as <name>`: only a name, `name.property` or `count(name)` is a column without one".into()) } else { auto };
+            items.push((key, item));
+            if self.is_p(",") { self.next(); } else { break; }
+        }
+        let aggregated = items.iter().any(|(_, i)| matches!(i, MItem::Agg(..)));
+        let mut order: Vec<(MOrd, bool)> = vec![];
+        if self.is_ci("order") {
+            self.next();
+            if !self.is_ci("by") { return Err("match: order by <expression> [desc]".into()); }
+            self.next();
+            loop {
+                let (o, text) = match self.m_agg()? {
+                    Some((_, _, _, key)) => match items.iter().position(|(k, _)| *k == key) { Some(ix) if !key.is_empty() => (MOrd::Col(ix), key), _ => return Err("match: order by an aggregate names one the return lists, `return count(a) ... order by count(a)`".into()) },
+                    None => { let e = self.expr()?; let text = match &e { Node::Name(n) => n.clone(), Node::Attr(b, a) => match &**b { Node::Name(n) => format!("{n}.{a}"), _ => String::new() }, _ => String::new() };
+                        match items.iter().position(|(k, _)| !text.is_empty() && *k == text) { Some(ix) if !steps.iter().any(|s| s.var == text) => (MOrd::Col(ix), text), _ => (MOrd::Expr(e), text) } }
+                };
+                if aggregated && matches!(o, MOrd::Expr(_)) { return Err(format!("match: with count, sum, avg, min, max or collect, order by names a returned column ({})", if text.is_empty() { "an expression is not one".to_string() } else { format!("`{text}` is not returned") })); }
+                let desc = if self.is_ci("desc") { self.next(); true } else { if self.is_ci("asc") { self.next(); } false };
+                order.push((o, desc));
+                if self.is_p(",") { self.next(); } else { break; }
+            }
+        }
+        let mut skip = 0usize; let mut limit = None;
+        loop {
+            if self.is_ci("skip") { self.next(); match self.next() { Tok::Int(n) if n >= 0 => skip = n as usize, _ => return Err("match: skip takes a whole number".into()) } }
+            else if self.is_ci("limit") { self.next(); match self.next() { Tok::Int(n) if n >= 0 => limit = Some(n as usize), _ => return Err("match: limit takes a whole number".into()) } }
+            else { break; }
+        }
+        Ok(Node::Match(Box::new(MatchSpec { steps, cond, items, distinct, order, skip, limit })))
     }
     fn atom(&mut self) -> Result<Node, Err> {
         match self.next() {
@@ -620,6 +764,11 @@ impl P {
                     "True" => { Ok(Node::Const(V::Bool(true))) }
                     "False" => { Ok(Node::Const(V::Bool(false))) }
                     "None" => { Ok(Node::Const(V::None)) }
+                    k if k.eq_ignore_ascii_case("match") && self.is_p("(") => self.parse_match(),
+                    k if self.in_match && k.eq_ignore_ascii_case("true") => Ok(Node::Const(V::Bool(true))),
+                    k if self.in_match && k.eq_ignore_ascii_case("false") => Ok(Node::Const(V::Bool(false))),
+                    k if self.in_match && k.eq_ignore_ascii_case("null") => Ok(Node::Const(V::None)),
+                    k if k.eq_ignore_ascii_case("optional") && self.is_ci("match") => Err("match: `optional match` is not built: a match lists the rows where the whole pattern holds".into()),
                     k if KEYWORDS.contains(&k) => Err(format!("not an expression: {:?}", k)),
                     _ => { Ok(Node::Name(n)) }
                 }
@@ -632,19 +781,24 @@ impl P {
                 if self.is_p(")") { self.next(); return Ok(Node::List(vec![])); }
                 let first = self.expr()?;
                 if self.is_p(")") { self.next(); return Ok(first); }
+                self.skip_nl();
                 let mut v = vec![first];
                 while self.is_p(",") {
                     self.next();
+                    self.skip_nl();
                     if self.is_p(")") { break; }
                     v.push(self.expr()?);
+                    self.skip_nl();
                 }
                 self.expect(")")?;
                 Ok(Node::List(v))
             }
             Tok::P("[") => {
                 let mut v = Vec::new();
+                self.skip_nl();
                 while !self.is_p("]") {
                     v.push(self.expr()?);
+                    self.skip_nl();
                     if self.is_kw("for") {
                         if v.len() != 1 { return Err("a comprehension starts the list: [x for x in xs]".into()); }
                         self.next();
@@ -652,26 +806,34 @@ impl P {
                         if !self.is_kw("in") { return Err("expected `in` in a comprehension".into()); }
                         self.next();
                         let iter = self.or_test()?;
+                        self.skip_nl();
                         let cond = if self.is_kw("if") { self.next(); Some(Box::new(self.or_test()?)) } else { None };
+                        self.skip_nl();
                         self.expect("]")?;
                         let elt = v.pop().unwrap();
                         return Ok(Node::Comp(Box::new(elt), var, Box::new(iter), cond));
                     }
                     if !self.is_p("]") { self.expect(",")?; }
+                    self.skip_nl();
                 }
                 self.next();
                 Ok(Node::List(v))
             }
             Tok::P("{") => {
                 let mut v = Vec::new();
+                self.skip_nl();
                 while !self.is_p("}") {
                     let k = self.expr()?;
+                    self.skip_nl();
                     if !self.is_p(":") { return Err("not allowed in an expression: Set (use a list [a, b]; distinct(list) drops the repeats)".into()); }
                     self.next();
+                    self.skip_nl();
                     let val = self.expr()?;
+                    self.skip_nl();
                     let key = match &k { Node::Const(V::Str(s)) => s.clone(), _ => return Err("a dict's keys are literal strings: write {'a': v}; a computed key is read as d[k]".into()) };
                     v.push((key, val));
                     if !self.is_p("}") { self.expect(",")?; }
+                    self.skip_nl();
                 }
                 self.next();
                 Ok(Node::Dict(v))
@@ -694,7 +856,7 @@ fn trailing(t: &Tok) -> String {
 /// A constructor's class and named arguments when `src` is exactly `Class(name: value, ...)`; the reason when it is not.
 pub fn parse_ctor(src: &str) -> Result<(String, Vec<(String, Node)>), String> {
     let toks = lex(src, false)?;
-    let mut p = P { t: toks, i: 0, depth: 0, block: false };
+    let mut p = P { t: toks, i: 0, depth: 0, block: false, in_match: false };
     let mut n = p.expr()?;
     if *p.peek() != Tok::End { return Err(trailing(p.peek())); }
     match &mut n {
@@ -712,13 +874,15 @@ pub fn parse_block(src: &str) -> Result<Node, Err> { parse_with(src, true) }
 
 fn parse_with(src: &str, block: bool) -> Result<Node, Err> {
     let toks = lex(src, block)?;
-    let mut p = P { t: toks, i: 0, depth: 0, block };
+    let mut p = P { t: toks, i: 0, depth: 0, block, in_match: false };
     let e = if block { p.block_body()? } else { p.expr()? };
     if *p.peek() != Tok::End { return Err(trailing(p.peek())); }
     Ok(e)
 }
 
 impl P {
+    /// A newline between the elements of a list, the entries of a dict or the arguments of a call is a space (in a block a newline is a `;`, which only a parenthesised block and a line's end mean).
+    fn skip_nl(&mut self) { while self.block && self.is_p(";") { self.next(); } }
     /// at `name =` (an assignment, not `==`): the start of a local line
     fn at_local(&self) -> bool {
         matches!(self.peek(), Tok::Name(_)) && matches!(self.t.get(self.i + 1), Some(Tok::P("=")))
@@ -775,6 +939,8 @@ pub trait World {
     fn is_class(&self, _eid: &str, _cls: &str) -> bool { false }
     /// `meta(eid)`: the metadata of an entity as a dict of names (class, parents, properties, getters, setters), no values. A null when it is not there or not loaded yet.
     fn meta(&self, _eid: &str) -> V { V::None }
+    /// `eval(entity, text)`: evaluate a block of text with `this` = the entity, in the reader's own evaluation (what it reads is read by the reader). An Error value when it cannot be.
+    fn eval_text(&self, _eid: &str, _src: &str) -> V { V::err("eval is not available in this evaluation") }
 }
 
 pub fn nullish(v: &V) -> bool { matches!(v, V::None | V::Nil(_)) }
@@ -878,6 +1044,81 @@ fn py_cmp(a: &V, b: &V) -> Option<std::cmp::Ordering> {
             Some(x.len().cmp(&y.len()))
         }
         _ => match (numf(a), numf(b)) { (Some(x), Some(y)) => x.partial_cmp(&y), _ => None },
+    }
+}
+
+/// Strict total order over all `V` values for sorting (`sort_by`, `match ... order by`):
+/// nulls (`None`/`Nil`) come first ascending (last descending), numbers compare by exact mathematical value
+/// (with `-0.0 == 0.0` and `NaN`s equal to each other after `+inf`), and mixed types separate by kind rank
+/// so `slice::sort_by` never sees a non-transitive comparator.
+fn cmp_total(a: &V, b: &V) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn rank(v: &V) -> u8 {
+        match v {
+            V::None | V::Nil(_) => 0,
+            V::Bool(_) | V::Int(_) | V::Float(_) => 1,
+            V::Str(_) => 2,
+            V::Ent(_) => 3,
+            V::List(_) => 4,
+            V::Dict(_) => 5,
+            V::Error(_) => 6,
+        }
+    }
+    fn cmp_int_float(i: i64, f: f64) -> Ordering {
+        if f.is_nan() { return Ordering::Less; }
+        if f.is_infinite() { return if f.is_sign_positive() { Ordering::Less } else { Ordering::Greater }; }
+        if f >= 9223372036854775808.0 { return Ordering::Less; }
+        if f < -9223372036854775808.0 { return Ordering::Greater; }
+        let t = f.trunc() as i64;
+        i.cmp(&t).then_with(|| {
+            let fr = f.fract();
+            if fr > 0.0 { Ordering::Less } else if fr < 0.0 { Ordering::Greater } else { Ordering::Equal }
+        })
+    }
+    fn cmp_float(x: f64, y: f64) -> Ordering {
+        match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => if x == 0.0 && y == 0.0 { Ordering::Equal } else { x.total_cmp(&y) },
+        }
+    }
+    let ra = rank(a);
+    let rb = rank(b);
+    if ra != rb { return ra.cmp(&rb); }
+    match (a, b) {
+        (V::None | V::Nil(_), V::None | V::Nil(_)) => Ordering::Equal,
+        (V::Bool(x), V::Bool(y)) => x.cmp(y),
+        (V::Bool(x), V::Int(y)) => i64::from(*x).cmp(y),
+        (V::Int(x), V::Bool(y)) => x.cmp(&i64::from(*y)),
+        (V::Bool(x), V::Float(y)) => cmp_int_float(i64::from(*x), *y),
+        (V::Float(x), V::Bool(y)) => cmp_int_float(i64::from(*y), *x).reverse(),
+        (V::Int(x), V::Int(y)) => x.cmp(y),
+        (V::Int(x), V::Float(y)) => cmp_int_float(*x, *y),
+        (V::Float(x), V::Int(y)) => cmp_int_float(*y, *x).reverse(),
+        (V::Float(x), V::Float(y)) => cmp_float(*x, *y),
+        (V::Str(x), V::Str(y)) => x.cmp(y),
+        (V::Ent(x), V::Ent(y)) => x.cmp(y),
+        (V::List(xs), V::List(ys)) => {
+            for (p, q) in xs.iter().zip(ys) {
+                let o = cmp_total(p, q);
+                if o != Ordering::Equal { return o; }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (V::Dict(xs), V::Dict(ys)) => {
+            let mut da: Vec<(&str, &V)> = xs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let mut db: Vec<(&str, &V)> = ys.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            da.sort_by(|p, q| p.0.cmp(q.0));
+            db.sort_by(|p, q| p.0.cmp(q.0));
+            for ((ka, va), (kb, vb)) in da.iter().zip(db.iter()) {
+                let o = ka.cmp(kb).then_with(|| cmp_total(va, vb));
+                if o != Ordering::Equal { return o; }
+            }
+            da.len().cmp(&db.len())
+        }
+        (V::Error(x), V::Error(y)) => x.text().cmp(&y.text()),
+        _ => unreachable!(),
     }
 }
 
@@ -1081,9 +1322,11 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             Ok(V::Str(if from.is_empty() { t } else { t.replace(&from, &to) }))
         }
         "startswith" => { argn(2)?; Ok(V::Bool(text_of(&a[0])?.starts_with(&text_of(&a[1])?))) }
+        "endswith" => { argn(2)?; Ok(V::Bool(text_of(&a[0])?.ends_with(&text_of(&a[1])?))) }
         "lines" => { argn(1)?; Ok(V::List(text_of(&a[0])?.lines().map(|l| V::Str(l.to_string())).collect())) }
         // the keys of a dict, in the order it holds them; a read still pending is an empty list (as `pluck`)
         "keys" => { argn(1)?; match &a[0] { V::Dict(d) => Ok(V::List(d.iter().map(|(k, _)| V::Str(k.clone())).collect())), V::None | V::Nil(_) => Ok(V::List(vec![])), _ => Err("keys(d): d is a dict".into()) } }
+        "eval" => { argn(2)?; match (&a[0], &a[1]) { (V::Str(id), V::Str(src)) | (V::Ent(id), V::Str(src)) => Ok(w.eval_text(id, src)), (V::None, _) | (V::Nil(_), _) | (_, V::None) | (_, V::Nil(_)) => Ok(V::None), _ => Err("eval(entity, text): an entity (this) and a text (a block: locals, then the value)".into()) } }
         "meta" => { argn(1)?; match &a[0] { V::Str(id) => Ok(w.meta(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("meta(eid): eid is an entity id".into()) } }
         "words" => { argn(1)?; Ok(V::List(text_of(&a[0])?.split_whitespace().map(|w| V::Str(w.to_string())).collect())) }
         "spans" => {      // the tokenizer (#1143): [{start, end, text}] of a layer, offsets in chars (docs/semtext-and-legs.md)
@@ -1121,13 +1364,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let mut out = l.clone();
             // None first going up, last going down; ties keep their order
             out.sort_by(|x, y| {
-                let (p, q) = (field(x), field(y));
-                let o = match (&p, &q) {
-                    (a, b) if nullish(a) && nullish(b) => std::cmp::Ordering::Equal,
-                    (a, _) if nullish(a) => std::cmp::Ordering::Less,
-                    (_, b) if nullish(b) => std::cmp::Ordering::Greater,
-                    _ => py_cmp(&p, &q).unwrap_or(std::cmp::Ordering::Equal),
-                };
+                let o = cmp_total(&field(x), &field(y));
                 if desc { o.reverse() } else { o }
             });
             Ok(V::List(out))
@@ -1236,7 +1473,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             // optional {head, head_slot}: a group's heading (DECIDED:), costed and shown once, with its first kept line
             let mut rows: Vec<(f64, f64, String, String, f64)> = l.iter().map(|r| (num(get(r, "prio")), num(get(r, "slot")), py_str(&get(r, "text")),
                 match get(r, "head") { V::Str(h) => h, _ => String::new() }, num(get(r, "head_slot")))).collect();
-            rows.sort_by(|x, y| (x.0, x.1).partial_cmp(&(y.0, y.1)).unwrap_or(std::cmp::Ordering::Equal));
+            rows.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
             let mut used = match a.get(2) { Some(V::Int(n)) => *n as f64, Some(V::Float(f)) => *f, _ => 0.0 };
             let mut kept: Vec<(f64, String)> = vec![];
             let mut heads: std::collections::HashSet<String> = Default::default();
@@ -1249,7 +1486,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
                 if new_head { heads.insert(head.clone()); kept.push((hslot, head)); }
                 kept.push((slot, t));
             }
-            kept.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+            kept.sort_by(|x, y| x.0.total_cmp(&y.0));
             Ok(V::List(kept.into_iter().map(|(_, t)| V::Str(t)).collect()))
         }
         "clip" => {
@@ -1413,6 +1650,7 @@ fn ev_node(n: &Node, env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> 
         Node::Neg(a) => ev_neg(a, env, w, m),
         Node::Compare(a, ops) => ev_compare(a, ops, env, w, m),
         Node::Comp(elt, var, iter, cond) => ev_comp(elt, var, iter, cond, env, w, m),
+        Node::Match(sp) => ev_match(sp, env, w, m),
         Node::Call(f, args) => ev_call(f, args, env, w, m),
         Node::Ent(parts) => ev_ent(parts, env, w, m),
         Node::Dyn(e) => match ev(e, env, w, m)? {
@@ -1614,6 +1852,121 @@ fn ev_comp(elt: &Node, var: &String, iter: &Node, cond: &Option<Box<Node>>, env:
             Ok(V::List(out))
         }
 
+/// `match` (#1143): the pattern's nodes are bound in order, each from the candidates its edge gives (the first from `instances`, a forward edge from the property of the node before it, a backward one from
+/// `referencing`); `where` keeps a binding, `return` makes the row (one item: its value; several: a dict by column), then `order by`, `distinct`, `skip`, `limit`. Each candidate costs a step, as an element of a
+/// comprehension does; what is read is read through the world, so the reader depends on it as on any read.
+fn ev_match(sp: &MatchSpec, env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
+    let mut env2 = Env::child(env);
+    for s in &sp.steps { env2.vars.push((s.var.clone(), V::None)); }
+    let mut leaves: Vec<MLeaf> = vec![];
+    if let Some(e) = m_walk(0, sp, &mut env2, w, m, &mut leaves)? { return Ok(e); }
+    let aggregated = sp.items.iter().any(|(_, i)| matches!(i, MItem::Agg(..)));
+    // the rows: one per binding, or one per group of the plain items when something is aggregated
+    let mut rows: Vec<(Vec<V>, V)> = vec![];   // (order keys, the row)
+    let make = |vals: Vec<V>| -> V { if vals.len() == 1 { vals.into_iter().next().unwrap() } else { V::Dict(sp.items.iter().map(|(k, _)| k.clone()).zip(vals).collect()) } };
+    let okeys = |vals: &[V], ex: &[V]| -> Vec<V> { let mut e = ex.iter(); sp.order.iter().map(|(o, _)| match o { MOrd::Col(i) => vals[*i].clone(), MOrd::Expr(_) => e.next().cloned().unwrap_or(V::None) }).collect() };
+    if !aggregated {
+        for l in leaves { let k = okeys(&l.vals, &l.keys); rows.push((k, make(l.vals))); }
+    } else {
+        let mut groups: Vec<(String, Vec<V>, Vec<Vec<V>>)> = vec![];   // (group text, the plain values, the arguments of each aggregate item per row)
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let plain_ix: Vec<usize> = sp.items.iter().enumerate().filter(|(_, (_, i))| matches!(i, MItem::Plain(_))).map(|(i, _)| i).collect();
+        for l in &leaves {
+            let g = format!("{:?}", plain_ix.iter().map(|i| &l.vals[*i]).collect::<Vec<_>>());
+            let ix = *at.entry(g.clone()).or_insert_with(|| { groups.push((g, plain_ix.iter().map(|i| l.vals[*i].clone()).collect(), vec![vec![]; sp.items.len()])); groups.len() - 1 });
+            for (i, (_, it)) in sp.items.iter().enumerate() { if matches!(it, MItem::Agg(..)) { groups[ix].2[i].push(l.vals[i].clone()); } }
+        }
+        if groups.is_empty() && plain_ix.is_empty() { groups.push((String::new(), vec![], vec![vec![]; sp.items.len()])); }   // no group, no rows: still the one row of totals
+        for (_, plain, args) in groups {
+            let mut vals = Vec::with_capacity(sp.items.len());
+            let mut pi = plain.into_iter();
+            for (i, (_, it)) in sp.items.iter().enumerate() {
+                vals.push(match it { MItem::Plain(_) => pi.next().unwrap_or(V::None), MItem::Agg(k, d, arg) => m_aggregate(*k, *d, arg.is_none(), &args[i]) });
+            }
+            let k = okeys(&vals, &[]);
+            rows.push((k, make(vals)));
+        }
+    }
+    if !sp.order.is_empty() {
+        rows.sort_by(|a, b| {
+            for (i, (_, desc)) in sp.order.iter().enumerate() {
+                let o = cmp_total(&a.0[i], &b.0[i]);
+                if o != std::cmp::Ordering::Equal { return if *desc { o.reverse() } else { o }; }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    let mut out: Vec<V> = rows.into_iter().map(|r| r.1).collect();
+    if sp.distinct { let mut seen = std::collections::HashSet::new(); out.retain(|v| seen.insert(format!("{v:?}"))); }
+    let out: Vec<V> = out.into_iter().skip(sp.skip).take(sp.limit.unwrap_or(usize::MAX)).collect();
+    Ok(V::List(out))
+}
+
+/// One aggregate over the argument values of a group (a null is not counted, summed or collected; `count(*)` counts every row).
+fn m_aggregate(k: AggKind, distinct: bool, star: bool, vals: &[V]) -> V {
+    let mut vs: Vec<&V> = if star { vals.iter().collect() } else { vals.iter().filter(|v| !matches!(v, V::None | V::Nil(_))).collect() };
+    if distinct { let mut seen = std::collections::HashSet::new(); vs.retain(|v| seen.insert(format!("{v:?}"))); }
+    let num = |v: &V| match v { V::Int(n) => Some(*n as f64), V::Float(f) => Some(*f), _ => None };
+    match k {
+        AggKind::Count => V::Int(vs.len() as i64),
+        AggKind::Collect => V::List(vs.into_iter().cloned().collect()),
+        AggKind::Sum => { if vs.iter().all(|v| matches!(v, V::Int(_))) { V::Int(vs.iter().map(|v| if let V::Int(n) = v { *n } else { 0 }).sum()) } else { V::Float(vs.iter().filter_map(|v| num(v)).sum()) } }
+        AggKind::Avg => { let n: Vec<f64> = vs.iter().filter_map(|v| num(v)).collect(); if n.is_empty() { V::None } else { V::Float(n.iter().sum::<f64>() / n.len() as f64) } }
+        AggKind::Min | AggKind::Max => {
+            let mut best: Option<&V> = None;
+            for v in vs { best = match best { None => Some(v), Some(b) => { let o = py_cmp(v, b); if (k == AggKind::Min && o.map_or(false, |o| o.is_lt())) || (k == AggKind::Max && o.map_or(false, |o| o.is_gt())) { Some(v) } else { Some(b) } } } }
+            best.cloned().unwrap_or(V::None)
+        }
+    }
+}
+
+/// One binding that passed `where`: the value of each return item (an aggregate's argument, or nothing for count(*)) and the order keys that are expressions.
+struct MLeaf { vals: Vec<V>, keys: Vec<V> }
+
+fn m_candidates(i: usize, sp: &MatchSpec, env: &Env, w: &dyn World) -> Result<Vec<String>, V> {
+    let s = &sp.steps[i];
+    let label = s.label.as_deref().unwrap_or("Entity");
+    let from = |j: usize| -> Option<String> { match env.get(&sp.steps[j].var) { Some(V::Ent(e)) => Some(e.clone()), _ => None } };
+    let ids: Vec<String> = match &s.via {
+        MVia::Class => match w.host("instances", &[V::Str(label.to_string())]) {
+            Some(Ok(V::List(l))) => l.into_iter().filter_map(|v| if let V::Ent(e) = v { Some(e) } else { None }).collect(),
+            Some(Ok(e @ V::Error(_))) => return Err(e),
+            Some(Err(e)) => return Err(V::err(e)),
+            _ => vec![],
+        },
+        MVia::Fwd(j, prop) => {
+            let Some(e) = from(*j) else { return Ok(vec![]) };
+            let id = |v: &V| match v { V::Ent(x) | V::Str(x) => Some(x.clone()), _ => None };
+            match w.attr(&e, prop) { V::List(l) => l.iter().filter_map(id).collect(), v => id(&v).into_iter().collect() }
+        }
+        MVia::Back(j, prop) => { let Some(e) = from(*j) else { return Ok(vec![]) }; w.refs(&e, prop) }
+    };
+    Ok(if matches!(s.via, MVia::Class) { ids } else { ids.into_iter().filter(|e| w.is_class(e, label)).collect() })
+}
+
+fn m_walk(i: usize, sp: &MatchSpec, env: &mut Env, w: &dyn World, m: &mut Meter, rows: &mut Vec<MLeaf>) -> Result<Option<V>, Err> {
+    if i == sp.steps.len() {
+        if let Some(c) = &sp.cond { let cv = ev(c, env, w, m)?; if let V::Error(_) = cv { return Ok(Some(cv)); } if !truthy(&cv) { return Ok(None); } }
+        let mut vals = Vec::with_capacity(sp.items.len());
+        for (_, it) in &sp.items {
+            let v = match it { MItem::Plain(n) | MItem::Agg(_, _, Some(n)) => ev(n, env, w, m)?, MItem::Agg(_, _, None) => V::Bool(true) };
+            if let V::Error(_) = v { return Ok(Some(v)); }
+            vals.push(v);
+        }
+        let mut keys = vec![];
+        for (o, _) in &sp.order { if let MOrd::Expr(n) = o { keys.push(ev(n, env, w, m)?); } }
+        rows.push(MLeaf { vals, keys });
+        return Ok(None);
+    }
+    let cands = match m_candidates(i, sp, env, w) { Ok(c) => c, Err(e) => return Ok(Some(e)) };
+    for e in cands {
+        m.b.charge(1)?;
+        env.vars[i].1 = V::Ent(e);
+        if let Some(x) = m_walk(i + 1, sp, env, w, m, rows)? { return Ok(Some(x)); }
+    }
+    Ok(None)
+}
+
 const FOLD_USE: &str = "fold(init, [step for x in xs]): a start value, then a comprehension whose step reads `acc` (the value so far) and `x`";
 
 /// `fold(init, [step for x in xs if keep])` (#1143, operator 2026-11-15): `acc` is `init`; for each x the `if` (it sees `acc` and `x`) may skip it,
@@ -1709,5 +2062,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cmp_total_is_a_strict_total_order_across_all_value_kinds() {
+        use super::{cmp_total, V};
+        use std::cmp::Ordering;
+        let samples = vec![
+            V::None,
+            V::nil("absent"),
+            V::Bool(false),
+            V::Bool(true),
+            V::Int(i64::MIN),
+            V::Int(-1),
+            V::Int(0),
+            V::Float(-0.0),
+            V::Float(0.0),
+            V::Float(1.5),
+            V::Int(1),
+            V::Int(9_007_199_254_740_992),
+            V::Float(9_007_199_254_740_992.0),
+            V::Int(9_007_199_254_740_993),
+            V::Int(i64::MAX),
+            V::Float(f64::NEG_INFINITY),
+            V::Float(f64::INFINITY),
+            V::Float(f64::NAN),
+            V::Float(-f64::NAN),
+            V::Str(String::new()),
+            V::Str("a".into()),
+            V::Str("b".into()),
+            V::Ent("A:1".into()),
+            V::Ent("B:2".into()),
+            V::List(vec![]),
+            V::List(vec![V::None]),
+            V::List(vec![V::Int(1), V::Str("x".into())]),
+            V::Dict(vec![("b".into(), V::Int(1)), ("a".into(), V::None)]),
+            V::Dict(vec![("a".into(), V::None), ("b".into(), V::Int(2))]),
+            V::err("alpha"),
+            V::err("beta"),
+        ];
+        for (i, a) in samples.iter().enumerate() {
+            assert_eq!(cmp_total(a, a), Ordering::Equal, "reflexivity at {i}");
+            for (j, b) in samples.iter().enumerate() {
+                let ab = cmp_total(a, b);
+                let ba = cmp_total(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry at ({i}, {j})");
+                for (k, c) in samples.iter().enumerate() {
+                    let bc = cmp_total(b, c);
+                    let ac = cmp_total(a, c);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity < at ({i},{j},{k})");
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(ac, Ordering::Equal, "transitivity == at ({i},{j},{k})");
+                    }
+                    if ab == Ordering::Equal {
+                        assert_eq!(ac, bc, "congruence == at ({i},{j},{k})");
+                    }
+                }
+            }
+        }
+        // Repeatedly sort permutations to exercise smallsort/driftsort's total-order guard.
+        let mut big: Vec<V> = samples.iter().chain(samples.iter().rev()).cloned().collect();
+        big.sort_by(cmp_total);
+        big.sort_by(|a, b| cmp_total(b, a));
     }
 }

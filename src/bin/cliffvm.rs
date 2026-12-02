@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cliffvm::cli::{self, Cmd};
 
-#[cfg(feature = "alloc-stats")]
+#[cfg(feature = "live-bytes")]
 #[global_allocator]
 static ALLOC: cliffvm::alloc_stats::Counting = cliffvm::alloc_stats::Counting;
 
@@ -22,7 +22,9 @@ fn main() {
                 libc::signal(libc::SIGINT, on_term as *const () as usize);
             }
             let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from(std::env::args().next().unwrap_or_default()));
-            std::process::exit(cli::serve(&s, &exe, &STOP));
+            let code = cli::serve(&s, &exe, &STOP);
+            cliffvm::channel::close_all();   // the programs a channel kept open must not outlive the seat
+            std::process::exit(code);
         }
         Ok(Cmd::Mint(m)) => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
@@ -40,7 +42,9 @@ fn main() {
                 libc::signal(libc::SIGTERM, on_term as *const () as usize);
                 libc::signal(libc::SIGINT, on_term as *const () as usize);
             }
-            std::process::exit(cli::run(&r, &STOP));
+            let code = cli::run(&r, &STOP);
+            cliffvm::channel::close_all();
+            std::process::exit(code);
         }
         Err(e) => { eprintln!("cliffvm: {e}\n{}", cli::USAGE); std::process::exit(64); }
     }

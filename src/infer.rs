@@ -346,6 +346,7 @@ pub fn infer_expr(n: &Node, env: &Env) -> Ty {
         }
         Node::Call(f, args) => call_ty(f, args, env),
         Node::Ctor(c, args) => { for (_, a) in args { infer_expr(a, env); } Ty::entity(c) }
+        Node::Match(_) => Ty::list(Ty::any()),   // the pattern's names are bound by the pattern itself: a list of whatever it returns
         // an entity stays what it is, a text that names one is an entity whose class is not known
         Node::Dyn(e) => { let t = infer_expr(e, env); if !t.any && !t.kinds.is_empty() && t.kinds.iter().all(|k| matches!(k, Kind::Entity(_))) { t } else { Ty::any() } }
         Node::Ent(parts) => {
@@ -478,8 +479,9 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "why" => { ar(1, 1); Ty::any() }   // a reason is a text or an entity (a Pending, Absent, Refused or Collected, or a pack's own): Any, so `.cls` and `.text` are not findings
         "lower" | "strip" | "plain" | "unspeak" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::text() }
         "replace" => { if ar(3, 3) { for i in 0..3 { chk(i, Acc::Text); } } Ty::text() }
-        "startswith" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::bool() }
+        "startswith" | "endswith" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::bool() }
         "keys" => { ar(1, 1); Ty::list(Ty::text()) }
+        "eval" => { ar(2, 2); Ty::any() }   // the value of a block of text: Any
         "meta" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::dict() }   // the names of an entity (#1143)
         "lines" | "words" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::list(Ty::text()) }
         "spans" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::list(Ty::dict()) }   // [{start, end, text}] (#1143)
@@ -640,6 +642,7 @@ pub fn infer_packs(texts: &[&str]) -> Result<Vec<(String, PackReport)>, String> 
                         continue;
                     }
                     if tgt == END { if let Some(v) = scopes.pop() { env.vars = v; } continue; }
+                    if tgt == crate::syntax::SUPER { continue; }
                     if tgt == LET {
                         let t = match parse(rhs) { Ok(n) => infer_expr(&n, &env), Err(_) => Ty::any() };
                         env.vars.insert(field.clone(), t);
@@ -719,6 +722,7 @@ fn walk_reads(n: &Node, env: &Env, out: &mut Vec<Read>) {
             }
         }
         Node::Ctor(_, args) => for (_, x) in args { walk_reads(x, env, out) },
+        Node::Match(_) => {}
         Node::Ent(parts) => for p in parts { if let EntPart::Key(k) = p { walk_reads(k, env, out) } },
         Node::Dyn(e) => walk_reads(e, env, out),
     }

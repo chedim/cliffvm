@@ -49,6 +49,20 @@ pub const BOOT_WRITER: &str = "host:boot";
 pub const PACK_PREFIX: &str = "Pack:";
 pub const PACK_CLASS: &str = "Pack";
 pub const PACK_WRITER: &str = "pack";
+/// For each write of a batch that `counts`: is it the LAST one of its (eid, prop) among those that count? (the "last value of each property in the round" a reaction reports).
+/// One pass over the batch. (It was a scan of every later write per write: a batch of a rebuild's size, 100,000 writes, cost minutes, and a model's write in it waited for them.)
+pub fn last_of_each(out: &[J], counts: impl Fn(&J) -> bool) -> Vec<bool> {
+    let mut keep = vec![false; out.len()];
+    let mut last: std::collections::HashMap<(&J, &J), usize> = std::collections::HashMap::new();   // (eid, prop) -> the index of its last counting write
+    for (i, w) in out.iter().enumerate() {
+        if counts(w) { last.insert((&w["eid"], &w["prop"]), i); }
+    }
+    for (i, w) in out.iter().enumerate() {
+        if counts(w) { keep[i] = last.get(&(&w["eid"], &w["prop"])) == Some(&i); }
+    }
+    keep
+}
+
 /// The pack the host itself marks privileged (packs/boot.c1f): the root of trust.
 
 /// The store writer for an engine write (fields_live.stamp_writer): derived.
@@ -172,6 +186,16 @@ pub struct Host {
     journal: Mutex<Vec<Line>>,
     /// the key of the NEXT stored journal line: continues from the highest stored key at open (the in-memory `journal` holds this run's lines only), so a restart appends and never replaces
     journal_next: std::sync::atomic::AtomicU64,
+    /// the model calls the engine queued (`Fields.calls`) that `pump` turns into `LlmCall:<n>` entities, and the next number
+    llm_calls: Mutex<Vec<J>>,
+    llm_next: std::sync::atomic::AtomicU64,
+    /// the writes to another namespace's entities, taken from the engine and not yet handed to the owner's link, and the counter that names them
+    fwd_q: Mutex<Vec<(String, String, J, String)>>,
+    fwd_next: std::sync::atomic::AtomicU64,
+    /// the foreign entities whose read was refused because no link is up to their namespace (so each is told once)
+    refused_reads: Mutex<std::collections::HashSet<String>>,
+    /// the writes for the peers' drivers (a page's stay on its link's row for now)
+    peer_out: Mutex<Vec<(String, String, J, String)>>,
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
     waiter: Option<crate::store::Waiter>,
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
@@ -194,6 +218,7 @@ pub struct Host {
     /// the memory policy (`evict_under_pressure`): its config (the boot facts) and the injected reading (tests)
     memory: Mutex<MemoryConfig>,
     rss_reading: Mutex<Option<RssReading>>,
+    relief: Mutex<Option<Relief>>,
 }
 
 /// The memory policy's configuration: the boot facts `memory_budget_mb`, `unload_soft`, `unload_hard`, `unload_batch` (none of them has a default number).
@@ -231,6 +256,32 @@ pub fn physical_memory_bytes() -> Option<u64> {
 pub fn physical_memory_bytes() -> Option<u64> { None }
 /// A resident-size reading in bytes (None: unreadable): the real one is `process_rss`; a test injects its own.
 pub type RssReading = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+/// What an eviction pass does with the memory it freed: by default `give_back_freed_pages` (a test counts the calls).
+pub type Relief = Box<dyn Fn() + Send + Sync>;
+
+/// THE SIZE THE MEMORY POLICY JUDGES (#1143, Memo 2026-11-29): the LIVE bytes the counting allocator knows (what the process holds), and only where none is installed the physical footprint (`process_rss`),
+/// which also counts the pages the allocator has freed and kept. A process that held 0.3 GB of data but kept 3 GB of freed pages sat over its line for ever and evicted and reloaded without end.
+pub fn pressure_bytes(live: Option<u64>, footprint: Option<u64>) -> Option<u64> { live.or(footprint) }
+
+/// The live bytes now, when the counting allocator is installed (`live-bytes`, on in the app).
+pub fn live_bytes() -> Option<u64> {
+    #[cfg(feature = "live-bytes")]
+    { crate::alloc_stats::live_if_counting() }
+    #[cfg(not(feature = "live-bytes"))]
+    { None }
+}
+
+/// Give the pages the allocator has freed back to the system: macOS `malloc_zone_pressure_relief` (every zone, no goal), glibc `malloc_trim`. What an eviction pass frees is otherwise kept by the allocator and
+/// counted in the footprint. Nothing to do where neither exists.
+pub fn give_back_freed_pages() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" { fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t; }
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe { libc::malloc_trim(0); }
+}
 
 struct Pending { row: Option<(String, Map<String, J>, Map<String, J>)>, dirty: bool, updated: f64, by: Option<String> }
 
@@ -258,7 +309,10 @@ fn held_by_virtual(core: &Core, f: &Fields) -> std::collections::HashSet<String>
     out
 }
 
-/// The resident set size of this process in bytes: `/proc/self/statm` on Linux, `task_info(MACH_TASK_BASIC_INFO)` on macOS; None elsewhere or when unreadable.
+/// The memory this process HOLDS, in bytes (what the memory policy compares with its budget): `/proc/self/statm` resident pages on Linux; on macOS the PHYSICAL FOOTPRINT
+/// (`proc_pid_rusage`, `ri_phys_footprint`: what Activity Monitor and `footprint` call memory), not the resident size, which still counts the freed memory the allocator has not
+/// handed back (Memo, 2026-11-27: resident 5.1 GB, footprint 614 MB; the policy read the resident size and evicted for ever). The resident size is the fallback when the footprint
+/// cannot be read; None elsewhere or when unreadable.
 #[cfg(target_os = "linux")]
 pub fn process_rss() -> Option<u64> {
     let t = std::fs::read_to_string("/proc/self/statm").ok()?;
@@ -270,6 +324,8 @@ pub fn process_rss() -> Option<u64> {
 #[allow(deprecated)]
 pub fn process_rss() -> Option<u64> {
     unsafe {
+        let mut ri: libc::rusage_info_v2 = std::mem::zeroed();
+        if libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, &mut ri as *mut _ as *mut libc::rusage_info_t) == 0 && ri.ri_phys_footprint > 0 { return Some(ri.ri_phys_footprint); }
         let mut info: libc::mach_task_basic_info = std::mem::zeroed();
         let mut count = (std::mem::size_of::<libc::mach_task_basic_info>() / std::mem::size_of::<libc::natural_t>()) as libc::mach_msg_type_number_t;
         let rc = libc::task_info(libc::mach_task_self(), libc::MACH_TASK_BASIC_INFO as libc::task_flavor_t, &mut info as *mut _ as libc::task_info_t, &mut count);
@@ -363,12 +419,15 @@ impl Host {
         }
         let mut fields = Fields::goalgraph();
         core.mapped = fields.mapped_handle();
-        core.members = fields.members_handle(); core.storage = fields.storage_handle();   // the core reads the classes' modes too (`.pinned`)
+        core.members = fields.members_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
         fields.inbound_by_host = true;
         fields.recall = true;   // the guard of `recall:dials`: a write that fails its guard is put back (fields.rs `recall_on`)
         fields.calls_refused = true;
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
-        Ok(Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), clock: o.clock, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default() })
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
+        if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
+        Ok(h)
     }
 
     /// Whether the named pack holds the privilege (exempt from rule B): the packs of the first app (the root of trust, by the host), any other by a
@@ -587,10 +646,27 @@ impl Host {
             let now = self.now();
             { let g = self.eng(); if let Some(st) = &g.0.store { st.fire_due(now); } }   // the Cron timers that are due at THIS host's clock answer (a fake clock in a test; no thread waits)
             let inbound = { let g = self.eng(); g.0.inbound() };
-            let had = !inbound.is_empty();
+            let mut had = !inbound.is_empty();
             for (e, cls, props) in inbound { self.born_at(now, &e, &cls, props, DOOR_WRITER); }
+            // the model calls a setter asked for: one `LlmCall:<n>` entity each, born here (an effect's request, never journaled: a replay asks again through its setters)
+            let asked: Vec<J> = std::mem::take(&mut *self.llm_calls.lock().unwrap_or_else(|e| e.into_inner()));
+            for c in asked {
+                let n = self.llm_next.fetch_add(1, Ordering::SeqCst);
+                let props = match c { J::Object(m) => m, other => { let mut m = Map::new(); m.insert("prompt".into(), other); m } };
+                self.inject_born(now, &format!("{}:{n}", crate::fields::LLM_CLASS), crate::fields::LLM_CLASS, props, "field:llm", &stamp_virtual_writer("llm"), None);
+                had = true;
+            }
+            // the writes a setter made to an entity another namespace owns go to its OWNER: appended to the pending writes of the owner's link (the `wr` of the link, state of the Rust driver: no entity is made for a
+            // write), which carries them. Nobody linked for that namespace: the WRITER is refused, on the spot, as for any refused write.
+            let sent: Vec<(String, String, J, String)> = std::mem::take(&mut *self.fwd_q.lock().unwrap_or_else(|e| e.into_inner()));
+            for (id, prop, value, by) in sent {
+                if id.split_once("::").is_none() { continue }
+                self.peer_out.lock().unwrap_or_else(|e| e.into_inner()).push((id, prop, value, by));   // the links of that namespace carry it (peers.rs, pagelink.rs)
+                had = true;
+            }
             { let mut g = self.eng(); let (core, f, seq) = &mut *g; f.settle(core, &NullHost, now, seq); }
             let applied = self.drain_apply();
+            if self.refuse_unlinked_reads() { had = true; }   // a read of a namespace no link is up to says so
             if !applied && !had { break; }
         }
     }
@@ -637,13 +713,54 @@ impl Host {
         if let Some(w) = &self.waiter { w.interrupt_all(); }
     }
 
+    // ---- writes to another namespace's entities: carried by the link of that namespace (peers.rs), refused to the writer when it cannot be ------------------------------------------------------
+    /// A link to `ns` is up (a peer said hello) or gone: a write to an entity of that namespace is carried while it is up, and refused in the round of the write when it is not.
+    pub fn set_linked(&self, ns: &str, up: bool) { let mut g = self.eng(); if up { g.0.linked.insert(ns.to_string()); } else { g.0.linked.remove(ns); } }
+    /// Tell the WRITER of a write that its owner refused it (or left before answering): the `refused` receipt on it, as for any refused write.
+    pub fn refuse(&self, writer: &str, reason: String) {
+        let now = self.now();
+        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, writer, reason, now, &mut s); *seq = s; }
+        self.drain_apply();
+    }
+    /// A read of an entity of a namespace no link is up to would be `pending` for ever (nobody can answer): it is refused instead, once per entity, in the words of a refused write. When the link comes up the owner's
+    /// answer replaces it (the key is let go here, and the driver asks for what the engine reads); when the link goes, what was read says so. -> whether any was refused.
+    fn refuse_unlinked_reads(&self) -> bool {
+        let keys = self.link_keys();
+        let linked = self.eng().0.linked.clone();
+        let mut done = self.refused_reads.lock().unwrap_or_else(|e| e.into_inner());
+        let live: std::collections::HashSet<&String> = keys.iter().map(|(e, _)| e).collect();
+        done.retain(|e| live.contains(e));
+        let mut todo: Vec<(String, String)> = vec![];
+        for (eid, _) in &keys {
+            let ns = eid.split_once("::").map_or("", |x| x.0);
+            if linked.contains(ns) { done.remove(eid); continue }
+            if done.insert(eid.clone()) { todo.push((eid.clone(), ns.to_string())); }
+        }
+        drop(done);
+        let any = !todo.is_empty();
+        for (eid, ns) in todo { let rev = self.fwd_next.fetch_add(1, Ordering::SeqCst) as f64; self.feed_val(&eid, crate::fields::LinkVal::Refused(format!("{ns} is not connected")), rev); }
+        any
+    }
+    /// The writes to another namespace's entities that a link carries: (id, prop, value, the writer's entity), those whose namespace `mine` says are this link's, taken once.
+    pub fn take_forwarded(&self, mine: &dyn Fn(&str) -> bool) -> Vec<(String, String, J, String)> {
+        let mut q = self.peer_out.lock().unwrap_or_else(|e| e.into_inner());
+        let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *q).into_iter().partition(|(id, ..)| mine(id.split_once("::").map_or("", |x| x.0)));
+        *q = keep;
+        take
+    }
+    /// What the engine reads of other namespaces now, as (eid, prop): what the owners' links are asked for.
+    pub fn link_keys(&self) -> Vec<(String, String)> { self.eng().1.link_keys() }
+
     // ---- the engine's output -----------------------------------------------------------------------------------------
     /// Take what the engine did since the last drain and apply it to the store, stamped. -> whether there was any.
     fn drain_apply(&self) -> bool {
         crate::span!("drain_apply");
         let _t = self.txn();
         self.fault_wanted();
-        let (out, _calls) = { let mut g = self.eng(); let f = &mut g.1; (std::mem::take(&mut f.out), std::mem::take(&mut f.calls)) };
+        let (out, calls) = { let mut g = self.eng(); let f = &mut g.1; (std::mem::take(&mut f.out), std::mem::take(&mut f.calls)) };
+        if !calls.is_empty() { self.llm_calls.lock().unwrap_or_else(|e| e.into_inner()).extend(calls); }   // the next `pump` births them
+        let fwd = { let mut g = self.eng(); std::mem::take(&mut g.1.fwd) };
+        if !fwd.is_empty() { self.fwd_q.lock().unwrap_or_else(|e| e.into_inner()).extend(fwd); }   // the next `pump` births them
         let any = !out.is_empty();
         let ts = self.stamp_ts();
         let reactions = self.reactions_of(&out);
@@ -742,14 +859,14 @@ impl Host {
         let cfg = self.memory.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (Some(mb), Some(batch)) = (cfg.budget_mb, cfg.batch) else { return false };
         if batch == 0 { return false; }
-        let rss = match &*self.rss_reading.lock().unwrap_or_else(|e| e.into_inner()) { Some(f) => f(), None => process_rss() };
+        let rss = match &*self.rss_reading.lock().unwrap_or_else(|e| e.into_inner()) { Some(f) => f(), None => pressure_bytes(live_bytes(), process_rss()) };
         let Some(rss) = rss else { return false };
         let b = (mb << 20) as f64;
         if !(rss as f64 >= b * cfg.hard.unwrap_or(1.0) || cfg.soft.map_or(false, |s| rss as f64 >= b * s)) { return false; }
         let go: Vec<String> = {
             let g = self.eng(); let (core, f, _) = &*g;
             let held = held_by_virtual(core, f);
-            let mut cold: Vec<(u64, &String)> = core.docs.iter().filter(|(k, _)| !held.contains(*k) && core.pinned_reason(k).is_none()).map(|(k, e)| (e.touched.get(), k)).collect();
+            let mut cold: Vec<(u64, &String)> = core.docs.iter().filter(|(k, _)| !held.contains(*k) && core.pinned_reason(k).is_none()).map(|(k, e)| (e.touched.load(std::sync::atomic::Ordering::Relaxed), k)).collect();
             let n = (batch as usize).min(cold.len());
             if n == 0 { return false; }
             if n < cold.len() { cold.select_nth_unstable(n - 1); cold.truncate(n); }
@@ -757,6 +874,7 @@ impl Host {
         };
         { let db = self.db.lock().unwrap_or_else(|e| e.into_inner()); self.flush(&db); }
         { let mut g = self.eng(); let (core, f, _) = &mut *g; f.unload_many(core, &go); }
+        match &*self.relief.lock().unwrap_or_else(|e| e.into_inner()) { Some(f) => f(), None => give_back_freed_pages() }
         true
     }
 
@@ -764,16 +882,17 @@ impl Host {
     /// getters' writes, each `{eid, prop, new, by, why}`; `why` is the reason of a null). The door's own bookkeeping (Request, Return, Pack entities) and the
     /// write itself are left out.
     fn reactions_of(&self, out: &[J]) -> Vec<(String, J)> {
-        let asked: Vec<String> = out.iter().filter(|w| w["prop"] == "mc_done" && (w["writer"] == "field:mcp-write" || w["writer"] == "field:cliff-run")).filter_map(|w| w["eid"].as_str().map(String::from)).collect();
+        let asked: Vec<String> = out.iter().filter(|w| w["prop"] == "mc_done" && w["eid"].as_str().map_or(false, |e| e.starts_with("Request:")) && w["writer"].as_str().map_or(false, |x| x.starts_with("field:"))).filter_map(|w| w["eid"].as_str().map(String::from)).collect();
         if asked.is_empty() { return vec![]; }
         let g = self.eng();
         // a reaction is a REAL change: not a verb slot being consumed (`direct:consumed`, `call-consumed`), and not a birth's silent compute of a getter to none WITHOUT a reason (`rebuild`: none to none; a none that says why stays)
-        let derived = |w: &J| w["writer"].as_str().map_or(false, |x| x.starts_with("field:") && x != "field:mcp-write" && x != "field:cliff-run"
+        let derived = |w: &J| w["writer"].as_str().map_or(false, |x| x.starts_with("field:") && x != "field:mcp-write"   // `cliff-run` is the setter that runs a block: what the block writes is a reaction (the Request's own bookkeeping is left out below, by its class)
             && !x.ends_with("consumed"));
+        let last = last_of_each(out, &derived);
         let list: Vec<J> = out.iter().enumerate()
             .filter(|(_, w)| derived(w) && w.get("prop").is_some() && w["prop"] != "parents" &&   // the class list is the engine's, not a property the model sees (operator 2026-11-14)
                 w["eid"].as_str().map_or(false, |e| !e.starts_with("Request:") && !e.starts_with("Return:") && !e.starts_with(PACK_PREFIX)))
-            .filter(|(i, w)| !out[i + 1..].iter().any(|x| derived(x) && x["eid"] == w["eid"] && x["prop"] == w["prop"]))   // the last value of each property in the round
+            .filter(|(i, _)| last[*i])   // the last value of each property in the round
             .filter_map(|(_, w)| {
                 let (eid, prop) = (w["eid"].as_str().unwrap_or(""), w["prop"].as_str().unwrap_or(""));
                 let first = if w["new"].is_null() { g.1.why_chain(&g.0, eid, prop).into_iter().next() } else { None };
@@ -952,6 +1071,19 @@ impl Host {
     pub fn set_memory(&self, c: MemoryConfig) { *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = c; }
     /// A test's own resident-size reading, consulted by the policy in place of the process's (`cli.rs` reads it from the env var `MEMBRANE_TEST_RSS`).
     pub fn set_rss_reading(&self, r: RssReading) { *self.rss_reading.lock().unwrap_or_else(|e| e.into_inner()) = Some(r); }
+    /// Record what each setter run reads and writes (docs/waves.md, 5c): off by default, and then the engine does nothing more.
+    pub fn set_record_setters(&self, on: bool) { let mut g = self.eng(); g.1.record_setters = on; if !on { g.1.setter_records.clear(); g.1.getter_records.clear(); } }
+    /// The records made since the last call, in the order the setters ran.
+    pub fn take_setter_records(&self) -> Vec<crate::fields::SetterRecord> { std::mem::take(&mut self.eng().1.setter_records) }
+    /// PARALLEL GETTERS (docs/waves.md, 5e): evaluate the dirty getters behind the one the engine takes on `threads` threads, ahead of their turn, and use an evaluation only if nothing it read changed (see `Fields::spec_valid`);
+    /// `min_us`: only when the batch is expected to take that long. 1 thread = off, and then the engine is the serial one.
+    pub fn set_getter_threads(&self, threads: usize, min_us: u64) { let mut g = self.eng(); g.1.getter_threads = threads.max(1); g.1.prefetch_min_us = min_us; }
+    /// (evaluations made ahead, used, dropped as stale)
+    pub fn parallel_stats(&self) -> (u64, u64, u64) { self.eng().1.spec_stats }
+    /// The getter computes recorded since the last call (the same switch), in the order they ran.
+    pub fn take_getter_records(&self) -> Vec<crate::fields::GetterRecord> { std::mem::take(&mut self.eng().1.getter_records) }
+    /// What an eviction pass does with what it freed (tests count the calls; the default is `give_back_freed_pages`).
+    pub fn set_relief(&self, r: Relief) { *self.relief.lock().unwrap_or_else(|e| e.into_inner()) = Some(r); }
 
     /// The boot fact `warm_rows`: how many lazy rows load in the background after start (newest `updated` first). Set before `load_stored_entities`.
     pub fn set_warm_rows(&self, n: usize) { self.warm_rows.store(n, Ordering::SeqCst); }
@@ -1229,7 +1361,8 @@ impl Host {
     /// One property of an entity as the engine holds it (null when it has none). A stored entity that is not loaded (a lazy class) is a REFERENCE like any other: it loads first.
     pub fn get(&self, eid: &str, prop: &str) -> J {
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
-        self.eng().0.docs.get(eid).and_then(|e| e.props.get(prop).cloned()).unwrap_or(J::Null)
+        if let Some(v) = self.eng().0.docs.get(eid).and_then(|e| e.props.get(prop).cloned()) { return v; }
+        self.eng().0.lazy_get(eid, prop).unwrap_or(J::Null)   // a lazy getter is not held: it is evaluated by the read
     }
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
     pub fn entity_props(&self, eid: &str) -> Option<Map<String, J>> {

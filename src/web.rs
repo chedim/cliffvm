@@ -106,6 +106,17 @@ impl Field {
     /// Packs that aren't active, and why: {name: reason}.
     pub fn pack_errors(&self) -> String { serde_json::to_string(&self.f.pack_errors).unwrap_or_else(|_| "{}".into()) }
 
+    /// The ids of the entities of a class (its own class, or a kind in its `parents`; `Entity` is every one), in id order, as a JSON list: what a page serves as the list another namespace asks of it
+    /// (`instances('<ns>::Class')`, docs/graph-link.md). An entity with `scratch = true` is not listed, as in `instances`.
+    pub fn list(&self, cls: &str) -> String {
+        let mut ids: Vec<&String> = self.core.docs.iter().filter(|(_, e)| (cls.eq_ignore_ascii_case("Entity") || e.cls == cls || e.in_classes(cls)) && e.props.get("scratch") != Some(&J::Bool(true))).map(|(k, _)| k).collect();
+        ids.sort();
+        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// The names of an entity (its class, parents, properties, getters and setters) as JSON, `null` when there is no such entity: what a page serves when another namespace asks (`meta('<ns>::Class:id')`, docs/graph-link.md).
+    pub fn meta(&self, eid: &str) -> String { self.core.meta_json(eid).to_string() }
+
     /// The classes the loaded packs declare on (JSON list).
     pub fn classes(&self) -> String { serde_json::to_string(&self.f.classes()).unwrap_or_else(|_| "[]".into()) }
 
