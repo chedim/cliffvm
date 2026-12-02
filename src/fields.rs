@@ -1679,6 +1679,10 @@ impl Fields {
         let mut o = json!({"eid": w.eid, "prop": w.prop, "new": w.new, "writer": w.writer});
         if self.from_virtual(core, eid) { o["virt"] = json!(true); }
         self.out.push(o);
+        if !writer.starts_with("getter:") && writer != "error" && !core.docs.get(eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual) {
+            core.changes.push_back(json!({"seq": w.seq, "eid": w.eid, "prop": w.prop, "new": w.new, "by": writer}));
+            while core.changes.len() > 4096 { core.changes.pop_front(); }
+        }
         core.hear(w.clone(), None, now);
         if let Some(r) = self.rec_writes.as_mut() { r.push((w.eid.clone(), w.prop.clone())); }
         if self.getter_threads > 1 { self.commit_log.push((w.eid.clone(), w.prop.clone())); }
