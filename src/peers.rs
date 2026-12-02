@@ -60,6 +60,10 @@ struct Peer {
     grants: Vec<String>,
     /// a hello that failed its check: the link is closed and nothing the peer sends is taken
     refused: bool,
+    /// the writes the seat sent this peer that it has not answered: wid -> the writer's entity (the peer's refusal goes back to it)
+    waiting: HashMap<String, String>,
+    /// the counter that names the seat's writes to this peer
+    next_wid: u64,
 }
 
 /// The process of a declared peer (`run` in the fact `peers`): started by the seat, started again after the owner's wait when it exits, given up on after the owner's number of restarts. The
@@ -160,7 +164,7 @@ impl Peers {
             let cells = Cells::create(format!("/gl-{name}-sc"), slots, key_cap, val_cap, epoch).map_err(|e| format!("peers: {name}: {e}"))?;
             let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: vec![VERSION], initiator: true });
             ctl.send(&link.open()).map_err(|e| format!("peers: {name}: {e}"))?;
-            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, spins, depth, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false });
+            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, spins, depth, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1 });
             // the rings and the table exist now: the process the owner declared can attach
             let nm = name.to_string();
             if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&nm); }
@@ -176,6 +180,18 @@ impl Peers {
         for n in unsubs {
             let Some(eid) = n["eid"].as_str() else { continue };
             if let Some(e) = self.wanted.get_mut(eid) { let drop: Vec<&str> = n["props"].as_array().into_iter().flatten().filter_map(J::as_str).collect(); e.retain(|p| !drop.contains(&p.as_str())); if e.is_empty() { self.wanted.remove(eid); } }
+        }
+        // the writes setters made to entities of other namespaces: each goes to the peer that owns the namespace (the id on the wire has its namespace, as every other op)
+        let mine: Vec<String> = self.list.iter().filter_map(|p| p.ns.clone()).collect();
+        for (id, prop, value, by) in h.take_forwarded(&|ns| mine.iter().any(|m| m == ns)) {
+            let ns = id.split_once("::").map_or("", |x| x.0).to_string();
+            match self.list.iter_mut().find(|p| !p.gone && p.link.is_open() && p.ns.as_deref() == Some(ns.as_str())) {
+                Some(p) => {
+                    let wid = p.next_wid.to_string(); p.next_wid += 1;
+                    if let Ok(f) = p.link.send(vec![Op::Wr { wid: wid.clone(), id, prop, value }]) { p.say(&f); p.waiting.insert(wid, by); }
+                }
+                None => h.refuse(&by, format!("refused: {ns} is not connected: nothing owns {id}, the write was not made")),
+            }
         }
         for p in self.list.iter_mut() {
             p.supervise(h);
@@ -274,6 +290,7 @@ impl Peer {
                 props.insert("peer_build".into(), json!(peer_build));
                 props.insert("peer_epoch".into(), json!(peer_epoch));
                 if h.get(&eid, "link").is_null() { h.born(&eid, "Vm", props, WRITER); } else { h.write(&eid, "link", json!("up"), WRITER); }
+                h.set_linked(&peer_ns, true);   // a write to an entity of this namespace is carried from now on
                 self.ns = Some(peer_ns);
                 self.gone = false;
             }
@@ -284,6 +301,8 @@ impl Peer {
             }
             Event::Op(Op::Unsub { target }) => self.subs.retain(|(t, _)| *t != target),
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
+            // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
+            Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { if let Some(why) = refused { h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }); } } }
             _ => {}
         }
     }
@@ -447,6 +466,8 @@ impl Peer {
     /// the peer is gone: its `Vm` stays (a peer is durable), its `link` says so
     fn go(&mut self, h: &Host) {
         self.gone = true;
+        if let Some(ns) = self.ns.clone() { h.set_linked(&ns, false); }
+        for (_, by) in std::mem::take(&mut self.waiting) { h.refuse(&by, format!("refused: {} left before it answered the write", self.ns.clone().unwrap_or_default())); }
         if let Some(eid) = self.eid() { h.write(&eid, "link", json!("gone"), WRITER); }
     }
 }

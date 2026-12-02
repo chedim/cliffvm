@@ -19,11 +19,15 @@ pub mod fields;
 pub mod link;
 #[cfg(all(unix, feature = "store"))]
 pub mod peers;
+#[cfg(feature = "store")]
+pub mod pagelink;
 pub mod translate;
 pub mod vm;
+pub mod fastmap;
+pub mod pool;
 pub mod plan;
 pub mod stats;
-#[cfg(feature = "alloc-stats")]
+#[cfg(feature = "live-bytes")]
 pub mod alloc_stats;
 #[cfg(feature = "phase-trace")]
 pub mod trace;
@@ -40,6 +44,8 @@ pub mod store;
 pub mod sqlexec;
 #[cfg(feature = "store")]
 pub mod drivers;
+#[cfg(feature = "store")]
+pub mod channel;
 #[cfg(feature = "wasm")]
 pub mod web;
 #[cfg(feature = "store")]

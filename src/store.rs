@@ -45,14 +45,20 @@ enum State { Pending, Done(Result<Vec<J>, String>) }
 /// the number of Command / File / Fetch effects that run at once (operator-approved 2026-11-13; the boot fact `effect_workers` changes it)
 pub const DEFAULT_EFFECT_WORKERS: usize = 4;
 
+type EffectJob = (String, String, Box<dyn FnOnce(&Arc<(Mutex<Shared>, Condvar)>, &str) -> J + Send>);
+
 #[derive(Default)]
 pub struct Shared {
     results: HashMap<String, State>,
     running: HashMap<String, u64>,
     next_token: u64,
     exec: Option<Arc<dyn SqlExec>>,
-    /// the query each asker (a getter instance) last asked: asking another interrupts that one
-    asked: HashMap<String, String>,
+    /// the queries each asker (a getter instance) wants: every one its latest evaluation asked (a getter may ask many); a query it stops asking is let go at the end of that evaluation (`end_eval`)
+    asked: HashMap<String, std::collections::HashSet<String>>,
+    /// the queries asked so far in an asker's evaluation that is running now (`begin_eval` .. `end_eval`)
+    cur: HashMap<String, std::collections::HashSet<String>>,
+    /// the answers that stay for their asker after it read them (`request_job` with `keep`)
+    kept: std::collections::HashSet<String>,
     ready: Vec<String>,
     /// effects run by the drivers (fs, proc): (entity, verb, receipt), taken by the engine's next round
     receipts: Vec<(String, String, J)>,
@@ -63,6 +69,8 @@ pub struct Shared {
     /// the cap on the effect workers of the slow drivers (Command, File, Fetch): the boot fact `effect_workers` (0 = the default, 4), and how many run now
     workers_cap: usize,
     workers_active: usize,
+    effect_queue: std::collections::VecDeque<EffectJob>,
+    effect_workers_spawned: usize,
     /// the boot fact `command_timeout_s` (0 = the default, drivers::DEFAULT_COMMAND_TIMEOUT_S): the limit of a Command run that states no `timeout_s`
     command_timeout_s: f64,
     /// the HTTP door (http.rs): requests that arrived (taken by the engine's next round as entities), the connections held
@@ -100,8 +108,27 @@ impl Store {
             ("store.inbound".into(), g.inbound.len() as u64, g.inbound.iter().map(|(a, b, m)| (a.len() + b.len()) as u64 + m.iter().map(|(k, v)| k.len() as u64 + jsize(v)).sum::<u64>()).sum()),
             ("store.streams(frames queued)".into(), g.streams.values().map(|x| x.lock().unwrap_or_else(|e| e.into_inner()).queued().0).sum(), g.streams.values().map(|x| x.lock().unwrap_or_else(|e| e.into_inner()).queued().1).sum()),
             ("store.conns".into(), g.conns.len() as u64, 0),
-            ("store.asked".into(), g.asked.len() as u64, g.asked.iter().map(|(a, b)| (a.len() + b.len()) as u64).sum()),
+            ("store.asked".into(), g.asked.len() as u64, g.asked.iter().map(|(a, b)| (a.len() + b.iter().map(|k| k.len()).sum::<usize>()) as u64).sum()),
         ]
+    }
+}
+
+impl Shared {
+    /// `asker` wants query `k` (it is asked again by every evaluation that reads it)
+    fn want(&mut self, asker: &str, k: &str) {
+        self.asked.entry(asker.to_string()).or_default().insert(k.to_string());
+        if let Some(c) = self.cur.get_mut(asker) { c.insert(k.to_string()); }
+    }
+    /// does anyone still want `k`?
+    fn wanted(&self, k: &str) -> bool { self.asked.values().any(|s| s.contains(k)) }
+    /// a read outside any evaluation takes its answer; inside one the answer stays until the evaluation ends with all its answers in
+    fn take(&mut self, asker: &str, k: &str) -> Option<Result<Vec<J>, String>> {
+        let r = match self.results.get(k) { Some(State::Done(r)) => r.clone(), _ => return None };
+        if !self.cur.contains_key(asker) && !self.kept.contains(k) {
+            self.results.remove(k);
+            if let Some(s) = self.asked.get_mut(asker) { s.remove(k); }
+        }
+        Some(r)
     }
 }
 
@@ -141,30 +168,15 @@ impl Store {
     /// instance): a different query from the same asker interrupts its previous one.
     pub fn request(&self, asker: &str, sql: &str, args: &[J]) -> Poll {
         let k = scoped(asker, &key(sql, args));
-        let mut stop: Option<(Arc<dyn SqlExec>, u64)> = None;
         {
             let mut sh = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            match sh.results.get(&k) {
-                Some(State::Done(_)) => {
-                    if let Some(State::Done(r)) = sh.results.remove(&k) { return Poll::Ready(r); }
-                }
-                Some(State::Pending) => { sh.asked.insert(asker.to_string(), k); return Poll::Pending; }
-                None => {}
-            }
-            if let Some(prev) = sh.asked.insert(asker.to_string(), k.clone()) {
-                if prev != k && !sh.asked.values().any(|v| *v == prev) {
-                    // superseded and wanted by no one: stop it, and forget it whole (its entry, Pending or Done, and its run): asked again before its thread
-                    // has ended, it starts afresh, and the interrupted run's error is never taken as that ask's answer
-                    if let (Some(t), Some(x)) = (sh.running.get(&prev), sh.exec.as_ref()) { stop = Some((x.clone(), *t)); }
-                    sh.running.remove(&prev);
-                    sh.results.remove(&prev);
-                }
-            }
+            if let Some(r) = sh.take(asker, &k) { sh.want(asker, &k); if !sh.cur.contains_key(asker) { sh.asked.entry(asker.to_string()).or_default().remove(&k); } return Poll::Ready(r); }
+            if matches!(sh.results.get(&k), Some(State::Pending)) { sh.want(asker, &k); return Poll::Pending; }
+            sh.want(asker, &k);
             sh.results.insert(k.clone(), State::Pending);
         }
         // never call the executor under the store's lock: it takes the GIL, and a Python thread holding the GIL
         // takes this lock (sql_pending) -- a lock-order deadlock
-        if let Some((x, t)) = stop { x.interrupt(t); }
         let exec = match self.exec() { Ok(x) => x, Err(e) => return self.finish(&k, Err(e)) };
         // no check here: compiling needs the host's SQLite (the GIL), and the engine's call never waits for Python;
         // a bad query is refused by its run, on its thread
@@ -185,7 +197,7 @@ impl Store {
                 return;
             }
             g.running.remove(&k2);
-            if g.asked.values().any(|v| *v == k2) {      // still wanted: its getter recomputes with it
+            if g.wanted(&k2) {      // still wanted: its getter recomputes with it
                 g.results.insert(k2.clone(), State::Done(r));
                 g.ready.push(k2);
             } else {
@@ -195,6 +207,41 @@ impl Store {
             sh.1.notify_all();
         }).expect("a thread for a query");
         Poll::Pending
+    }
+
+    /// An asker (a getter instance) starts an evaluation: what it asks from now on is what it wants (`end_eval`).
+    pub fn begin_eval(&self, asker: &str) {
+        self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).cur.insert(asker.to_string(), Default::default());
+    }
+
+    /// The evaluation ends. A query the asker wanted before and did not ask in it is let go (stopped when it still runs, its answer dropped; nobody else wants it). When every query it asked
+    /// has its answer in, the answers are taken (the next evaluation asks afresh); while one is still running they all stay, so a getter with several queries sees them together.
+    pub fn end_eval(&self, asker: &str) {
+        let mut stop: Vec<(Arc<dyn SqlExec>, u64)> = vec![];
+        {
+            let mut sh = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(now) = sh.cur.remove(asker) else { return };
+            let before = sh.asked.get(asker).cloned().unwrap_or_default();
+            for k in before.iter().filter(|k| !now.contains(*k)) {
+                if let Some(s) = sh.asked.get_mut(asker) { s.remove(k); }
+                if sh.wanted(k) { continue; }
+                if let (Some(t), Some(x)) = (sh.running.get(k), sh.exec.as_ref()) { stop.push((x.clone(), *t)); }
+                sh.running.remove(k);
+                sh.results.remove(k);
+                sh.kept.remove(k);
+            }
+            let all_in = now.iter().all(|k| !matches!(sh.results.get(k), Some(State::Pending)));
+            if all_in {
+                let take: Vec<String> = now.iter().filter(|k| !sh.kept.contains(*k)).cloned().collect();
+                for k in take.iter() {
+                    if matches!(sh.results.get(k), Some(State::Done(_))) { sh.results.remove(k); }
+                    if let Some(s) = sh.asked.get_mut(asker) { s.remove(k); }
+                }
+            }
+            if sh.asked.get(asker).map_or(false, |s| s.is_empty()) { sh.asked.remove(asker); }
+        }
+        // never call the executor under the store's lock (it takes the GIL; a Python thread holding the GIL takes this lock)
+        for (x, t) in stop { x.interrupt(t); }
     }
 
     /// A JSON-lines file of the seat's own folder (the directory holding the store's folder): `name` is a plain file
@@ -209,12 +256,9 @@ impl Store {
         let k = scoped(asker, &jsonl_key(name));
         {
             let mut sh = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            match sh.results.get(&k) {
-                Some(State::Done(_)) => { if let Some(State::Done(r)) = sh.results.remove(&k) { return Poll::Ready(r); } }
-                Some(State::Pending) => { sh.asked.insert(asker.to_string(), k); return Poll::Pending; }
-                None => {}
-            }
-            sh.asked.insert(asker.to_string(), k.clone());
+            if let Some(r) = sh.take(asker, &k) { sh.want(asker, &k); return Poll::Ready(r); }
+            if matches!(sh.results.get(&k), Some(State::Pending)) { sh.want(asker, &k); return Poll::Pending; }
+            sh.want(asker, &k);
             sh.results.insert(k.clone(), State::Pending);
         }
         let (sh, path, k2) = (self.sh.clone(), dir.join(name), k.clone());
@@ -225,7 +269,7 @@ impl Store {
                 Err(e) => Err(format!("jsonl {}: {}", path.display(), e)),
             };
             let mut g = sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            if g.asked.values().any(|v| *v == k2) { g.results.insert(k2.clone(), State::Done(r)); g.ready.push(k2); }
+            if g.wanted(&k2) { g.results.insert(k2.clone(), State::Done(r)); g.ready.push(k2); }
             else { g.results.remove(&k2); }
             g.done += 1;
             sh.1.notify_all();
@@ -241,24 +285,17 @@ impl Store {
         let k = scoped(asker, &k);
         {
             let mut sh = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            match sh.results.get(&k) {
-                Some(State::Done(r)) if keep => { let r = r.clone(); sh.asked.insert(asker.to_string(), k); return Poll::Ready(r); }
-                Some(State::Done(_)) => { if let Some(State::Done(r)) = sh.results.remove(&k) { return Poll::Ready(r); } }
-                Some(State::Pending) => { sh.asked.insert(asker.to_string(), k); return Poll::Pending; }
-                None => {}
-            }
-            if let Some(prev) = sh.asked.insert(asker.to_string(), k.clone()) {
-                if prev != k && !sh.asked.values().any(|v| *v == prev) && matches!(sh.results.get(&prev), Some(State::Done(_))) {
-                    sh.results.remove(&prev);
-                }
-            }
+            if keep { sh.kept.insert(k.clone()); }
+            if let Some(r) = sh.take(asker, &k) { sh.want(asker, &k); return Poll::Ready(r); }
+            if matches!(sh.results.get(&k), Some(State::Pending)) { sh.want(asker, &k); return Poll::Pending; }
+            sh.want(asker, &k);
             sh.results.insert(k.clone(), State::Pending);
         }
         let (sh, k2) = (self.sh.clone(), k);
         std::thread::Builder::new().name("membrane-io".into()).spawn(move || {
             let r = job();
             let mut g = sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            if g.asked.values().any(|v| *v == k2) { g.results.insert(k2.clone(), State::Done(r)); g.ready.push(k2); }
+            if g.wanted(&k2) { g.results.insert(k2.clone(), State::Done(r)); g.ready.push(k2); }
             else { g.results.remove(&k2); }
             g.done += 1;
             sh.1.notify_all();
@@ -281,25 +318,14 @@ impl Store {
         }).expect("a thread for an effect");
     }
 
-    /// An effect of a SLOW driver (Command, File, Fetch): the same as `effect`, but its job starts only when fewer than the cap of such jobs are
-    /// running (the boot fact `effect_workers`, default 4): the thread waits for a slot. A held door request or an open stream is no worker.
+    /// An effect of a SLOW driver (Command, File, Fetch): queued in memory and run by at most `workers_cap` (boot fact `effect_workers`, default 4) worker threads,
+    /// so a burst of effects never spawns thousands of parked OS threads. A held door request or an open stream is no worker.
     pub fn effect_limited(&self, eid: &str, verb: &str, job: Box<dyn FnOnce(&Arc<(Mutex<Shared>, Condvar)>, &str) -> J + Send>) {
-        { let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()); g.effects_running += 1; *g.in_flight.entry(eid.to_string()).or_insert(0) += 1; }
-        let (sh, eid, verb) = (self.sh.clone(), eid.to_string(), verb.to_string());
-        std::thread::Builder::new().name("membrane-effect".into()).spawn(move || {
-            {
-                let mut g = sh.0.lock().unwrap_or_else(|e| e.into_inner());
-                while g.workers_active >= (if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap }) { g = sh.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
-                g.workers_active += 1;
-            }
-            let rec = job(&sh, &eid);
-            let mut g = sh.0.lock().unwrap_or_else(|e| e.into_inner());
-            g.workers_active -= 1;
-            g.effects_running -= 1;
-            g.receipts.push((eid, verb, rec));
-            g.done += 1;
-            sh.1.notify_all();
-        }).expect("a thread for an effect");
+        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.effects_running += 1;
+        *g.in_flight.entry(eid.to_string()).or_insert(0) += 1;
+        g.effect_queue.push_back((eid.to_string(), verb.to_string(), job));
+        spawn_effect_workers(&self.sh, &mut g);
     }
 
     /// The Cron driver's timer: wake `eid` at epoch second `at`, once. A second `arm` for the same entity REPLACES the first (a write of a schedule re-arms);
@@ -352,16 +378,24 @@ impl Store {
     pub fn command_timeout(&self) -> f64 { let t = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).command_timeout_s; if t > 0.0 { t } else { crate::drivers::DEFAULT_COMMAND_TIMEOUT_S } }
 
     /// The cap on the slow drivers' workers (the boot fact `effect_workers`).
-    pub fn set_effect_workers(&self, n: usize) { let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()); g.workers_cap = n; g.done += 0; self.sh.1.notify_all(); }
+    pub fn set_effect_workers(&self, n: usize) {
+        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.workers_cap = n;
+        spawn_effect_workers(&self.sh, &mut g);
+        self.sh.1.notify_all();
+    }
 
     /// Drop the kept answers of every asker whose name starts with `prefix` (a banner build starts fresh); a job
     /// still running finishes and its answer is dropped.
     pub fn forget(&self, prefix: &str) {
         let mut sh = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-        let gone: Vec<(String, String)> = sh.asked.iter().filter(|(a, _)| a.starts_with(prefix)).map(|(a, k)| (a.clone(), k.clone())).collect();
-        for (a, k) in gone {
+        let gone: Vec<(String, std::collections::HashSet<String>)> = sh.asked.iter().filter(|(a, _)| a.starts_with(prefix)).map(|(a, k)| (a.clone(), k.clone())).collect();
+        for (a, ks) in gone {
             sh.asked.remove(&a);
-            if !sh.asked.values().any(|v| *v == k) && matches!(sh.results.get(&k), Some(State::Done(_))) { sh.results.remove(&k); }
+            sh.cur.remove(&a);
+            for k in ks {
+                if !sh.wanted(&k) && matches!(sh.results.get(&k), Some(State::Done(_))) { sh.results.remove(&k); sh.kept.remove(&k); }
+            }
         }
     }
 
@@ -511,5 +545,87 @@ pub(crate) fn child_slot(sh: &Arc<(Mutex<Shared>, Condvar)>, eid: &str) -> Arc<M
 }
 pub(crate) fn child_done(sh: &Arc<(Mutex<Shared>, Condvar)>, eid: &str) {
     sh.0.lock().unwrap_or_else(|e| e.into_inner()).children.remove(eid);
+}
+
+fn spawn_effect_workers(sh: &Arc<(Mutex<Shared>, Condvar)>, g: &mut Shared) {
+    let cap = if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap };
+    let want = cap.min(g.workers_active + g.effect_queue.len());
+    while g.effect_workers_spawned < want {
+        g.effect_workers_spawned += 1;
+        let sh2 = sh.clone();
+        if let Err(e) = std::thread::Builder::new().name("membrane-effect".into()).spawn(move || {
+            loop {
+                let item = {
+                    let mut g = sh2.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let cap = if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap };
+                    if g.workers_active >= cap {
+                        g.effect_workers_spawned -= 1;
+                        break;
+                    }
+                    match g.effect_queue.pop_front() {
+                        Some(it) => { g.workers_active += 1; it }
+                        None => { g.effect_workers_spawned -= 1; break; }
+                    }
+                };
+                let (eid, verb, job) = item;
+                let rec = job(&sh2, &eid);
+                let mut g = sh2.0.lock().unwrap_or_else(|e| e.into_inner());
+                g.workers_active -= 1;
+                g.effects_running -= 1;
+                g.receipts.push((eid, verb, rec));
+                g.done += 1;
+                sh2.1.notify_all();
+            }
+        }) {
+            g.effect_workers_spawned -= 1;
+            if g.effect_workers_spawned == 0 { panic!("a thread for an effect: {e}"); }
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn effect_limited_reuses_bounded_worker_threads_instead_of_spawning_per_job() {
+        let dir = std::env::temp_dir();
+        let st = Store::io_only(dir.to_str().unwrap());
+        st.set_effect_workers(2);
+
+        let n = 200usize;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let tids = Arc::new(Mutex::new(HashSet::new()));
+
+        for i in 0..n {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let tids = tids.clone();
+            st.effect_limited(&format!("Fetch:t:{i}"), "request", Box::new(move |_, _| {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, Ordering::SeqCst);
+                tids.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_millis(1));
+                active.fetch_sub(1, Ordering::SeqCst);
+                serde_json::json!({"ok": true})
+            }));
+        }
+
+        let mut got = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while got < n && std::time::Instant::now() < deadline {
+            let r = st.take_receipts();
+            got += r.len();
+            if got < n { std::thread::sleep(Duration::from_millis(5)); }
+        }
+        assert_eq!(got, n, "all queued receipts must land");
+        assert!(max_active.load(Ordering::SeqCst) <= 2, "must respect workers_cap=2");
+        let thread_count = tids.lock().unwrap().len();
+        assert!(thread_count <= 2, "must not spawn a thread per queued effect (saw {thread_count} threads for {n} jobs)");
+    }
 }
 

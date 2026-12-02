@@ -39,7 +39,7 @@ Goal.status on-setter bare:
     assert_eq!(got[0], OnSet { name: "tidy".into(), cls: "Task".into(), prop: "status".into(),
         when: "this.status == 'done'".into(), writes: vec![w("this", "note", "'done -- not a comment'")],
         els: vec![("this.status == 'stuck'".into(), vec![w("this", "note", "'stuck'"), w("this.goal", "replan", "'stuck: ' + this.eid")]),
-                  ("True".into(), vec![w("this", "note", "''")])], pack: String::new() });
+                  ("True".into(), vec![w("this", "note", "''")])], pack: String::new(), below: None });
     assert_eq!(got[1].when, "True");
     assert_eq!(got[1].writes, vec![w(LLM_CALL, "", "{'about': this.eid, 'lane': 'planner'}")]);
     assert_eq!(got[2].when, "True");

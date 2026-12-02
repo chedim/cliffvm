@@ -153,11 +153,18 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     }
     let fact = |n: &str| r.facts.iter().find(|(k, _)| k == n).map(|(_, v)| v);
     if let Some(n) = fact("effect_workers").and_then(|v| v.as_u64()) { h.set_effect_workers(n.max(1) as usize); }   // the cap on Command / File / Fetch effects running at once (default 4)
+    { let n = |k: &str| fact(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize; if n("channel_max_open") > 0 || n("channel_buffer_kb") > 0 { cliffvm_channel_limits(n("channel_max_open"), n("channel_buffer_kb")); } }   // the channels' limits (channel.rs)
     if let Some(n) = fact("command_timeout_s").and_then(|v| v.as_f64()) { h.set_command_timeout(n); }   // the limit of a Command run that states no timeout_s (default 120 s)
     if let Some(n) = fact("warm_rows").and_then(|v| v.as_u64()) { h.set_warm_rows(n as usize); }   // how many lazy rows the warm boot loads in the background (default host::DEFAULT_WARM_ROWS; 0 = none)
     // the memory policy (docs/cliffvm.md, "Unload"): the budget, the fractions and the batch are the operator's boot facts; a fact left unnamed gets the launcher's default (10% of the machine's memory, a batch of 200, a hard line at 90%), see host.rs `MemoryConfig::with_defaults`
     let mem = host::MemoryConfig { budget_mb: fact("memory_budget_mb").and_then(|v| v.as_u64()), soft: fact("unload_soft").and_then(|v| v.as_f64()), hard: fact("unload_hard").and_then(|v| v.as_f64()), batch: fact("unload_batch").and_then(|v| v.as_u64()) }.with_defaults(host::physical_memory_bytes());
     h.set_memory(mem.clone());
+    // PARALLEL GETTERS (docs/waves.md, 5e): `getter_threads` > 1 evaluates the dirty getters behind the one the engine takes on that many threads, ahead of their turn, and uses an evaluation only if nothing it read changed since:
+    // the result is the serial engine's. `getter_prefetch_min_us`: only a batch expected to take at least that long (the getters' own last times); both are the owner's numbers and 1 thread is off.
+    if let Some(n) = fact("getter_threads").and_then(|v| v.as_u64()) { h.set_getter_threads(n.max(1) as usize, fact("getter_prefetch_min_us").and_then(|v| v.as_u64()).unwrap_or(1000)); }
+    // DIAGNOSTIC (docs/waves.md, 5d): `record_setters_file` names a file; the seat records what every setter reads and writes and appends one JSON line per run to it (`round`, `phase`, `depth`, the setter, `ran`, `reads`, `writes`)
+    let mut setter_log = fact("record_setters_file").and_then(|v| v.as_str()).and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    if setter_log.is_some() { h.set_record_setters(true); }
     // TEST ONLY: MEMBRANE_TEST_RSS names a file that holds the resident size in bytes; the policy reads it at every drain instead of the process's own (unreadable: the real one)
     if let Ok(path) = std::env::var("MEMBRANE_TEST_RSS") { h.set_rss_reading(Box::new(move || std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()).or_else(host::process_rss))); }
     h.load_stored_packs();                       // the model's own packs, written in an earlier run (Pack:<name>.text)
@@ -211,9 +218,23 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
         }
         None => None,
     };
+    // the page's link (`POST /ui/link`, docs/graph-link.md): a peer like the others, driven from this loop's turns
+    #[cfg(feature = "store")]
+    let mut pages = crate::pagelink::PageLinks::new(&h);
     h.run(stop, 1.0, &mut |h| {
+        if let Some(f) = setter_log.as_mut() {
+            use std::io::Write;
+            for g in h.take_getter_records() {
+                let _ = writeln!(f, "{}", json!({"kind": "getter", "order": g.order, "round": g.round, "phase": g.phase, "level": g.level, "same_level": g.same_level, "eid": g.eid, "cls": g.cls, "prop": g.prop, "us": g.us, "changed": g.changed}));
+            }
+            for r in h.take_setter_records() {
+                let _ = writeln!(f, "{}", json!({"kind": "setter", "order": r.order, "round": r.round, "phase": r.phase, "depth": r.depth, "eid": r.eid, "trigger": r.trigger, "setter": r.name, "pack": r.pack, "seq": r.seq, "ran": r.ran, "reads": r.reads, "writes": r.writes}));
+            }
+        }
         #[cfg(all(unix, feature = "store"))]
         if let Some(p) = peers.as_mut() { p.pump(h); }
+        #[cfg(feature = "store")]
+        pages.pump(h);
         #[cfg(feature = "alloc-stats")]
         if last_mem.elapsed().as_secs() >= 2 { last_mem = std::time::Instant::now(); eprintln!("{}", h.mem_line()); }
         if up { return; }
@@ -339,3 +360,8 @@ pub fn serve(s: &ServeArgs, exe: &std::path::Path, stop: &AtomicBool) -> i32 {
         use std::io::Write; let _ = std::io::stdout().flush();
     })
 }
+
+#[cfg(feature = "store")]
+fn cliffvm_channel_limits(max_open: usize, buffer_kb: usize) { crate::channel::set_limits(max_open, buffer_kb); }
+#[cfg(not(feature = "store"))]
+fn cliffvm_channel_limits(_: usize, _: usize) {}

@@ -23,7 +23,7 @@ pub const ANCESTOR_HOPS: usize = 16 * 4; // entities.MultiParentOps.MAX_CHAIN * 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item { Ent(String), Val(J) }
 
-pub trait Host {
+pub trait Host: Sync {
     fn resolve(&self, spec: &str) -> Option<String>;
     fn resolve_exact(&self, spec: &str) -> Option<String>;
     fn dispatch(&self, eid: &str, method: &str) -> Option<String>;
@@ -46,7 +46,7 @@ pub struct Ent {
     pub props: Map<String, J>,
     pub pos: Option<Vec<f64>>,
     /// the touch clock: the value of `Core::clock` at the entity's last read, write or load (RAM only, never stored; `.touched`)
-    pub touched: std::cell::Cell<u64>,
+    pub touched: std::sync::atomic::AtomicU64,
 }
 
 /// How a class is stored (docs/cliffvm.md, "Storage modes"): its OWN class (the eid's), declared by the pack that owns it.
@@ -56,6 +56,46 @@ pub enum Storage { Lazy, Virtual, Resident }
 pub type StorageMap = std::sync::Arc<std::sync::RwLock<HashMap<String, Storage>>>;
 /// class -> dtype of the MAPPED classes (`MAPPED Vector f16`): ONE table, `Fields::compose` writes it, the core reads it.
 /// class -> (its getters' names, its setters' (prop, name)), ONE table: `Fields::compose` writes it, the core reads it (`meta(eid)`).
+/// The lazy getters of the field (`X.f lazy getter:`), shared with `Fields`: (class lower-cased, property) -> the folded expression.
+pub type LazyMap = std::sync::Arc<Lazy>;
+/// The lazy getters' table and the values the CACHED ones keep (`X.f lazy cached getter:`).
+#[derive(Default)]
+pub struct Lazy { pub table: std::sync::RwLock<HashMap<(String, String), (String, bool)>>, pub cache: std::sync::Mutex<LazyCache> }
+/// A kept value of a cached lazy getter, (entity, property) -> (value, the cells it read), and for each cell the entries that read it. A change of a cell drops them (`invalidate`): nothing is recomputed.
+#[derive(Default)]
+pub struct LazyCache { entries: HashMap<(String, String), (V, Vec<(String, String)>)>, subs: HashMap<(String, String), Vec<(String, String)>> }
+impl LazyCache {
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize { self.entries.len() }
+    fn get(&self, k: &(String, String)) -> Option<(V, Vec<(String, String)>)> { self.entries.get(k).cloned() }
+    fn put(&mut self, k: (String, String), v: V, mut reads: Vec<(String, String)>) {
+        self.drop_key(&k);
+        reads.sort(); reads.dedup();
+        for r in &reads { self.subs.entry(r.clone()).or_default().push(k.clone()); }
+        self.entries.insert(k, (v, reads));
+    }
+    fn drop_key(&mut self, k: &(String, String)) {
+        if let Some((_, reads)) = self.entries.remove(k) { for r in reads { if let Some(l) = self.subs.get_mut(&r) { l.retain(|x| x != k); if l.is_empty() { self.subs.remove(&r); } } } }
+    }
+    /// The cell `r` changed: the entries that read it are dropped.
+    pub fn invalidate(&mut self, r: &(String, String)) {
+        if self.entries.is_empty() { return; }
+        if let Some(ks) = self.subs.get(r).cloned() { for k in ks { self.drop_key(&k); } }
+    }
+    /// The entity left the engine: what it kept goes with it.
+    pub fn forget_entity(&mut self, eid: &str) {
+        if self.entries.is_empty() { return; }
+        let ks: Vec<(String, String)> = self.entries.keys().filter(|k| k.0 == eid).cloned().collect();
+        for k in ks { self.drop_key(&k); }
+    }
+    /// Many entities left the engine (`unload_many`): drop what they kept in one pass over `entries`.
+    pub fn forget_entities(&mut self, eids: &std::collections::HashSet<&str>) {
+        if self.entries.is_empty() || eids.is_empty() { return; }
+        let ks: Vec<(String, String)> = self.entries.keys().filter(|k| eids.contains(k.0.as_str())).cloned().collect();
+        for k in ks { self.drop_key(&k); }
+    }
+    pub fn clear(&mut self) { self.entries.clear(); self.subs.clear(); }
+}
 pub type MembersMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Vec<String>, Vec<(String, String)>)>>>;
 pub type MappedMap = std::sync::Arc<std::sync::RwLock<HashMap<String, String>>>;
 
@@ -215,19 +255,30 @@ const FAULT_RETRIES: usize = 8;
 
 pub struct StoredRow { pub cls: String, pub props: Map<String, J>, pub updated: f64, pub born_by: Option<String> }
 /// Reads one stored row by eid (the host's, from the store): how a LAZY entity loads when a setter writes it (docs/cliffvm.md, "Lazy load").
-pub type Loader = Box<dyn Fn(&str) -> Option<StoredRow> + Send>;
+pub type Loader = Box<dyn Fn(&str) -> Option<StoredRow> + Send + Sync>;
 
 pub struct Core {
-    pub docs: HashMap<String, Ent>,
+    pub docs: crate::fastmap::Map<String, Ent>,
     /// the stored entities that are NOT loaded (a lazy class): eid -> its class. Loaded on first reference: a write loads the row at once (`Fields::ensure`), a read that
     /// finds nothing notes the eid in `wanted` and the host loads it between rounds (`Host::fault_wanted`); `instances` lists only `docs`.
     pub unloaded: HashMap<String, String>,
-    pub wanted: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    pub wanted: crate::fastmap::Locked<std::collections::BTreeSet<String>>,
+    /// THE SETTER READ LOG (docs/waves.md, section 5c): while `rec_on` is set, every read a `View` makes (an attribute, the references, a class test, a `meta`, `instances`) is appended here: `Fields::step` opens
+    /// it around a setter when recording is on, and the setter's read set is what it holds. Off, it costs one flag test.
+    /// THE MUTATION COUNTER (docs/waves.md, 5e): bumped by every change of the entities (a load, a removal, a property written, a class set). A getter evaluated ahead of its turn on another thread is used only if the counter
+    /// and what it read say nothing it depends on has changed since (`Fields::spec_valid`).
+    pub version: std::sync::atomic::AtomicU64,
+    pub rec_on: std::sync::atomic::AtomicBool,
+    pub rec_reads: crate::fastmap::Locked<Vec<(String, String)>>,
     /// THE GRAPH LINK (docs/graph-link.md, "Slice 2: engine interface"): this VM's own namespace (None: nothing is foreign), the replicas of foreign entities (fed by the link,
     /// inert), and the foreign (eid, prop) any evaluation read since the round began (what `Fields` turns into subscriptions)
     pub own_ns: Option<String>,
     pub replicas: std::collections::BTreeMap<String, crate::link::Replica>,
-    pub foreign_reads: std::cell::RefCell<std::collections::BTreeSet<(String, String)>>,
+    /// the asker whose evaluation (all the arms of one getter) is open: `eval_traced` does not begin and end a scope of its own for it
+    pub open_asker: Option<String>,
+    /// the namespaces some link is up to (a peer said hello; a page is talking): a write to another namespace's entity is carried only to one of these
+    pub linked: std::collections::BTreeSet<String>,
+    pub foreign_reads: crate::fastmap::Locked<std::collections::BTreeSet<(String, String)>>,
     pub loader: Option<Loader>,
     /// stored entities a read loaded in the middle of an evaluation (`fault_now`): in `docs` already, still to be registered with the field (`Fields::complete_arrivals`)
     pub arrived: Vec<String>,
@@ -238,9 +289,15 @@ pub struct Core {
     /// eid -> the eid of the cause of its birth: what `<entity>.born_by` reads. Set once at the birth (or when the row loads); absent for an entity with no cause.
     pub born_by: HashMap<String, String>,
     /// the touch clock's counter (see `Ent::touched`) and the classes' storage modes (shared with `Fields`)
-    pub clock: std::cell::Cell<u64>,
+    pub clock: std::sync::atomic::AtomicU64,
     pub storage: StorageMap,
     pub members: MembersMap,
+    /// the lazy getters (shared with the field) and their parsed expressions: a read of a property the entity does not hold evaluates the one that applies, in the reader's own evaluation
+    pub lazy: LazyMap,
+    lazy_parsed: std::sync::Mutex<HashMap<String, std::sync::Arc<Result<Node, expr::Err>>>>,
+    /// how many lazy getters were COMPUTED (a read served from the evaluation's memo is not one)
+    lazy_count: std::sync::atomic::AtomicU64,
+    /// the values of the lazy getters read in the evaluation that is running: (eid, prop) -> value; cleared when an evaluation begins (the world is read-only inside one)
     /// the MAPPED classes and the native vector store their `v` lives in (vecstore.rs; docs/cliffvm.md, "Storage modes"). Never evicted: the memory policy unloads entity rows only.
     pub mapped: MappedMap,
     pub vectors: crate::vecstore::VecStores,
@@ -251,8 +308,8 @@ pub struct Core {
     ref_of: HashMap<(String, String), Vec<String>>,
     ref_holders: HashMap<String, u32>,
     virt_live: std::collections::BTreeSet<String>,
-    pub gc_candidates: std::cell::RefCell<std::collections::BTreeSet<String>>,
-    pub gc_owners: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    pub gc_candidates: crate::fastmap::Locked<std::collections::BTreeSet<String>>,
+    pub gc_owners: crate::fastmap::Locked<std::collections::BTreeSet<String>>,
     pub host_held: HashSet<String>,
     collected: VecDeque<String>,
     collected_set: HashSet<String>,
@@ -285,17 +342,17 @@ pub struct Core {
     pub errors: HashMap<String, String>,
     /// `referencing(x, prop)`'s reverse index: prop -> target eid -> the entities whose prop holds it. Built per prop
     /// the first time it is asked for, then kept current on every write, load and removal.
-    ref_ix: std::cell::RefCell<HashMap<String, HashMap<String, std::collections::BTreeSet<String>>>>,
+    ref_ix: crate::fastmap::Locked<HashMap<String, HashMap<String, std::collections::BTreeSet<String>>>>,
     /// The walks `instances(<class>)` made over every loaded entity (the cache misses; `inst_scans()`).
-    inst_scans: std::cell::Cell<u64>,
+    inst_scans: std::sync::atomic::AtomicU64,
     /// `instances(<class>)`'s answer (the sorted eids) per class, lower-cased. An entity that arrives, leaves, changes its class or its `parents` / `scratch` forgets only the answers it can
     /// be in (`inst_touch`): a request that is born (`Request`) leaves `instances('Boot')` alone, so the ten reads of it in a request cost no walk (measured 2026-11-14: 10 ms a walk at 27,000 entities, #1143).
-    inst_cache: std::cell::RefCell<HashMap<String, std::sync::Arc<Vec<String>>>>,
+    inst_cache: crate::fastmap::Locked<HashMap<String, std::sync::Arc<Vec<String>>>>,
     seq: u64,
     pub learner: bool,
     pub trace: Option<Vec<String>>,
     cur: Option<Cur>,
-    cache: expr::Cache,
+    cache: crate::fastmap::Locked<expr::Cache>,
 }
 
 /// The ids a value holds as `{"$ref": id}` (anywhere in it): the reference form of an entity stored as a value (`V::Ent` is written that way).
@@ -344,11 +401,19 @@ fn bget<'a>(b: &'a Binding, v: &str) -> Option<&'a String> {
 pub enum Note { Null(Reason), Error(Reason) }
 impl Note { pub fn reason(&self) -> &Reason { match self { Note::Null(r) | Note::Error(r) => r } } pub fn is_error(&self) -> bool { matches!(self, Note::Error(_)) } }
 
+/// What the lazy getters read in the evaluation in progress on THIS thread (a lazy getter read twice in one evaluation has one value): per evaluation, so per thread (docs/waves.md, 5e).
+thread_local! { static LAZY_MEMO_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+thread_local! { static LAZY_MEMO: std::cell::RefCell<HashMap<(String, String), V>> = std::cell::RefCell::new(HashMap::new()); }
+
+/// Set on the threads that evaluate getters ahead (docs/waves.md, 5e): there a read stamps the entity with the clock as it is and does not advance it (an advance is one write to a cache line every thread shares).
+thread_local! { pub static PAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 struct View<'a> { core: &'a Core }
 
 impl<'a> expr::World for View<'a> {
     fn attr(&self, eid: &str, attr: &str) -> V {
         let eid = &*self.core.resolved(eid);   // a bare id some twin holds reads the twin (#1143)
+        self.core.rec_read(eid, attr);
         if matches!(eid.as_bytes().first(), Some(b'P' | b'A' | b'R' | b'C')) && !self.core.docs.contains_key(eid) { if let Some(v) = expr::reason_attr(eid, attr) { return v; } }   // an engine reason (`Refused:boom`): a synthetic entity with no row, it answers `cls` and `text` (before the foreign test: its detail may hold a `::`)
         if self.core.own_ns.is_some() { if let Some(v) = self.core.foreign_read(eid, attr) { return v; } }
         let Some(e) = self.core.docs.get(eid) else {
@@ -363,12 +428,16 @@ impl<'a> expr::World for View<'a> {
             "position" => e.pos.as_ref().map(|p| V::List(p.iter().map(|x| V::Float(*x)).collect())).unwrap_or(V::None),
             BORN_BY => match self.core.born_by.get(eid) { Some(b) => V::Str(b.clone()), None => V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) },   // provided by the VM, a constant: shadows a stored property of that name
             UPDATED => V::Float(self.core.updated.get(eid).copied().unwrap_or(0.0)),   // provided by the VM: shadows a stored property of that name
-            TOUCHED if !e.props.contains_key(TOUCHED) => V::Int(e.touched.get() as i64),   // likewise (reading it is no touch), unless the entity stores a property of that name (the Python-era `Turn.touched`): its own wins
+            TOUCHED if !e.props.contains_key(TOUCHED) => V::Int(e.touched.load(std::sync::atomic::Ordering::Relaxed) as i64),   // likewise (reading it is no touch), unless the entity stores a property of that name (the Python-era `Turn.touched`): its own wins
             PINNED => match self.core.pinned_reason(eid) { Some(r) => V::Str(r), None => V::Bool(false) },
-            _ => { e.touched.set(self.core.bump());
+            _ => { self.core.touch(e);
               // the class `Error` overlay: a property listed in the entity's `failed` reads as the Error, whatever it stores (the getter still recomputes under it)
               if let Some(r) = e.failure(attr) { return V::Error(r); }
               if attr == VECTOR_PROP && self.core.is_mapped(&e.cls) { return self.core.vector_value(&e.cls, eid); }
+              if let Some((src, cached)) = self.core.lazy_src_c(eid, attr) {
+                  if cached { if let Some((v, _)) = self.core.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(eid.to_string(), attr.to_string())) { return v; } }
+                  return self.core.lazy_value(self, eid, attr, &src);
+              }
               match e.props.get(attr) {
                 Some(j) if !j.is_null() => { let mut v = expr::from_json(j); if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); } v }
                 // a getter that computed None (`nulled`) is a plain null; a property the entity never had says `absent`, naming both
@@ -376,10 +445,15 @@ impl<'a> expr::World for View<'a> {
             } },
         }
     }
-    fn refs(&self, eid: &str, prop: &str) -> Vec<String> { self.core.refs(eid, prop) }
-    fn host(&self, f: &str, a: &[V]) -> Option<Result<V, String>> { self.core.native_call(f, a) }
+    fn refs(&self, eid: &str, prop: &str) -> Vec<String> { self.core.rec_read(REFS, &format!("{}\u{0}{}", prop, eid)); self.core.refs(eid, prop) }
+    fn eval_text(&self, eid: &str, src: &str) -> V { self.core.eval_block(self, eid, src, "eval(entity, text) evaluates itself (recursion deeper than 32)") }
+    fn host(&self, f: &str, a: &[V]) -> Option<Result<V, String>> {
+        if f == "instances" { if let Some(V::Str(c)) = a.first() { self.core.rec_read(CLASS_READ, c); } }
+        self.core.native_call(f, a)
+    }
     fn is_class(&self, eid: &str, cls: &str) -> bool {
         let eid = &*self.core.resolved(eid);
+        self.core.rec_read(eid, "parents");
         if !self.core.docs.contains_key(eid) && self.core.unloaded.contains_key(eid) { self.core.wanted.borrow_mut().insert(eid.to_string()); }
         crate::fields::entity_is(self.core, eid, cls)
     }
@@ -387,6 +461,7 @@ impl<'a> expr::World for View<'a> {
     /// A stored entity that is not loaded is asked for, as `attr` does.
     fn meta(&self, eid: &str) -> V {
         let eid = &*self.core.resolved(eid);
+        self.core.rec_read(eid, "meta");
         let Some(e) = self.core.docs.get(eid) else {
             if self.core.unloaded.contains_key(eid) { self.core.wanted.borrow_mut().insert(eid.to_string()); return V::None; }   // stored, not loaded: asked for
             return V::Nil(Reason::Ent(format!("Absent:{eid} does not exist")));   // not there: a null that says so, as `attr` does
@@ -415,7 +490,12 @@ impl<'a> expr::World for View<'a> {
 /// A view that records what an evaluation read: (eid, field) for every attribute, and (REFS, prop) for every
 /// `referencing(_, prop)`. #994 getters: these are the getter's inputs.
 pub const REFS: &str = "\u{0}refs";
-struct Traced<'a> { inner: View<'a>, reads: std::cell::RefCell<Vec<(String, String)>>, host: Option<&'a dyn Host>, asker: &'a str }
+/// What `Core::eval_traced_ro` returns: the value or the error, what was read, the null's note, the locals, the nested nulls of the value.
+pub struct RoEval { pub r: Result<serde_json::Value, String>, pub reads: Vec<(String, String)>, pub nil: Option<Note>, pub locals: Vec<(String, V)>, pub nested: Vec<(String, Reason)> }
+
+struct Traced<'a> { inner: View<'a>, reads: std::cell::RefCell<Vec<(String, String)>>, host: Option<&'a dyn Host>, asker: &'a str,
+    /// how many off-engine reads (`sql`, `jsonl`, `read`, `listdir`, `stat`, a slow host function) answered PENDING during this evaluation: `eval(entity, text)` is not final while a read it made is still waiting
+    pending: std::cell::Cell<u32> }
 
 /// The read key a getter's query is tracked under: when its rows arrive, the getter is dirty (fields.rs).
 pub const SQL: &str = "\u{0}sql";
@@ -430,8 +510,30 @@ impl<'a> expr::World for Traced<'a> {
     fn attr(&self, eid: &str, attr: &str) -> V {
         self.reads.borrow_mut().push((eid.to_string(), attr.to_string()));
         if let Some(t) = self.inner.core.twin_key(eid) { self.reads.borrow_mut().push((t, attr.to_string())); }   // a bare id nobody holds: also read under its twin (born later, changed)
+        if let Some((src, cached)) = self.inner.core.lazy_src_c(eid, attr) {   // a lazy getter is evaluated HERE: what it reads is read by this reader
+            if !cached { return self.inner.core.lazy_value(self, eid, attr, &src); }
+            let key = (eid.to_string(), attr.to_string());
+            let hit = self.inner.core.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+            if let Some((v, reads)) = hit { self.reads.borrow_mut().extend(reads); return v; }   // kept: the reader depends on what the kept value read
+            let (start, pend, hits) = (self.reads.borrow().len(), self.pending.get(), LAZY_MEMO_HITS.with(|h| h.get()));
+            let v = self.inner.core.lazy_value(self, eid, attr, &src);
+            // kept only when nothing it read was waiting (a pending read, a stored entity not loaded) and no other lazy getter's value came from this evaluation's memo (its reads were counted where it was first read)
+            if !matches!(v, V::None | V::Nil(_) | V::Error(_)) && self.pending.get() == pend && !self.inner.core.has_wanted() && LAZY_MEMO_HITS.with(|h| h.get()) == hits {
+                let reads: Vec<(String, String)> = self.reads.borrow()[start..].to_vec();
+                self.inner.core.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, v.clone(), reads);
+            }
+            return v;
+        }
         self.inner.attr(eid, attr)
     }
+    fn eval_text(&self, eid: &str, src: &str) -> V {
+        // a text that asked an off-engine read still waiting is itself waiting, whatever it built around it (Memo, 2026-11-29: `{'ok': rows != None}` is a complete dict made from a pending read): a value that
+        // is already null (the text answered `None` while it waits) stays as it is
+        let before = self.pending.get();
+        let v = self.inner.core.eval_block(self, eid, src, "eval(entity, text) evaluates itself (recursion deeper than 32)");
+        if self.pending.get() > before && !matches!(v, V::None | V::Nil(_) | V::Error(_)) { return V::pending("a read the text asked has not answered"); }
+        v
+    }   // evaluated HERE: what the block reads is read by this reader
     fn refs(&self, eid: &str, prop: &str) -> Vec<String> {
         self.reads.borrow_mut().push((REFS.to_string(), format!("{}\u{0}{}", prop, eid)));   // per (prop, target)
         self.inner.refs(eid, prop)
@@ -444,6 +546,15 @@ impl<'a> expr::World for Traced<'a> {
     }
     /// every property of the entity is read: a change of any of them (and a new one, and its classes) makes the getter that asked dirty
     fn meta(&self, eid: &str) -> V {
+        // another namespace's entity: its names are what its OWNER says, a read of the reserved id `<ns>::#meta:<id>` (prop `meta`, pending until the owner answers), tracked as any read
+        if self.inner.core.is_foreign(eid) && !self.inner.core.docs.contains_key(eid) {
+            if let Some((ns, rest)) = eid.split_once("::") {
+                let key = format!("{ns}::#meta:{rest}");
+                self.reads.borrow_mut().push((key.clone(), "meta".to_string()));
+                if let Some(v) = self.inner.core.foreign_read(&key, "meta") { return v; }
+                return match self.inner.core.docs.get(&key).and_then(|d| d.props.get("meta")) { Some(j) => expr::from_json(j), None => V::None };
+            }
+        }
         let m = self.inner.meta(eid);
         if let V::Dict(d) = &m {
             self.reads.borrow_mut().push((eid.to_string(), "parents".to_string()));
@@ -455,17 +566,24 @@ impl<'a> expr::World for Traced<'a> {
     /// is None until the next live round reads its inputs again.
     fn host(&self, f: &str, a: &[V]) -> Option<Result<V, String>> {
         if f == "instances" {
-            if let Some(V::Str(c)) = a.first() { self.reads.borrow_mut().push((CLASS_READ.to_string(), c.clone())); }
+            if let Some(V::Str(c)) = a.first() {
+                match self.inner.core.foreign_list_key(c) {
+                    Some(k) => self.reads.borrow_mut().push((k, "ids".to_string())),   // another namespace's list: a read of the reserved id the owner serves (docs/graph-link.md)
+                    None => self.reads.borrow_mut().push((CLASS_READ.to_string(), c.clone())),
+                }
+            }
             return self.inner.core.native_call(f, a);
         }
         if f == "read" || f == "listdir" || f == "stat" {   // the fs driver: asked like a query (drivers.rs)
             let r = self.inner.core.fs_request(self.asker, f, a);
             if let Some(k) = r.1 { self.reads.borrow_mut().push((SQL.to_string(), k)); }
+            if matches!(&r.0, Ok(V::Nil(Reason::Ent(t))) if t.starts_with("Pending:")) { self.pending.set(self.pending.get() + 1); }
             return Some(r.0);
         }
         if f == "sql" || f == "jsonl" {       // the store driver: asked, never waited for (store.rs)
             let r = if f == "sql" { self.inner.core.sql_request(self.asker, a) } else { self.inner.core.jsonl_request(self.asker, a) };
             if let Some(k) = r.1 { self.reads.borrow_mut().push((SQL.to_string(), k)); }
+            if matches!(&r.0, Ok(V::Nil(Reason::Ent(t))) if t.starts_with("Pending:")) { self.pending.set(self.pending.get() + 1); }
             return Some(r.0);
         }
         if f == "near" { if let Some(V::Str(c)) = a.get(1) { self.reads.borrow_mut().push((VECTORS_READ.to_string(), c.clone())); } }
@@ -476,6 +594,7 @@ impl<'a> expr::World for Traced<'a> {
         if let Some(job) = h.call_later(f, &args_s, self.asker) {
             let r = self.inner.core.host_request(self.asker, f, &args_s, job);
             if let Some(k) = r.1 { self.reads.borrow_mut().push((SQL.to_string(), k)); }
+            if matches!(&r.0, Ok(V::Nil(Reason::Ent(t))) if t.starts_with("Pending:")) { self.pending.set(self.pending.get() + 1); }
             return Some(r.0);
         }
         match expr::waiting(|| h.call(f, &args_s))? {
@@ -498,10 +617,11 @@ impl Core {
     pub fn new() -> Self {
         Core {
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(),
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: HashMap::new(), unloaded: HashMap::new(), wanted: Default::default(), own_ns: None, replicas: Default::default(), foreign_reads: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
-            seq: 0, learner: false, trace: None, cur: None, cache: expr::Cache::new(), ref_ix: Default::default(),
+            seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
             #[cfg(feature = "store")]
             store: None,
         }
@@ -550,7 +670,8 @@ impl Core {
         if let Some(o) = &old { for k in o.keys() { self.set_refs(&eid, k, None); } }
         for (k, v) in &props { self.set_refs(&eid, k, Some(v)); }
         if self.is_virtual_class(&cls) { self.virt_live.insert(eid.clone()); self.gc_candidates.borrow_mut().insert(eid.clone()); self.forget_collected(&eid); }
-        let touched = std::cell::Cell::new(self.bump());
+        self.bump_version();
+        let touched = std::sync::atomic::AtomicU64::new(self.bump());
         if let Some(o) = self.docs.get(&eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
         self.inst_touch(&cls, props.get("parents"));
         self.docs.insert(eid, Ent { cls, props, pos, touched });
@@ -567,10 +688,11 @@ impl Core {
         let keep_pos = matches!(&pos, Some(v) if v.len() == 1 && v[0].is_nan());
         if let Some(o) = self.docs.get(&eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
         self.inst_touch(&cls, props.as_ref().and_then(|p| p.get("parents")).or_else(|| self.docs.get(&eid).and_then(|o| o.props.get("parents"))));
+        self.bump_version();
         match (self.docs.get_mut(&eid), props) {
             (Some(e), None) => { e.cls = cls; if !keep_pos { e.pos = pos; } }   // positions only (an `around` sweep)
             (Some(e), Some(props)) if keep_pos => { e.cls = cls; e.props = props; }
-            (_, props) => { let touched = std::cell::Cell::new(self.bump());
+            (_, props) => { let touched = std::sync::atomic::AtomicU64::new(self.bump());
                 self.docs.insert(eid, Ent { cls, props: props.unwrap_or_default(), pos: if keep_pos { None } else { pos }, touched }); }
         }
     }
@@ -616,6 +738,7 @@ impl Core {
         self.updated.remove(eid);
         self.born_by.remove(eid);
         if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
+        self.bump_version();
         if let Some(e) = self.docs.remove(eid) {
             self.reindex_entity(eid, Some(&e.props), None);
             for k in e.props.keys() { self.set_refs(eid, k, None); }
@@ -633,7 +756,16 @@ impl Core {
     pub fn set_ns(&mut self, ns: &str) { self.own_ns = Some(ns.to_string()); }
     /// A foreign id: it has `::` and the text before it is not this VM's namespace.
     pub fn is_foreign(&self, eid: &str) -> bool {
-        match (&self.own_ns, eid.split_once("::")) { (Some(ns), Some((p, _))) => p != ns, _ => false }
+        // a namespace is the text before a LEADING `::` and has no `:` in it (`membrane::Thing:k`); a `::` later is part of the key (`Keep:a::b` is a Keep)
+        match (&self.own_ns, eid.split_once("::")) { (Some(ns), Some((p, _))) => !p.is_empty() && !p.contains(':') && p != ns, _ => false }
+    }
+    /// The names of an entity (what `meta(eid)` says: its class, parents, properties, getters, setters) as JSON, null when there is no such entity: what a page serves when another namespace asks for them (`<ns>::#meta:<id>`).
+    pub fn meta_json(&self, eid: &str) -> serde_json::Value { let m = expr::World::meta(&View { core: self }, eid); match &m { V::Dict(_) => expr::to_json(&m).unwrap_or(serde_json::Value::Null), _ => serde_json::Value::Null } }
+    /// `ns::Class` (a class of ANOTHER namespace, as `instances` takes it): the reserved id its owner serves the list under, `ns::#list:Class`. None for a class of this VM.
+    pub fn foreign_list_key(&self, c: &str) -> Option<String> {
+        let (ns, cls) = c.split_once("::")?;
+        if cls.is_empty() || !self.is_foreign(&format!("{ns}::{cls}")) { return None }
+        Some(format!("{ns}::#list:{cls}"))
     }
     /// The seat's own namespace twin of a bare id (#1143): `Thing:t1` when no entity has that id (loaded, stored or collected) is `<own ns>::Thing:t1`. None for an id that has `::`
     /// (it names its namespace), for a bare id some entity holds, and before the engine knows its namespace. The twin need not exist: a read that found nothing is also noted under it,
@@ -672,7 +804,13 @@ impl Core {
     pub fn forget_replicas(&mut self, prefix: &str) { self.replicas.retain(|k, _| !k.starts_with(prefix)); }
 
     /// The next place in the touch clock.
-    pub fn bump(&self) -> u64 { let t = self.clock.get() + 1; self.clock.set(t); t }
+    /// The read of an entity stamps it for the LRU: the next clock value, or on a thread that evaluates ahead the value as it stands (no write to the shared clock, and the entity's own stamp is written only if it differs).
+    #[inline] pub fn touch(&self, e: &Ent) {
+        let t = if PAR.with(|p| p.get()) { self.clock.load(std::sync::atomic::Ordering::Relaxed) } else { self.bump() };
+        if e.touched.load(std::sync::atomic::Ordering::Relaxed) != t { e.touched.store(t, std::sync::atomic::Ordering::Relaxed); }
+    }
+    #[inline] pub fn bump_version(&self) { self.version.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    pub fn bump(&self) -> u64 { self.clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 }
 
     // ---- garbage collection of virtual entities (docs/cliffvm.md, "Garbage collection") --------------------------------------------------------------------
     fn is_virtual_class(&self, cls: &str) -> bool { self.storage.read().unwrap_or_else(|x| x.into_inner()).get(cls).copied() == Some(Storage::Virtual) }
@@ -840,7 +978,7 @@ impl Core {
                 }
             }
             let newv: &J = kept.as_ref().unwrap_or(&w.new);
-            if let Some(e) = self.docs.get(&w.eid) { e.touched.set(self.bump()); }   // a write is a touch
+            if let Some(e) = self.docs.get(&w.eid) { e.touched.store(self.bump(), std::sync::atomic::Ordering::Relaxed); }   // a write is a touch
             if w.prop != "position" { self.set_refs(&w.eid, &w.prop, if newv.is_null() { None } else { Some(newv) }); }
             if w.prop != "position" {
                 let old = self.docs.get(&w.eid).and_then(|e| e.props.get(&w.prop).cloned());
@@ -849,6 +987,7 @@ impl Core {
             if w.prop == "parents" || w.prop == "scratch" {
                 if let Some(o) = self.docs.get(&w.eid) { self.inst_touch(&o.cls, o.props.get("parents")); self.inst_touch(&o.cls, if w.prop == "parents" { Some(newv) } else { o.props.get("parents") }); }
             }
+            self.bump_version();
             let e = self.docs.get_mut(&w.eid).unwrap();
             if w.prop == "position" {
                 e.pos = match newv { J::Array(a) => Some(a.iter().map(f).collect()), _ => None };
@@ -870,15 +1009,16 @@ impl Core {
     }
 
     /// Drop an entity's mirror only (the learner's candidates): the class answers are made again.
-    pub fn drop_doc(&mut self, eid: &str) { if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); } self.docs.remove(eid); }
+    pub fn drop_doc(&mut self, eid: &str) { self.bump_version(); if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); } self.docs.remove(eid); }
 
     pub fn set_cls(&mut self, eid: &str, cls: String) {
+        self.bump_version();
         if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); self.inst_touch(&cls, o.props.get("parents")); }
         if let Some(e) = self.docs.get_mut(eid) { e.cls = cls; }
     }
 
     /// How many times `instances(<class>)` walked every loaded entity (the cache misses): a count of work, for the tests (no clock).
-    pub fn inst_scans(&self) -> u64 { self.inst_scans.get() }
+    pub fn inst_scans(&self) -> u64 { self.inst_scans.load(std::sync::atomic::Ordering::Relaxed) }
 
     /// An entity of this class list arrived, left or changed: forget the cached `instances(...)` answers it can be in (the root `entity`, its eid class, or any class it names), and only those.
     fn inst_touch(&self, ent_cls: &str, parents: Option<&J>) {
@@ -990,6 +1130,12 @@ impl Core {
         match self.eval(src, &env)? { V::Error(r) => Err(r.text()), v => expr::to_json(&v) }
     }
 
+    /// The setter read log (see `rec_on`): one read, noted when recording is open.
+    pub fn rec_read(&self, eid: &str, prop: &str) { if self.rec_on.load(std::sync::atomic::Ordering::Relaxed) { self.rec_reads.borrow_mut().push((eid.to_string(), prop.to_string())); } }
+    /// Open the log (empty). `rec_end` closes it and returns what was read, sorted, each once.
+    pub fn rec_begin(&self) { self.rec_reads.borrow_mut().clear(); self.rec_on.store(true, std::sync::atomic::Ordering::Relaxed); }
+    pub fn rec_end(&self) -> Vec<(String, String)> { self.rec_on.store(false, std::sync::atomic::Ordering::Relaxed); let mut v = std::mem::take(&mut *self.rec_reads.borrow_mut()); v.sort(); v.dedup(); v }
+
     /// The value of an expression as the evaluator holds it: an Error stays one (the caller decides: a write of it is refused).
     pub fn eval_value(&mut self, src: &str, vars: &[(&str, &str)], extra: &[(&str, J)]) -> Result<V, String> {
         let env = Self::env_of(vars, extra);
@@ -1071,11 +1217,67 @@ impl Core {
         }
     }
 
+    /// The value of a lazy getter of `eid.prop`, evaluated now, for the host's reads of a property (`Host::get`); None when no lazy getter answers it.
+    pub fn lazy_get(&mut self, eid: &str, prop: &str) -> Option<serde_json::Value> {
+        self.lazy_src(eid, prop)?;
+        let src = format!("${{'{}'}}['{}']", eid.replace('\'', "\\'"), prop.replace('\'', "\\'"));
+        self.eval_traced(&src, &[], &[], None, "host").0.ok()
+    }
+    /// The lazy getters (`Fields::lazy_handle`).
+    pub fn set_lazy(&mut self, h: LazyMap) { self.lazy = h; }
+    /// How many lazy getters have been computed so far (tests, and the stats).
+    pub fn lazy_evals(&self) -> u64 { self.lazy_count.load(std::sync::atomic::Ordering::Relaxed) }
+    /// The expression of the lazy getter that answers `eid.attr`, when the entity holds no value of its own for it: the nearest class of the entity that has one, else the root `Entity`.
+    fn lazy_src(&self, eid: &str, attr: &str) -> Option<String> { self.lazy_src_c(eid, attr).map(|x| x.0) }
+    /// The same, with whether the getter is `cached`.
+    fn lazy_src_c(&self, eid: &str, attr: &str) -> Option<(String, bool)> {
+        let t = self.lazy.table.read().unwrap_or_else(|e| e.into_inner());
+        if t.is_empty() { return None; }
+        let e = self.docs.get(eid)?;
+        if e.props.get(attr).map_or(false, |j| !j.is_null()) { return None; }
+        for c in e.class_names() { if let Some(s) = t.get(&(c.to_ascii_lowercase(), attr.to_string())) { return Some(s.clone()); } }
+        t.get(&(e.cls.to_ascii_lowercase(), attr.to_string())).or_else(|| t.get(&("entity".to_string(), attr.to_string()))).cloned()
+    }
+    /// Evaluate a block of text for `eid` in the world `w` of the reader (`this` is the entity): a lazy getter's body, and `eval(entity, text)`. Recursion deeper than 32 (a block that evaluates itself) is an Error, not a crash.
+    pub fn eval_block(&self, w: &dyn expr::World, eid: &str, src: &str, too_deep: &str) -> V {
+        thread_local! { static DEPTH: std::cell::Cell<usize> = std::cell::Cell::new(0); }
+        const MAX_DEPTH: usize = 32;
+        let depth = DEPTH.with(|d| { d.set(d.get() + 1); d.get() });
+        let v = if depth > MAX_DEPTH {
+            V::err(too_deep)
+        } else {
+            let parsed = { let mut m = self.lazy_parsed.lock().unwrap_or_else(|e| e.into_inner()); if m.len() > 1024 { m.clear(); } m.entry(src.to_string()).or_insert_with(|| std::sync::Arc::new(expr::parse_block(src))).clone() };
+            let env: HashMap<String, V> = std::iter::once(("this".to_string(), V::Ent(eid.to_string()))).collect();
+            match &*parsed { Ok(node) => match expr::eval(node, &env, w) { Ok(v) => v, Err(e) => V::err(e) }, Err(e) => V::err(e.clone()) }
+        };
+        DEPTH.with(|d| d.set(d.get() - 1));
+        v
+    }
+
+    /// Evaluate a lazy getter for `eid` in the world of the reader (`this` is the entity). A getter that reads itself, directly or through others, is an Error, not a crash.
+    fn lazy_value(&self, w: &dyn expr::World, eid: &str, attr: &str, src: &str) -> V {
+        let key = (eid.to_string(), attr.to_string());
+        if let Some(v) = LAZY_MEMO.with(|m| m.borrow().get(&key).cloned()) { LAZY_MEMO_HITS.with(|h| h.set(h.get() + 1)); return v; }   // read again in the same evaluation: the value it had
+        self.lazy_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let v = self.eval_block(w, eid, src, "a lazy getter reads itself (recursion deeper than 32): a lazy getter is computed where it is read, so it cannot depend on its own value; read the stored property it is built from");
+        LAZY_MEMO.with(|m| m.borrow_mut().insert(key, v.clone()));
+        v
+    }
+
     pub fn native_call(&self, f: &str, a: &[V]) -> Option<Result<V, String>> {
         if f == "instances" {
             // every entity of a class (its eid class, or a kind in its `parents` list; not its ancestors'), in id order, as entities; an entity with `scratch = true` (the scaffolding of
             // one door call, e.g. the clifflet's own packs) is not listed: a block sees the field as it was, not its own scaffolding
             let Some(V::Str(c)) = a.first() else { return Some(Err("instances(class): a class name".into())) };
+            // `instances('<ns>::Class')`: the entities of a class in ANOTHER namespace are what its owner lists: a read of `<ns>::#list:Class`.ids (pending until the owner answers), each id spelled in the owner's namespace
+            if let Some(key) = self.foreign_list_key(c) {
+                let ns = key.split_once("::").map_or("", |x| x.0).to_string();
+                if let Some(v) = self.foreign_read(&key, "ids") { return Some(Ok(v)); }
+                return Some(Ok(match self.docs.get(&key).and_then(|d| d.props.get("ids")) {
+                    Some(serde_json::Value::Array(ids)) => V::List(ids.iter().filter_map(|i| i.as_str()).map(|i| V::Ent(format!("{ns}::{i}"))).collect()),
+                    _ => V::List(vec![]),
+                }));
+            }
             // `Entity` is the root every entity has: every LOADED entity (what the unload policy picks its coldest from)
             let key = c.to_ascii_lowercase();
             let hit = self.inst_cache.borrow().get(&key).cloned();
@@ -1085,7 +1287,7 @@ impl Core {
                     let mut ids: Vec<String> = self.docs.iter().filter(|(_, e)| (c.eq_ignore_ascii_case("Entity") || e.cls == *c || e.in_classes(c)) && e.props.get("scratch") != Some(&serde_json::Value::Bool(true))).map(|(k, _)| k.clone()).collect();
                     ids.sort();
                     let v = std::sync::Arc::new(ids);
-                    self.inst_scans.set(self.inst_scans.get() + 1);
+                    self.inst_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.inst_cache.borrow_mut().insert(key, v.clone());
                     v
                 }
@@ -1101,9 +1303,44 @@ impl Core {
 
     /// A getter's `sql(query, args...)`: the rows when they are in, None while the query runs (the getter is dirty
     /// again when they arrive: the read key returned). The query never runs under the engine's lock (store.rs).
+    /// `json_extract(body, '$.props.<name>')` where `<name>` is a GETTER of a class the query asks for (a quoted class name in the text or a string argument that names a class): a getter's value is
+    /// computed, never in the stored row, so the column is null for every row and a reader that waits on it waits forever. The reason names the way out.
+    fn computed_in_sql(&self, q: &str, args: &[serde_json::Value]) -> Option<String> {
+        const KEY: &str = "$.props.";
+        if !q.contains(KEY) { return None; }
+        let mut names: Vec<&str> = vec![];
+        let mut rest = q;
+        while let Some(i) = rest.find(KEY) {
+            let tail = &rest[i + KEY.len()..];
+            let n = tail.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+            if n > 0 && !names.contains(&&tail[..n]) { names.push(&tail[..n]); }
+            rest = &tail[n..];
+        }
+        if names.is_empty() { return None; }
+        let mut words: Vec<String> = args.iter().filter_map(|a| a.as_str().map(String::from)).collect();
+        let mut cur = String::new(); let mut quote: Option<char> = None;
+        for c in q.chars() {
+            match quote {
+                Some(o) if c == o => { words.push(std::mem::take(&mut cur)); quote = None; }
+                Some(_) => cur.push(c),
+                None if c == '\'' || c == '"' => quote = Some(c),
+                None => {}
+            }
+        }
+        let m = self.members.read().unwrap_or_else(|x| x.into_inner());
+        for w in &words {
+            let Some((cls, (getters, _))) = m.iter().find(|(k, _)| k.eq_ignore_ascii_case(w)) else { continue };
+            if let Some(n) = names.iter().find(|n| getters.iter().any(|g| g == **n)) {
+                return Some(format!("sql: `{n}` is computed by a getter of {cls}, so it is not in the stored row (json_extract of it is null for every row): select k, then read it from each entity, `${{r['k']}}['{n}']`; read the property, do not select it"));
+            }
+        }
+        None
+    }
+
     pub fn sql_request(&self, asker: &str, a: &[V]) -> (Result<V, String>, Option<String>) {
         let Some(V::Str(q)) = a.first() else { return (Err("sql(query, args...): the query is a string".into()), None) };
         let args = match a[1..].iter().map(expr::to_json).collect::<Result<Vec<_>, _>>() { Ok(v) => v, Err(e) => return (Err(e), None) };
+        if let Some(why) = self.computed_in_sql(q, &args) { return (Err(why), None); }
         #[cfg(feature = "store")]
         {
             let Some(st) = &self.store else { return (Err("sql: no store attached to this field".into()), None) };
@@ -1283,8 +1520,9 @@ impl Core {
 
     fn eval(&mut self, src: &str, env: &HashMap<String, V>) -> Result<V, String> {
         for _ in 0..FAULT_RETRIES {
+            LAZY_MEMO.with(|m| m.borrow_mut().clear());
             let r = {
-                let parsed = self.cache.get(src);
+                let parsed = self.cache.borrow_mut().get(src);
                 match &*parsed {
                     Ok(node) => { let n: &Node = node; expr::eval(n, env, &View { core: self }) }
                     Err(e) => Err(e.clone()),
@@ -1318,15 +1556,46 @@ impl Core {
     }
 
     /// Evaluate and return what it read (#994 getters). `vars` bind names to entities, `extra` to values.
+    /// One evaluation of a text for a getter, through `&self`: what `eval_traced` does in one pass, without loading a stored entity the read found missing (`wanted` says which: the caller loads them and asks again) and without
+    /// touching the engine's own state, so several of these can run on several threads against ONE `Core` (docs/waves.md, 5e). The store scope of the asker (`begin_eval`/`end_eval`) is the caller's.
+    pub fn eval_traced_ro(&self, src: &str, vars: &[(&str, &str)], extra: &[(&str, serde_json::Value)], host: Option<&dyn Host>, asker: &str) -> RoEval {
+        let mut env: HashMap<String, V> = vars.iter().map(|(k, e)| (k.to_string(), V::Ent(e.to_string()))).collect();
+        for (k, v) in extra { env.insert(k.to_string(), expr::from_json(v)); }
+        LAZY_MEMO.with(|m| m.borrow_mut().clear());
+        let parsed = self.cache.borrow_mut().get(src);
+        let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker, pending: std::cell::Cell::new(0) };
+        let mut nil: Option<Note> = None;
+        let mut nested = vec![];
+        let mut locals = vec![];
+        let r = match &*parsed {
+            Ok(node) => {
+                let n: &Node = node;
+                let (r, l) = expr::eval_locals(n, &env, &tv);
+                locals = l;
+                r.and_then(|v| { match &v { V::Nil(why) => nil = Some(Note::Null(why.clone())), V::Error(why) => nil = Some(Note::Error(why.clone())), _ => {} } nested = expr::nested_nulls(&v); expr::to_json(&v) })
+            }
+            Err(e) => Err(e.clone()),
+        };
+        RoEval { r, reads: tv.reads.into_inner(), nil, locals, nested }
+    }
+
+    /// Whether a read looked for a stored entity that is not loaded (`wanted`): the evaluation that made it is not final.
+    pub fn has_wanted(&self) -> bool { !self.wanted.borrow().is_empty() }
+
     pub fn eval_traced(&mut self, src: &str, vars: &[(&str, &str)], extra: &[(&str, serde_json::Value)], host: Option<&dyn Host>, asker: &str)
         -> (Result<serde_json::Value, String>, Vec<(String, String)>, Option<Note>, Vec<(String, V)>) {
         let mut env: HashMap<String, V> = vars.iter().map(|(k, e)| (k.to_string(), V::Ent(e.to_string()))).collect();
         for (k, v) in extra { env.insert(k.to_string(), expr::from_json(v)); }
         let mut tries = 0;
+        #[cfg(feature = "store")]
+        let managed = self.open_asker.as_deref() == Some(asker);   // a getter's whole evaluation (its arms, one `eval_traced` each) is ONE scope, opened by `Fields::compute`
+        #[cfg(feature = "store")]
+        if let Some(st) = &self.store { if !managed { st.begin_eval(asker); } }   // what this evaluation asks (sql, files, ...) is what the asker wants; the end lets go of the rest
         loop {
+            LAZY_MEMO.with(|m| m.borrow_mut().clear());   // each evaluation (and each retry after a load) starts with nothing remembered of the lazy getters
             let (r, reads, nil, locals) = {
-                let parsed = self.cache.get(src);
-                let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker };
+                let parsed = self.cache.borrow_mut().get(src);
+                let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker, pending: std::cell::Cell::new(0) };
                 let mut nil: Option<Note> = None;
                 let mut nested = vec![];
                 let mut locals = vec![];
@@ -1344,7 +1613,11 @@ impl Core {
                 (r, reads, nil, locals)
             };
             tries += 1;
-            if tries >= FAULT_RETRIES || !self.fault_now() { return (r, reads, nil, locals); }   // loaded what it looked for: once more, on it
+            if tries >= FAULT_RETRIES || !self.fault_now() {
+                #[cfg(feature = "store")]
+                if let Some(st) = &self.store { if !managed { st.end_eval(asker); } }
+                return (r, reads, nil, locals);
+            }   // loaded what it looked for: once more, on it
         }
     }
 
@@ -1672,7 +1945,7 @@ impl Core {
         top.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
         for (c, (n, b)) in top.into_iter().take(6) { v.push((format!("core.docs[{c}]"), n, b)); }
         v.push(("core.unloaded".into(), self.unloaded.len() as u64, self.unloaded.iter().map(|(k, c)| (k.len() + c.len() + 64) as u64).sum()));
-        v.push(("core.why".into(), self.why.len() as u64, self.why.iter().map(|((a, b), r)| (a.len() + b.len() + r.len() + 96) as u64).sum()));
+        v.push(("core.why".into(), self.why.len() as u64, self.why.iter().map(|((a, b), r)| (a.len() + b.len() + (match r { crate::expr::Reason::Text(t) | crate::expr::Reason::Ent(t) => t.len() }) + 96) as u64).sum()));
         v.push(("core.locals".into(), self.locals.len() as u64, self.locals.iter().map(|((a, b), m)| (a.len() + b.len() + 96) as u64 + m.iter().map(|(k, x)| k.len() as u64 + 56 + jsize(x)).sum::<u64>()).sum()));
         v.push(("core.ref_in".into(), self.ref_in.len() as u64, self.ref_in.iter().map(|(k, m)| k.len() as u64 + 64 + m.iter().map(|(h, _)| h.len() as u64 + 40).sum::<u64>()).sum()));
         v.push(("core.ref_of".into(), self.ref_of.len() as u64, self.ref_of.iter().map(|((a, b), l)| (a.len() + b.len() + 64) as u64 + l.iter().map(|s| s.len() as u64 + 24).sum::<u64>()).sum()));
