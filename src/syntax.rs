@@ -96,6 +96,37 @@ fn last_top_dot(s: &str) -> Option<usize> {
     last
 }
 
+/// A write target whose last accessor is an index by ONE quoted literal (`<base>['key']` / `<base>["key"]`): the base and the key -- the same as `<base>.<key> = value` (uniform access). The base may hold brackets/quotes (its own opens are tracked). `base.[expr]` stays the computed-name form; None when the last accessor is not a literal key.
+fn last_index_field(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_end();
+    if !s.ends_with(']') { return None; }
+    let (mut q, mut esc) = (None::<char>, false);
+    let mut opens: Vec<usize> = vec![];
+    let mut final_open = None;
+    for (i, c) in s.char_indices() {
+        if esc { esc = false; continue; }
+        match q {
+            Some(o) => { if c == '\\' { esc = true; } else if c == o { q = None; } continue; }
+            None if c == '\'' || c == '"' => { q = Some(c); continue; }
+            _ => {}
+        }
+        match c {
+            '(' | '[' | '{' => opens.push(i),
+            ')' | ']' | '}' => { let o = opens.pop()?; if i == s.len() - 1 { final_open = Some(o); } }
+            _ => {}
+        }
+    }
+    let o = final_open?;
+    let base = s[..o].trim_end();
+    let key = s[o + 1..s.len() - 1].trim();
+    if base.is_empty() { return None; }
+    let kb = key.as_bytes();
+    if kb.len() < 2 || kb[0] != kb[kb.len() - 1] || (kb[0] != b'\'' && kb[0] != b'"') { return None; }
+    let inner = &key[1..key.len() - 1];
+    if inner.as_bytes().iter().any(|b| *b == kb[0]) { return None; }
+    Some((base, inner))
+}
+
 /// The `=` of an assignment: not part of `==`, `!=`, `<=`, `>=`.
 fn assign_eq(s: &str) -> Option<usize> {
     top_level(s, |s, i| {
@@ -231,6 +262,10 @@ fn statement(s: &str, at: usize) -> Result<W, String> {
     if lhs == LLM_CALL { return Ok((LLM_CALL.into(), String::new(), rhs.into())); }
     if is_name(lhs) { return Ok((LET.into(), lhs.into(), rhs.into())); }    // a local
     let Some(d) = last_top_dot(lhs) else {
+        // `<base>['key'] = value` is `<base>.key = value` (uniform access); `base.[expr]` stays the computed-name form
+        if let Some((tgt, field)) = last_index_field(lhs) {
+            return Ok((tgt.into(), field.into(), rhs.into()));
+        }
         // `<entity> = Class(name: value, ...)`: a constructor, the entity written is its identity
         if top_level(lhs, name_colon).is_some() || (lhs.starts_with('(') && lhs.ends_with(')')) {   // a computed identity is a parenthesised expression
             match crate::expr::parse_ctor(rhs) {

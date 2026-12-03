@@ -67,3 +67,19 @@ eval plain('(a) [b] {c} "d" e_f') = "a b c d e_f"
 eval plain('') = ""
 eval plain(n) = ""
 eval plain('ÄÖ ünï') = "äö ünï"
+
+test uniform access: a dict reads by key with a dot or a bracket
+let d = {'a': 1, 'b': ['x']}
+eval d.a = 1
+eval d.a == d['a'] = true
+eval d.b[0] = "x"
+
+test a write target's last accessor may be a literal key (uniform access)
+PACK ua 1
+Thing.shown getter: this.text
+Thing.go on-setter ua:
+  WHEN this.go == True:
+    Thing:made['text'] = 'from-bracket'
+given Thing:a {"go": false}
+write Thing:a.go = true
+reads Thing:made.text = "from-bracket"
