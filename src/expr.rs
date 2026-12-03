@@ -1699,12 +1699,14 @@ fn ev_seq(n: &Node, env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
 fn ev_attr(b: &Node, a: &String, env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
     match ev(b, env, w, m)? {
         V::Ent(e) => { if a.starts_with('_') { return Err(format!("no attribute {:?}", a)); } Ok(w.attr(&e, a)) }
+        // UNIFORM ACCESS: `d.k` is `d['k']` -- a dict reads by key under either syntax (the same as `index_value`)
+        V::Dict(d) => Ok(d.iter().find(|(x, _)| *x == *a).map(|(_, v)| v.clone()).unwrap_or(V::None)),
         // the entities of a list (`${ids}.name`): that property of each, as `${ids}[name]`
         l @ V::List(_) => index_value(l, V::Str(a.clone()), w),
         V::Nil(r) => Ok(V::Nil(r)),
         e @ V::Error(_) => Ok(e),
         V::None => Ok(V::absent(format!(".{} of an absent value", a))),
-        v => Err(format!("attributes are read on entities only, and this is a {}; a dict is read by key: d['{}']", kind_word(&v), a)),
+        v => Err(format!("a {} has no attribute {:?}: attributes (and dict keys) are read on entities and dicts; a text, number or bool is read directly -- to read an entity's property write ['{}']", kind_of(&v), a, a)),
     }
 }
 
@@ -1813,6 +1815,7 @@ fn index_value(base: V, idx: V, w: &dyn World) -> Result<V, Err> {
                     }).collect()))
                 }
                 (V::Ent(e), V::Str(k)) => { if k.starts_with('_') { return Err(format!("no attribute {:?}", k)); } Ok(w.attr(&e, &k)) }
+                (V::Str(_), i) => Err(format!("a text is a single value and cannot be indexed (by a {}): read it directly", kind_of(&i))),
                 (b, i) => Err(format!("cannot index a {} by a {}", kind_of(&b), kind_of(&i))),
             }
         }
