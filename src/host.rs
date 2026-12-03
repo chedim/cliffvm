@@ -447,6 +447,12 @@ impl Host {
     /// The engine, for the boot plan's walker (plan.rs takes the lock itself, never held while a step runs).
     pub fn engine(&self) -> &Mutex<Engine> { &self.eng }
 
+    /// The AUTHORED change feed since `since` (`changes(since)`): rows `{seq, eid, prop, new, by}` -- the input a mind reads over the link (`Op::Changes`).
+    pub fn feed(&self, since: i64) -> Vec<J> {
+        let g = self.eng();
+        g.0.changes.iter().filter(|c| c.get("seq").and_then(J::as_i64).unwrap_or(0) > since).cloned().collect()
+    }
+
     // ---- packs -------------------------------------------------------------------------------------------------------
     pub fn load_pack(&self, name: &str, text: &str) -> Result<(), String> { self.eng().1.set_pack(name, text) }
 

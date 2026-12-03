@@ -21,8 +21,10 @@ eval 1 2 = error: two values in a row
 eval (1)) = error: closing bracket with no opener
 eval 1 & 2 = error: write and / or
 
-test an attribute on something that is not an entity names the key form
-eval {'a': 1}.a = error: d['a']
+test uniform access: a dict reads by key with a dot or a bracket; a text is named
+eval {'a': 1}.a = 1
+eval {'a': 1}['a'] = 1
+eval 'abc'.a = error: has no attribute
 
 test a value of the wrong kind is named by its kind, not by the engine's debug dump
 eval 'a' * 2 = error: got a text
