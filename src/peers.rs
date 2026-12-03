@@ -11,6 +11,9 @@ use graphlink_core::transport::Transport;
 use graphlink_shm::{cells::{CellState, Cells, CellsReader, Reclaim}, Shm};
 use serde_json::{json, Map, Value as J};
 
+/// The first `n` bytes of `s`, on a character boundary (a feed row's `new`, clipped so a page fits the link).
+fn clip_text(s: &str, n: usize) -> String { if s.len() <= n { return s.to_string(); } let mut e = n; while !s.is_char_boundary(e) { e -= 1; } s[..e].to_string() }
+
 use crate::fields::LinkVal;
 use crate::host::Host;
 
@@ -303,8 +306,18 @@ impl Peer {
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
             Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { if let Some(why) = refused { h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }); } } }
-            // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` whose rows are the engine's change ring
-            Event::Op(Op::Changes { qid, since }) => { let rows = h.feed(since as i64); if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: None }]) { self.say(&f); } }
+            // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` whose rows are the engine's change ring -- BOUNDED (the newest 128 rows, each `new` clipped): a page of the whole ring (thousands of rows, field vectors) cannot cross the link, and the mind's window is bounded anyway
+            Event::Op(Op::Changes { qid, since }) => {
+                let mut rows = h.feed(since as i64);
+                if rows.len() > 128 { let at = rows.len() - 128; rows.drain(..at); }
+                for r in rows.iter_mut() {
+                    if let Some(o) = r.as_object_mut() {
+                        let t = match o.get("new") { Some(J::String(s)) => s.clone(), Some(v @ (J::Array(_) | J::Object(_))) => v.to_string(), _ => continue };
+                        if t.len() > 240 { o.insert("new".into(), json!(clip_text(&t, 240))); }
+                    }
+                }
+                if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: None }]) { self.say(&f); }
+            }
             _ => {}
         }
     }
