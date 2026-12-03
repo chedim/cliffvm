@@ -72,3 +72,15 @@ fn the_head_advances_with_each_authored_write() {
     let h1 = h.get("Q:q", "head").as_i64().unwrap_or(0);
     assert!(h1 > h0, "the first authored write moved the head: {h0} -> {h1}");
 }
+
+#[test]
+fn the_host_feed_is_the_rows_a_mind_reads_over_the_link() {
+    let h = seat();
+    h.born("Box:a", "Box", props(json!({})), "person");
+    h.write("Box:a", "go", json!(1), "person");   // the setter writes T:x.n = 5
+    let rows = h.feed(0);
+    assert!(rows.iter().any(|r| r.get("eid").and_then(J::as_str) == Some("T:x") && r.get("prop").and_then(J::as_str) == Some("n")),
+        "Host::feed carries the authored write (the peer's Op::Changes answer): {rows:?}");
+    let head = rows.iter().filter_map(|r| r.get("seq").and_then(J::as_i64)).max().unwrap_or(0);
+    assert!(h.feed(head).is_empty(), "nothing is newer than the head");
+}

@@ -303,6 +303,8 @@ impl Peer {
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
             Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { if let Some(why) = refused { h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }); } } }
+            // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` whose rows are the engine's change ring
+            Event::Op(Op::Changes { qid, since }) => { let rows = h.feed(since as i64); if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: None }]) { self.say(&f); } }
             _ => {}
         }
     }
