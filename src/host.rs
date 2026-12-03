@@ -453,6 +453,12 @@ impl Host {
         g.0.changes.iter().filter(|c| c.get("seq").and_then(J::as_i64).unwrap_or(0) > since).cloned().collect()
     }
 
+    /// The seq of the newest authored change (the feed's head): a mind scoped to its subscriptions still advances its cursor to the TRUE head, so a gap it could not see (machinery) is not re-read for ever.
+    pub fn feed_head(&self) -> i64 {
+        let g = self.eng();
+        g.0.changes.back().and_then(|c| c.get("seq").and_then(J::as_i64)).unwrap_or(0)
+    }
+
     // ---- packs -------------------------------------------------------------------------------------------------------
     pub fn load_pack(&self, name: &str, text: &str) -> Result<(), String> { self.eng().1.set_pack(name, text) }
 

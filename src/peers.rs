@@ -310,9 +310,13 @@ impl Peer {
             Event::Op(Op::Changes { qid, since }) => {
                 let mut rows: Vec<J> = h.feed(since as i64).into_iter().filter(|r| {
                     let eid = r.get("eid").and_then(J::as_str).unwrap_or("");
-                    !eid.is_empty() && self.subs.iter().any(|(t, _)| match t {
-                        Target::Prefix(p) => eid.starts_with(p.as_str()),
-                        Target::Id(i) => eid == i.as_str() || eid.starts_with(&format!("{i}:")),
+                    let prop = r.get("prop").and_then(J::as_str).unwrap_or("");
+                    !eid.is_empty() && self.subs.iter().any(|(t, props)| {
+                        let hit = match t {
+                            Target::Prefix(p) => eid.starts_with(p.as_str()),
+                            Target::Id(i) => eid == i.as_str() || eid.starts_with(&format!("{i}:")),
+                        };
+                        hit && props.as_ref().map_or(true, |ps| ps.iter().any(|x| x == prop))
                     })
                 }).collect();
                 if rows.len() > 128 { let at = rows.len() - 128; rows.drain(..at); }
@@ -322,7 +326,7 @@ impl Peer {
                         if t.len() > 240 { o.insert("new".into(), json!(clip_text(&t, 240))); }
                     }
                 }
-                if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: None }]) { self.say(&f); }
+                if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: Some(h.feed_head() as u64) }]) { self.say(&f); }
             }
             _ => {}
         }
