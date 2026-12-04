@@ -1,0 +1,266 @@
+//! The seat's side of the peer link, protocol v2 (graphlink docs/events-v2.md, #1143): a peer declared with `v2` is spoken to in EVENTS, not cells. The seat is the OWNER of what the peer subscribed to
+//! (a dirty set, one `val` per changed entity, a bounded queue, the ack window, the stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what it follows (`feed_val` from the
+//! replica); no cell region is made for such a link. A peer that speaks only version 1 still works against the same declaration (its cell regions are made when the hello settles on 1), and an entry
+//! with no `v2` is the v1 link of before. The test plays the peer with graphlink-core and graphlink-shm, as any peer program would.
+#![cfg(all(unix, feature = "store"))]
+mod common;
+
+use std::collections::BTreeMap;
+
+use cliffvm::fields::LinkVal;
+use cliffvm::host::{Host, Options};
+use cliffvm::peers::Peers;
+use graphlink_core::coalesce::{Owner, OwnerLimits, State};
+use graphlink_core::frame::{Op, Target, ValBody, V2, VERSION};
+use graphlink_core::link::{Event, Link, Me};
+use graphlink_core::replica::{Change, Replica, ReaderLimits};
+use graphlink_core::transport::Transport;
+use graphlink_shm::cells::CellsReader;
+use graphlink_shm::Shm;
+use serde_json::{json, Map, Value as J};
+
+fn props(v: i64) -> Map<String, J> { let mut m = Map::new(); m.insert("v".into(), json!(v)); m }
+
+/// what the peer owns (the seat follows it): the owner's view of the peer's graph
+#[derive(Default)]
+struct PeerGraph(BTreeMap<String, (f64, Map<String, J>)>);
+impl State for PeerGraph {
+    fn entity(&self, eid: &str) -> Option<(f64, Map<String, J>)> { self.0.get(eid).cloned() }
+    fn ids_under(&self, prefix: &str) -> Vec<String> { self.0.keys().filter(|k| k.starts_with(prefix)).cloned().collect() }
+}
+
+struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, old_table: bool, support: Vec<u32> }
+impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, old_table: false, support: vec![VERSION, V2] } } }
+
+struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64 }
+
+fn entry(name: &str, c: &Cfg) -> J {
+    let mut e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
+    if c.old_table { for (k, v) in [("slots", 16), ("key_cap", 128), ("val_cap", 256), ("spins", 1000), ("depth", 8)] { e[k] = json!(v); } }
+    e
+}
+fn fresh_name() -> String { format!("v{}x{}", std::process::id() % 100000, common::unique().rsplit('-').next().unwrap()) }
+
+impl World {
+    fn start(c: Cfg) -> World { World::start_with(c, None) }
+    fn start_with(c: Cfg, pack: Option<(&str, &str)>) -> World {
+        let name = fresh_name();
+        let mut o = Options::new(None); o.effects = false;
+        let h = Host::open(o).unwrap();
+        if let Some((n, text)) = pack { h.load_pack(n, text).unwrap(); }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, now).unwrap();
+        let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
+        let link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: c.support.clone(), initiator: false });
+        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0 };
+        let limits = OwnerLimits { queue_bytes: c.queue as usize, window: c.window, stall_s: c.stall, frame_limit: w.ctl.frame_limit() };
+        w.owner = Some(Owner::new(limits, V2, 0.0));
+        for _ in 0..50 { w.turn(); if w.link.is_open() { break; } }
+        assert!(w.link.is_open(), "the link never opened");
+        w
+    }
+    /// one turn of the seat and of the peer
+    fn turn(&mut self) {
+        self.peers.pump(&self.h);
+        let mut sent_hello = false;
+        let mut received = false;
+        while let Ok(Some(f)) = self.ctl.recv() {
+            received = true; self.frames_in += 1;
+            let (events, reply) = self.link.receive(f);
+            if let Some(r) = reply { self.ctl.send(&r).unwrap(); }
+            for ev in events {
+                match ev {
+                    Event::Opened { .. } => sent_hello = true,
+                    Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. })) => { let ch = self.replica.apply(&op); self.changes.extend(ch); }
+                    Event::Op(Op::Sub { target, props, .. }) => { if let Some(o) = self.owner.as_mut() { o.sub(target, props, &self.graph); } }
+                    Event::Op(Op::Unsub { target }) => { if let Some(o) = self.owner.as_mut() { o.unsub(&target); } }
+                    Event::Op(Op::Bye { why }) => self.got_bye = Some(why),
+                    Event::Closed { .. } | Event::Failed { .. } => { if self.got_bye.is_none() { self.got_bye = Some("closed".into()); } }
+                    _ => {}
+                }
+            }
+        }
+        if sent_hello { let f = self.link.open(); self.ctl.send(&f).unwrap(); }
+        if !self.link.is_open() { return; }
+        let mut sent = 0;
+        if self.link.version() >= V2 {
+            if let Some(o) = self.owner.as_mut() {
+                let now = self.t0.elapsed().as_secs_f64();
+                let frames = o.pump(&self.graph, &mut self.link, self.ctl.pending_bytes(), now);
+                sent = frames.len();
+                for f in frames { self.ctl.send(&f).unwrap(); }
+            }
+        }
+        if received && sent == 0 && self.acks { if let Ok(f) = self.link.ack_frame() { self.ctl.send(&f).unwrap(); } }
+    }
+    fn turns(&mut self, n: usize) { for _ in 0..n { self.turn(); } }
+    fn wait(&mut self, what: &str, ok: impl Fn(&World) -> bool) { for _ in 0..3000 { self.turn(); if ok(self) { return; } } panic!("{what}"); }
+    /// the peer subscribes to a prefix of the seat's graph
+    fn subscribe(&mut self, prefix: &str) {
+        let f = self.link.send(vec![Op::Sub { target: Target::Prefix(prefix.into()), props: None, limit: None }]).unwrap();
+        self.ctl.send(&f).unwrap();
+    }
+    fn peer_changes(&mut self, eid: &str, mut m: Map<String, J>) {
+        let r = self.graph.0.get(eid).map_or(1.0, |(r, _)| r + 1.0);
+        let mut cur = self.graph.0.get(eid).map(|(_, p)| p.clone()).unwrap_or_default();
+        cur.append(&mut m);
+        self.graph.0.insert(eid.to_string(), (r, cur));
+        self.owner.as_mut().unwrap().changed(eid);
+    }
+}
+impl Drop for World { fn drop(&mut self) { for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{}-{part}", self.name)); } } }
+
+#[test]
+fn a_v2_link_makes_no_cell_region() {
+    let mut w = World::start(Cfg::new());
+    assert_eq!(w.link.version(), V2, "both sides speak 2: the link settles on it");
+    w.turns(5);
+    assert!(CellsReader::attach(format!("/gl-{}-sc", w.name)).is_err(), "no seat table for a v2 link");
+    assert!(CellsReader::attach(format!("/gl-{}-pc", w.name)).is_err(), "and no peer table");
+}
+
+#[test]
+fn what_a_v2_peer_subscribed_to_arrives_as_vals_changes_and_gone() {
+    let mut w = World::start(Cfg::new());
+    w.subscribe("membrane::Req:");
+    w.h.born("membrane::Req:a", "Req", props(1), "t");
+    w.wait("the new entity never reached the peer's replica", |w| w.replica.get("membrane::Req:a").map_or(false, |e| e.props.get("v") == Some(&json!(1))));
+    w.h.write("membrane::Req:a", "v", json!(2), "t");
+    w.wait("the change never reached the replica", |w| w.replica.get("membrane::Req:a").map_or(false, |e| e.props.get("v") == Some(&json!(2))));
+    w.h.write("membrane::Req:a", "", J::Null, "t");   // retire
+    w.wait("the retired entity is never told gone", |w| w.replica.get("membrane::Req:a").is_none());
+    assert!(w.changes.iter().any(|c| matches!(c, Change::Gone { eid } if eid == "membrane::Req:a")));
+}
+
+#[test]
+fn the_seat_follows_what_a_v2_peer_owns_through_the_replica() {
+    let pack = "PACK lt 1\nLight.title getter: tester::Thing:t.n\n";
+    let mut w = World::start_with(Cfg::new(), Some(("lt", pack)));
+    w.peer_changes("tester::Thing:t", { let mut m = Map::new(); m.insert("n".into(), json!(5)); m });
+    w.h.born("Light:a", "Light", Map::new(), "t");   // its getter reads the peer's node: the seat asks for it
+    w.wait("the seat never read the peer's value", |w| w.h.get("Light:a", "title") == json!(5));
+    w.peer_changes("tester::Thing:t", { let mut m = Map::new(); m.insert("n".into(), json!(6)); m });
+    w.wait("the peer's change never reached the engine", |w| w.h.get("Light:a", "title") == json!(6));
+}
+
+#[test]
+fn the_seat_acknowledges_what_it_takes_so_a_peers_window_keeps_moving() {
+    // the peer may have only 4 frames outstanding; it owns 40 nodes the engine reads (one getter each), so it sends 40 frames and goes on only as the seat's frames carry `ack`
+    let mut pack = String::from("PACK lw 1\n");
+    for i in 0..40 { pack.push_str(&format!("Light.t{i} getter: tester::Thing:{i}.n\n")); }
+    let mut c = Cfg::new(); c.window = 4;
+    let mut w = World::start_with(c, Some(("lw", &pack)));
+    for i in 0..40 { w.peer_changes(&format!("tester::Thing:{i}"), { let mut m = Map::new(); m.insert("n".into(), json!(i)); m }); }
+    w.h.born("Light:a", "Light", Map::new(), "t");
+    w.wait("the window never moved: the seat's acknowledgements do not reach the peer", |w| (0..40).all(|i| w.h.get("Light:a", &format!("t{i}")) == json!(i)));
+}
+
+#[test]
+fn entities_born_and_retired_round_after_round_never_meet_a_limit() {
+    // far more entities than the old 16-slot table of the same peer could ever hold at once, and each is retired
+    let mut w = World::start(Cfg::new());
+    w.subscribe("membrane::Req:");
+    for round in 0..40 {
+        let ids: Vec<String> = (0..25).map(|i| format!("membrane::Req:r{round}e{i}")).collect();
+        for (i, id) in ids.iter().enumerate() { w.h.born(id, "Req", props(i as i64), "t"); }
+        w.wait(&format!("round {round}: the new entities never reached the replica"), |w| ids.iter().all(|id| w.replica.get(id).is_some()));
+        for id in &ids { w.h.write(id, "", J::Null, "t"); }
+        w.wait(&format!("round {round}: the retired entities were never told gone"), |w| ids.iter().all(|id| w.replica.get(id).is_none()));
+    }
+    assert!(!w.changes.iter().any(|c| matches!(c, Change::Refused { .. })), "nothing was refused");
+    assert_eq!(w.replica.len(), 0, "the replica holds nothing of what was retired");
+}
+
+#[test]
+fn ten_thousand_long_lived_entities_arrive_whole_and_keep_changing() {
+    let mut c = Cfg::new(); c.ring = 1 << 20; c.window = 256; c.queue = 1 << 20;
+    let mut w = World::start(c);
+    w.subscribe("membrane::Msg:");
+    for i in 0..10_000 { let mut m = Map::new(); m.insert("text".into(), json!(format!("message {i}"))); m.insert("sent_by".into(), json!("p")); m.insert("delivered".into(), json!(false)); w.h.born(&format!("membrane::Msg:{i:05}"), "Msg", m, "t"); }
+    w.wait("the ten thousand never all reached the replica", |w| w.replica.len() == 10_000);
+    assert_eq!(w.replica.get("membrane::Msg:09999").unwrap().props.get("text"), Some(&json!("message 9999")));
+    for i in (0..10_000).step_by(1000) { w.h.write(&format!("membrane::Msg:{i:05}"), "delivered", json!(true), "t"); }
+    w.wait("the changes never reached the replica", |w| (0..10_000).step_by(1000).all(|i| w.replica.get(&format!("membrane::Msg:{i:05}")).map_or(false, |e| e.props.get("delivered") == Some(&json!(true)))));
+    assert!(!w.changes.iter().any(|c| matches!(c, Change::Refused { .. })), "nothing was refused");
+}
+
+#[test]
+fn a_value_larger_than_the_ring_arrives_whole_in_pieces() {
+    let mut c = Cfg::new(); c.ring = 8192;
+    let mut w = World::start(c);
+    w.subscribe("membrane::Doc:");
+    let big = "x".repeat(60_000);
+    let mut m = Map::new(); m.insert("body".into(), json!(big.clone())); m.insert("small".into(), json!(1));
+    w.h.born("membrane::Doc:a", "Doc", m, "t");
+    w.wait("the big value never arrived", |w| w.replica.get("membrane::Doc:a").map_or(false, |e| e.props.get("body") == Some(&json!(big.clone()))));
+    assert_eq!(w.replica.get("membrane::Doc:a").unwrap().props.get("small"), Some(&json!(1)));
+}
+
+#[test]
+fn a_reader_that_never_acknowledges_is_dropped_as_overloaded() {
+    let mut c = Cfg::new(); c.window = 4; c.stall = 0.3;
+    let mut w = World::start(c);
+    w.subscribe("membrane::Req:");
+    w.turns(3);
+    w.acks = false;   // the peer reads and says nothing: its frames carry no ack
+    for i in 0..200 { w.h.born(&format!("membrane::Req:s{i}"), "Req", props(i), "t"); }
+    w.turns(20);
+    assert!(w.got_bye.is_none(), "not yet: the stall time has not passed");
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    w.wait("the stalled reader was never dropped", |w| w.got_bye.is_some());
+    assert_eq!(w.got_bye.as_deref(), Some("overloaded"));
+    assert_eq!(w.h.get("Vm:tester", "link"), json!("gone"), "the peer is shown gone");
+}
+
+#[test]
+fn a_declared_v2_peer_that_speaks_only_version_1_gets_cells_once_the_hello_settles() {
+    let name = fresh_name();
+    let mut o = Options::new(None); o.effects = false;
+    let h = Host::open(o).unwrap();
+    let mut c = Cfg::new(); c.old_table = true; c.support = vec![VERSION];
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, now).unwrap();
+    assert!(CellsReader::attach(format!("/gl-{name}-sc")).is_err(), "no table before the hello has settled");
+    let mut ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
+    let mut link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: vec![VERSION], initiator: false });
+    for _ in 0..50 {
+        peers.pump(&h);
+        let mut hello = false;
+        while let Ok(Some(f)) = ctl.recv() { let (events, reply) = link.receive(f); if let Some(r) = reply { ctl.send(&r).unwrap(); } if events.iter().any(|e| matches!(e, Event::Opened { .. })) { hello = true; } }
+        if hello { let f = link.open(); ctl.send(&f).unwrap(); }
+        if link.is_open() { break; }
+    }
+    assert!(link.is_open());
+    assert_eq!(link.version(), VERSION, "the seat offered 2, the peer speaks 1: the link is version 1");
+    for _ in 0..10 { peers.pump(&h); }
+    assert!(CellsReader::attach(format!("/gl-{name}-sc")).is_ok(), "now the seat's table exists, for a peer that attaches after the hello");
+    for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
+}
+
+#[test]
+fn the_numbers_of_a_v2_declaration_are_the_owners_and_a_bad_one_is_named() {
+    let now = 0.0;
+    let ok = |e: J| Peers::from_fact("membrane", &json!([e]), None, now);
+    let base = |v2: J| json!({"name": fresh_name(), "ring_bytes": 65536, "v2": v2});
+    for (missing, v2) in [
+        ("queue_bytes", json!({"window": 64, "reassembly_bytes": 1024, "stall_s": 60})),
+        ("window", json!({"queue_bytes": 1024, "reassembly_bytes": 1024, "stall_s": 60})),
+        ("reassembly_bytes", json!({"queue_bytes": 1024, "window": 64, "stall_s": 60})),
+        ("stall_s", json!({"queue_bytes": 1024, "window": 64, "reassembly_bytes": 1024})),
+    ] {
+        let e = ok(base(v2)).err().unwrap_or_else(|| panic!("{missing} missing was accepted"));
+        assert!(e.contains(missing) && e.contains("peers") && e.contains("no default"), "{e}");
+    }
+    let e = ok(base(json!({"queue_bytes": 0, "window": 64, "reassembly_bytes": 1024, "stall_s": 60}))).err().expect("zero is no number");
+    assert!(e.contains("queue_bytes"), "{e}");
+    let e = ok(base(json!({"queue_bytes": 1024, "window": 64, "reassembly_bytes": 1024, "stall_s": -1}))).err().expect("a negative time");
+    assert!(e.contains("stall_s"), "{e}");
+    let e = ok(base(json!("yes"))).err().expect("v2 is an object");
+    assert!(e.contains("v2"), "{e}");
+    // a v2 declaration may leave out the table's numbers (a v2-only peer needs none), but not name only some of them
+    let mut half = base(json!({"queue_bytes": 1024, "window": 64, "reassembly_bytes": 1024, "stall_s": 60}));
+    half["slots"] = json!(16);
+    let e = ok(half).err().expect("half a table");
+    assert!(e.contains("key_cap") || e.contains("val_cap"), "{e}");
+    let _ = ValBody::Gone;
+}

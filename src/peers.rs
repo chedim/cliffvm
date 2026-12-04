@@ -1,12 +1,22 @@
 //! The seat's local peers over shared memory (docs/graph-link.md, section 18): the one native piece of the move to GraphLink. For each peer the owner declares (the fact `peers`) the
-//! seat makes the control rings and its own cell table, runs a `graphlink_core::Link` over the rings, and shows the peer as `Vm:<its namespace>` (a `link` of `up` or `gone`). It is
-//! driven from the loop's per-turn callback on the engine's thread (`Peers::pump`): it never waits, starts no thread, and every decision is the engine's.
+//! seat makes the control rings, runs a `graphlink_core::Link` over them, and shows the peer as `Vm:<its namespace>` (a `link` of `up` or `gone`). It is driven from the loop's per-turn callback
+//! on the engine's thread (`Peers::pump`): it never waits, starts no thread, and every decision is the engine's.
+//!
+//! Two ways to share the graph with a peer, told apart by the owner's declaration and by what the hello settles on:
+//! - **Version 1, cells** (a peer with no `v2` in its entry): the seat also makes its cell table `/gl-<name>-sc` and reads the peer's `/gl-<name>-pc`; one cell per `(entity, prop)`, a fixed number of slots
+//!   (graphlink docs/shared-memory.md). The table exists from the declaration, because such a peer attaches it before it has read the seat's hello.
+//! - **Version 2, events** (an entry with `v2`: graphlink docs/events-v2.md): the seat offers 2 in its hello; when the link settles on 2 no cell region is made. The seat is the OWNER of what the peer
+//!   subscribed to (a dirty set, one `val` per changed entity, a bounded queue, the ack window, the stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what it follows
+//!   (the peer's `val`s are kept in a replica and given to the engine with `feed_val`). A peer declared `v2` that speaks only 1 gets its cell table when the hello settles on 1, if the entry names the
+//!   table's numbers; otherwise it is refused (`refused: version`). The slots of a v2 link are not limited: the replica holds only what was subscribed to, and an `unsub` frees it.
 #![cfg(unix)]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use graphlink_core::frame::{Op, Target, VERSION};
+use graphlink_core::coalesce::{Owner, OwnerLimits, State};
+use graphlink_core::frame::{Op, Target, V2, VERSION};
 use graphlink_core::link::{Event, Link, Me};
+use graphlink_core::replica::{Change, ReaderLimits, Replica};
 use graphlink_core::transport::Transport;
 use graphlink_shm::{cells::{CellState, Cells, CellsReader, Reclaim}, Shm};
 use serde_json::{json, Map, Value as J};
@@ -28,8 +38,19 @@ struct Peer {
     seat_ns: String,
     /// the process the owner declared for this peer, and the numbers for starting it again
     sup: Option<Supervisor>,
-    /// the seat's own cell table for this peer (the peer maps it read-only): one cell per `(eid, prop)` the peer subscribed to, and one per entity (`eid` and an empty prop)
-    cells: Cells,
+    /// the seat's own cell table for this peer (the peer maps it read-only): one cell per `(eid, prop)` the peer subscribed to, and one per entity (`eid` and an empty prop). A version 1 link's: made when the
+    /// peer is declared, or, for a peer declared with `v2`, when its hello settles on 1; a v2 link has none
+    cells: Option<Cells>,
+    /// the numbers of the cell table (the owner's); `None` for a peer declared with `v2` and no table: it can only be spoken to in version 2
+    table: Option<Table>,
+    /// the owner's numbers for a version 2 link (`v2` in the fact); with them the seat offers 2 in its hello and makes no cell region unless the peer speaks only 1
+    v2: Option<V2Decl>,
+    /// the version 2 link of the peer now connected (events: the seat is the owner of what the peer subscribed to and the replica of what it follows)
+    run2: Option<V2Run>,
+    /// the seat's clock for the link's rules, in seconds
+    clock0: Instant,
+    /// the frames the seat made this turn (a turn that received frames and made none says `ack` in an empty frame)
+    sent_now: u64,
     /// what the peer asked for: a node or a prefix, and the props it named (all when none)
     subs: Vec<(Target, Option<Vec<String>>)>,
     /// what is in the cells now: key -> (revision, value, state); a cell is rewritten only when its value or state changes
@@ -40,8 +61,6 @@ struct Peer {
     reclaim: Reclaim,
     /// the peer's own cell table (it makes `/gl-<name>-pc`; mapped read-only once it exists), and the owner's numbers for reading it
     reader: Option<CellsReader>,
-    spins: u64,
-    depth: usize,
     /// what the seat has asked this peer for: node -> the props named in the `sub` sent
     asked: HashMap<String, Vec<String>>,
     /// the revision of each peer cell already given to the engine (key -> revision)
@@ -68,6 +87,37 @@ struct Peer {
     /// the counter that names the seat's writes to this peer
     next_wid: u64,
 }
+
+/// The numbers of a version 1 peer's cell tables: all the owner's. `spins` and `depth` say how the seat reads the peer's table.
+#[derive(Clone, Copy)]
+struct Table { slots: u64, key_cap: u32, val_cap: u32, spins: u64, depth: usize }
+
+/// The owner's numbers for a version 2 link (graphlink docs/events-v2.md, section 3 and 8): no defaults.
+#[derive(Clone, Copy)]
+struct V2Decl { queue_bytes: usize, window: u64, reassembly_bytes: usize, stall_s: f64 }
+
+/// A version 2 link, from the hello that settled on 2 until the link ends.
+struct V2Run {
+    owner: Owner,
+    replica: Replica,
+    /// what the peer's values were when the seat last looked: entity -> the props the peer named (a change here makes the entity dirty)
+    snap: HashMap<String, Map<String, J>>,
+    /// the revision of each entity the seat publishes: raised when its values change
+    revs: HashMap<String, f64>,
+    /// what the replica changed since the engine was last told
+    changes: Vec<Change>,
+}
+
+/// The seat's graph as the link sees it: its own entities only (a node another namespace owns is not the seat's to publish: a replica of the peer's own node would go straight back to it).
+struct SeatState<'a> { h: &'a Host, revs: &'a HashMap<String, f64> }
+impl State for SeatState<'_> {
+    fn entity(&self, eid: &str) -> Option<(f64, Map<String, J>)> {
+        if foreign(eid) { return None; }
+        self.h.entity_props(eid).map(|p| (self.revs.get(eid).copied().unwrap_or(1.0), p))
+    }
+    fn ids_under(&self, prefix: &str) -> Vec<String> { self.h.eids_with_prefix(prefix).into_iter().filter(|e| !foreign(e)).collect() }
+}
+fn foreign(eid: &str) -> bool { eid.split_once("::").map_or(false, |(ns, _)| ns != "membrane") }
 
 /// The process of a declared peer (`run` in the fact `peers`): started by the seat, started again after the owner's wait when it exits, given up on after the owner's number of restarts. The
 /// count starts again from zero when a process had stayed up the owner's time. Every number is the owner's; there are no defaults.
@@ -128,8 +178,24 @@ fn field(o: &Map<String, J>, name: &str, k: &str) -> Result<u64, String> {
     o.get(k).and_then(J::as_u64).filter(|n| *n > 0).ok_or_else(|| format!("peers: `{k}` of {name:?} must be a number above zero (the owner's number: there is no default)"))
 }
 
+/// `v2` of a peer: `{queue_bytes, window, reassembly_bytes, stall_s}`, every one the owner's number above zero (graphlink docs/events-v2.md, section 8).
+fn v2_decl(o: &Map<String, J>, name: &str) -> Result<Option<V2Decl>, String> {
+    let Some(v) = o.get("v2") else { return Ok(None) };
+    let v = v.as_object().ok_or_else(|| format!("peers: `v2` of {name:?} must be {{queue_bytes, window, reassembly_bytes, stall_s}} (the owner's numbers for a version 2 link)"))?;
+    let whole = |k: &str| v.get(k).and_then(J::as_u64).filter(|n| *n > 0).ok_or_else(|| format!("peers: `v2.{k}` of {name:?} must be a whole number above zero (the owner's number: there is no default)"));
+    let stall_s = v.get("stall_s").and_then(J::as_f64).filter(|n| *n > 0.0 && n.is_finite()).ok_or_else(|| format!("peers: `v2.stall_s` of {name:?} must be a number of seconds above zero (the owner's number: there is no default)"))?;
+    Ok(Some(V2Decl { queue_bytes: usize::try_from(whole("queue_bytes")?).map_err(|_| "peers: `v2.queue_bytes` is too big")?, window: whole("window")?, reassembly_bytes: usize::try_from(whole("reassembly_bytes")?).map_err(|_| "peers: `v2.reassembly_bytes` is too big")?, stall_s }))
+}
+
+/// the versions the seat offers in its hello: 2 only for a peer the owner declared `v2` numbers for
+fn supports(v2: bool) -> Vec<u32> { if v2 { vec![VERSION, V2] } else { vec![VERSION] } }
+
 impl Peers {
-    /// The fact `peers`: a list of `{name, ring_bytes, slots, key_cap, val_cap, spins, depth}`, each with an optional `grants` (a list of non-empty strings: entity-id prefixes the peer may write, `"*"` for every prefix; with a door secret it is minted into the peer's token as the `grants` claim, and a verified hello's claim reaches the write policy as the property `grants` of the `LinkWrite` question; no key, no claim, an empty list) (all the owner's numbers: the first four size the seat's side, `spins` and `depth` say how the seat reads the peer's cell table); the seat makes the regions `/gl-<name>-ctl` (the control rings) and `/gl-<name>-sc` (its cell table).
+    /// The fact `peers`: a list of `{name, ring_bytes, ...}`, each with an optional `grants` (a list of non-empty strings: entity-id prefixes the peer may write, `"*"` for every prefix; with a door secret it is minted into the peer's token as the `grants` claim, and a verified hello's claim reaches the write policy as the property `grants` of the `LinkWrite` question; no key, no claim, an empty list). Every number is the owner's; there are no defaults.
+    /// - A version 1 peer (no `v2`): `slots, key_cap, val_cap` size the seat's cell table and `spins, depth` say how the seat reads the peer's; the seat makes `/gl-<name>-ctl` (the control rings) and `/gl-<name>-sc` (its cell table).
+    /// - A peer with `v2: {queue_bytes, window, reassembly_bytes, stall_s}` is offered version 2 (events): `queue_bytes` is the most the transport may hold unsent before the seat stops encoding changes (they stay dirty and
+    ///   are coalesced), `window` the most frames sent and not yet acknowledged, `reassembly_bytes` the most the seat holds of a value received in pieces, and `stall_s` how long (seconds) a reader's acknowledgements may stand
+    ///   still before the link is dropped as `overloaded`. The table's five numbers may then be left out (a peer that speaks 2 needs none) but not half given; with them, a peer that speaks only 1 still gets a table.
     pub fn from_fact(seat_ns: &str, v: &J, auth: Option<crate::admin::PeerAuth>, now: f64) -> Result<Peers, String> {
         let items = v.as_array().ok_or("peers: the fact must be a list of {name, ring_bytes, slots, key_cap, val_cap}")?;
         let mut list = vec![];
@@ -138,8 +204,13 @@ impl Peers {
             let name = o.get("name").and_then(J::as_str).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("peers: `name` of a peer must be letters, digits, `-` and `_`")?;
             if format!("/gl-{name}-ctl").len() > 31 { return Err(format!("peers: the name {name:?} is too long (a region name is at most 31 bytes: /gl-<name>-ctl)")); }
             let ring = field(o, name, "ring_bytes")? as usize;
-            let (slots, key_cap, val_cap) = (field(o, name, "slots")?, field(o, name, "key_cap")?, field(o, name, "val_cap")?);
-            let (spins, depth) = (field(o, name, "spins")?, field(o, name, "depth")? as usize);
+            let v2 = v2_decl(o, name)?;
+            // the numbers of a cell table: a peer with no `v2` is a version 1 peer and needs them; with `v2` they may be left out (a peer that speaks 2 needs no table) but not half given
+            let table = if v2.is_some() && ["slots", "key_cap", "val_cap", "spins", "depth"].iter().all(|k| o.get(*k).is_none()) { None } else {
+                let (slots, key_cap, val_cap) = (field(o, name, "slots")?, field(o, name, "key_cap")?, field(o, name, "val_cap")?);
+                let (spins, depth) = (field(o, name, "spins")?, field(o, name, "depth")? as usize);
+                Some(Table { slots, key_cap: u32::try_from(key_cap).map_err(|_| "peers: `key_cap` is too big")?, val_cap: u32::try_from(val_cap).map_err(|_| "peers: `val_cap` is too big")?, spins, depth })
+            };
             let sup = Supervisor::from_decl(name, o)?;
             let declared_grants = match o.get("grants") {
                 None => None,
@@ -159,15 +230,18 @@ impl Peers {
                     Some(ns.to_string())
                 }
             };
-            let (key_cap, val_cap) = (u32::try_from(key_cap).map_err(|_| "peers: `key_cap` is too big")?, u32::try_from(val_cap).map_err(|_| "peers: `val_cap` is too big")?);
             let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             // the names are THIS seat's (the owner declared them for it): what a dead seat left behind under them is removed first
             for part in ["ctl", "sc"] { graphlink_shm::remove_region(&format!("/gl-{name}-{part}")).map_err(|e| format!("peers: {name}: {e}"))?; }
             let mut ctl = Shm::create(format!("/gl-{name}-ctl"), ring).map_err(|e| format!("peers: {name}: {e}"))?;
-            let cells = Cells::create(format!("/gl-{name}-sc"), slots, key_cap, val_cap, epoch).map_err(|e| format!("peers: {name}: {e}"))?;
-            let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: vec![VERSION], initiator: true });
+            // a peer with no `v2` is spoken to in version 1 as before: its cell table exists from now. A peer declared with `v2` gets one only if its hello settles on 1 (a v2 link makes no cell region)
+            let cells = match (&v2, &table) {
+                (None, Some(t)) => Some(Cells::create(format!("/gl-{name}-sc"), t.slots, t.key_cap, t.val_cap, epoch).map_err(|e| format!("peers: {name}: {e}"))?),
+                _ => None,
+            };
+            let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(v2.is_some()), initiator: true });
             ctl.send(&link.open()).map_err(|e| format!("peers: {name}: {e}"))?;
-            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, spins, depth, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1 });
+            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, table, v2, run2: None, clock0: Instant::now(), sent_now: 0, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1 });
             // the rings and the table exist now: the process the owner declared can attach
             let nm = name.to_string();
             if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&nm); }
@@ -198,10 +272,13 @@ impl Peers {
         }
         for p in self.list.iter_mut() {
             p.supervise(h);
+            p.sent_now = 0;
+            let mut received = false;
             loop {
                 match p.ctl.as_mut().map_or(Ok(None), |c| c.recv()) {
                     Ok(None) => break,
                     Ok(Some(frame)) => {
+                        received = true;
                         let (events, reply) = p.link.receive(frame);
                         if let Some(r) = reply { p.say(&r); }
                         for ev in events { p.event(h, ev); }
@@ -210,14 +287,17 @@ impl Peers {
                 }
             }
             if !p.gone && p.ctl.as_ref().map_or(true, |c| c.is_closed()) { p.go(h); }
-            if !p.gone && (!p.subs.is_empty() || p.holds_cells()) { p.publish(h); }
-            if !p.gone && p.link.is_open() { p.ask(&self.wanted); p.follow(h); }
+            if !p.gone && p.run2.is_some() { p.publish_v2(h); }
+            else if !p.gone && (!p.subs.is_empty() || p.holds_cells()) { p.publish(h); }
+            if !p.gone && p.link.is_open() { p.ask(&self.wanted); if p.run2.is_some() { p.follow_v2(h); } else { p.follow(h); } }
+            // a turn that took frames and made none says what it has taken (the peer's window and its stalled-reader rule read `ack`)
+            if !p.gone && p.run2.is_some() && received && p.sent_now == 0 { if let Ok(f) = p.link.ack_frame() { p.say(&f); } }
         }
     }
 }
 
 impl Peer {
-    fn say(&mut self, f: &graphlink_core::frame::Frame) { if let Some(c) = self.ctl.as_mut() { let _ = c.send(f); } }
+    fn say(&mut self, f: &graphlink_core::frame::Frame) { self.sent_now += 1; if let Some(c) = self.ctl.as_mut() { let _ = c.send(f); } }
 
     /// Watch the peer's process: when it ends the peer is gone (its `Vm` says so), and after the owner's wait the rings and the link are made again, new, for the process that starts.
     fn supervise(&mut self, h: &Host) {
@@ -250,7 +330,7 @@ impl Peer {
         graphlink_shm::remove_region(&format!("/gl-{}-ctl", self.name))?;
         let mut ctl = Shm::create(format!("/gl-{}-ctl", self.name), self.ring)?;
         let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut link = Link::new(Me { ns: self.seat_ns.clone(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: vec![VERSION], initiator: true });
+        let mut link = Link::new(Me { ns: self.seat_ns.clone(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(self.v2.is_some()), initiator: true });
         ctl.send(&link.open())?;
         self.ctl = Some(ctl);
         self.link = link;
@@ -261,6 +341,7 @@ impl Peer {
         self.reader = None;
         self.reclaim = Reclaim::new();
         self.pending.clear();
+        self.run2 = None;
         self.refused = false;
         Ok(())
     }
@@ -296,13 +377,18 @@ impl Peer {
                 h.set_linked(&peer_ns, true);   // a write to an entity of this namespace is carried from now on
                 self.ns = Some(peer_ns);
                 self.gone = false;
+                self.settle_version();
             }
             Event::Closed { .. } | Event::Failed { .. } => self.go(h),
             Event::Op(Op::Sub { target, props, .. }) => {
                 self.subs.retain(|(t, _)| *t != target);   // the same target again replaces the props it named
+                if let Some(r) = self.run2.as_mut() { r.owner.unsub(&target); r.owner.sub(target.clone(), props.clone(), &SeatState { h, revs: &r.revs }); }
                 self.subs.push((target, props));
             }
-            Event::Op(Op::Unsub { target }) => self.subs.retain(|(t, _)| *t != target),
+            Event::Op(Op::Unsub { target }) => { if let Some(r) = self.run2.as_mut() { r.owner.unsub(&target); } self.subs.retain(|(t, _)| *t != target) }
+            // version 2: what the peer owns, as events (the replica keeps it; the engine is told in `follow`), and the peer's request to be sent what it has not got (a resync)
+            Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. })) => { if let Some(r) = self.run2.as_mut() { let ch = r.replica.apply(&op); r.changes.extend(ch); } }
+            Event::Op(Op::Resync { have }) => { if let Some(r) = self.run2.as_mut() { r.owner.resync(&have, &SeatState { h, revs: &r.revs }); } }
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
             Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { if let Some(why) = refused { h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }); } } }
@@ -341,7 +427,7 @@ impl Peer {
             if self.asked.get(eid) != Some(props) { ops.push(Op::Sub { target: Target::Id(eid.clone()), props: Some(props.clone()), limit: None }); self.asked.insert(eid.clone(), props.clone()); }
         }
         let dropped: Vec<String> = self.asked.keys().filter(|e| !wanted.contains_key(*e)).cloned().collect();
-        for eid in dropped { ops.push(Op::Unsub { target: Target::Id(eid.clone()) }); self.asked.remove(&eid); self.seen.retain(|k, _| !k.starts_with(&format!("{eid}\u{1}"))); self.told_down.remove(&eid); }
+        for eid in dropped { ops.push(Op::Unsub { target: Target::Id(eid.clone()) }); if let Some(r) = self.run2.as_mut() { r.replica.unsub(&Target::Id(eid.clone())); } self.asked.remove(&eid); self.seen.retain(|k, _| !k.starts_with(&format!("{eid}\u{1}"))); self.told_down.remove(&eid); }
         if !ops.is_empty() { if let Ok(f) = self.link.send(ops) { self.say(&f); } }
     }
 
@@ -349,7 +435,8 @@ impl Peer {
     fn follow(&mut self, h: &Host) {
         if self.reader.is_none() { self.reader = CellsReader::attach(format!("/gl-{}-pc", self.name)).ok(); }
         let Some(reader) = self.reader.as_ref() else { return };
-        let (spins, depth) = (self.spins, self.depth);
+        let Some(t) = self.table else { return };
+        let (spins, depth) = (t.spins, t.depth);
         let seen_removals = Reclaim::before(reader);
         let mut feed: Vec<(String, LinkVal, f64)> = vec![];
         for (eid, props) in self.asked.iter() {
@@ -380,7 +467,100 @@ impl Peer {
         }
         for (eid, val, rev) in feed { h.feed_val(&eid, val, rev); }
         // what was asked has been read, the removals up to the count read first are seen: say so in the seat's table, and free the slots the peer has acknowledged
-        if let Err(e) = self.reclaim.after(seen_removals, reader, &mut self.cells, spins, depth) { if self.reported.insert("reclaim".into()) { eprintln!("cliffvm: peer {}: reclaiming slots: {e}", self.name); } }
+        let Some(cells) = self.cells.as_mut() else { return };
+        if let Err(e) = self.reclaim.after(seen_removals, reader, cells, spins, depth) { if self.reported.insert("reclaim".into()) { eprintln!("cliffvm: peer {}: reclaiming slots: {e}", self.name); } }
+    }
+
+    /// The hello has settled: a peer declared with `v2` and a link that settled on 2 is a version 2 link (events, no cell region); one that settled on 1 gets its cell table now, if the owner declared
+    /// the table's numbers (a peer that attaches the table before the hello cannot be declared `v2`: its table must exist at once, which is what a peer with no `v2` gets). A peer with no `v2` stays as it was.
+    fn settle_version(&mut self) {
+        let Some(d) = self.v2 else { return };
+        if self.link.version() >= V2 {
+            let limits = OwnerLimits { queue_bytes: d.queue_bytes, window: d.window, stall_s: d.stall_s, frame_limit: self.ctl.as_ref().map_or(0, |c| c.frame_limit()) };
+            let now = self.clock0.elapsed().as_secs_f64();
+            self.subs.clear();
+            self.run2 = Some(V2Run { owner: Owner::new(limits, self.link.version(), now), replica: Replica::new(ReaderLimits { reassembly_bytes: d.reassembly_bytes }), snap: HashMap::new(), revs: HashMap::new(), changes: vec![] });
+            return;
+        }
+        self.run2 = None;
+        if self.cells.is_some() { return; }
+        let made = self.table.ok_or_else(|| format!("peers: {:?} speaks only version 1 and the fact names no cell table for it (slots, key_cap, val_cap, spins, depth)", self.name)).and_then(|t| {
+            let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            graphlink_shm::remove_region(&format!("/gl-{}-sc", self.name))?;
+            Cells::create(format!("/gl-{}-sc", self.name), t.slots, t.key_cap, t.val_cap, epoch).map_err(|e| format!("peers: {}: {e}", self.name))
+        });
+        match made {
+            Ok(c) => self.cells = Some(c),
+            Err(why) => {
+                eprintln!("cliffvm: {why}");
+                self.refused = true;
+                if let Ok(f) = self.link.send(vec![Op::Bye { why: "refused: version".into() }]) { self.say(&f); if let Some(c) = self.ctl.as_mut() { c.flush(); } }
+            }
+        }
+    }
+
+    /// Version 2, the seat as the OWNER: every entity the peer subscribed to whose values (the props it named) differ from what the seat last saw is dirty; one `val` per dirty entity goes out with its
+    /// current values, while the transport's queue is under the owner's bound and the window of unacknowledged frames is not full (what does not go stays dirty and is read again at its turn); a
+    /// reader whose `ack` stands still for the owner's time is dropped as `overloaded` (it reconnects and the values are replayed).
+    fn publish_v2(&mut self, h: &Host) {
+        let Some(mut r) = self.run2.take() else { return };
+        let now = self.clock0.elapsed().as_secs_f64();
+        let mut eids: Vec<String> = vec![];
+        for (t, _) in &self.subs { match t { Target::Id(e) => eids.push(e.clone()), Target::Prefix(p) => eids.extend(h.eids_with_prefix(p)) } }
+        eids.sort();
+        eids.dedup();
+        let mut seen: HashSet<String> = HashSet::new();
+        for eid in eids {
+            if foreign(&eid) { continue; }
+            let wanted = self.wanted_props(&eid);
+            match h.entity_props(&eid) {
+                None => { if r.snap.remove(&eid).is_some() { r.revs.remove(&eid); r.owner.changed(&eid); } }
+                Some(props) => {
+                    let cur: Map<String, J> = props.into_iter().filter(|(k, _)| wanted.as_ref().map_or(true, |w| w.contains(k))).collect();
+                    if r.snap.get(&eid) != Some(&cur) {
+                        let rev = r.revs.get(&eid).map_or(1.0, |x| x + 1.0);
+                        r.revs.insert(eid.clone(), rev);
+                        r.snap.insert(eid.clone(), cur);
+                        r.owner.changed(&eid);
+                    }
+                }
+            }
+            seen.insert(eid);
+        }
+        // what was seen before and is not listed now: retired (the peer is told it is gone), no longer covered by a subscription (nothing is said: the owner dropped it with the `unsub`), or only not loaded (kept)
+        let missing: Vec<String> = r.snap.keys().filter(|e| !seen.contains(*e)).cloned().collect();
+        for eid in missing {
+            let covered = self.subs.iter().any(|(t, _)| match t { Target::Id(x) => *x == eid, Target::Prefix(pf) => eid.starts_with(pf.as_str()) });
+            if !covered { r.snap.remove(&eid); r.revs.remove(&eid); }
+            else if h.entity_props(&eid).is_none() { r.snap.remove(&eid); r.revs.remove(&eid); r.owner.changed(&eid); }
+        }
+        let frames = r.owner.pump(&SeatState { h, revs: &r.revs }, &mut self.link, self.ctl.as_ref().map_or(0, |c| c.pending_bytes()), now);
+        for f in frames { self.say(&f); }
+        if let Some(f) = r.owner.check_stall(&mut self.link, now) {
+            eprintln!("cliffvm: peer {}: its acknowledgements stopped for {} s (`v2.stall_s`): the link is dropped as overloaded", self.name, self.v2.map_or(0.0, |d| d.stall_s));
+            self.say(&f);
+            if let Some(c) = self.ctl.as_mut() { c.flush(); }
+            self.go(h);
+            return;
+        }
+        self.run2 = Some(r);
+    }
+
+    /// Version 2, the seat as the REPLICA: tell the engine what the peer's `val`s changed (`feed_val`: a replica, never stored). A peer's entity that went away is `Gone` to the engine.
+    fn follow_v2(&mut self, h: &Host) {
+        let Some(r) = self.run2.as_mut() else { return };
+        for c in std::mem::take(&mut r.changes) {
+            match c {
+                Change::Value { eid, props } => {
+                    if let Some(e) = r.replica.get(&eid) {
+                        let m: Map<String, J> = props.iter().filter_map(|k| e.props.get(k).map(|v| (k.clone(), v.clone()))).collect();
+                        if !m.is_empty() { h.feed_val(&eid, LinkVal::Props(m), e.r); }
+                    }
+                }
+                Change::Gone { eid } => h.feed_val(&eid, LinkVal::Gone, 0.0),
+                Change::Refused { eid, why } => h.feed_val(&eid, LinkVal::Refused(why), 0.0),
+            }
+        }
     }
 
     /// A write the peer asks for: it becomes a `LinkWrite` (a question), the c1f verdict decides (packs/link.c1f, the fact `peer_writes`), and the seat applies an accepted one as an ordinary outside
@@ -459,10 +639,11 @@ impl Peer {
         let (rev, same) = match self.published.get(key) { Some((r, v, st)) => (*r, *st == state && *v == value), None => (0.0, false) };
         if same { return; }
         let rev = rev + 1.0;
+        let Some(cells) = self.cells.as_mut() else { return };
         let wrote = match state {
-            CellState::Live => self.cells.put(key, rev, &value),
-            CellState::Gone => self.cells.mark(key, rev, CellState::Gone, ""),
-            CellState::Refused => self.cells.mark(key, rev, CellState::Refused, value.as_str().unwrap_or("")),
+            CellState::Live => cells.put(key, rev, &value),
+            CellState::Gone => cells.mark(key, rev, CellState::Gone, ""),
+            CellState::Refused => cells.mark(key, rev, CellState::Refused, value.as_str().unwrap_or("")),
         };
         match wrote {
             Ok(()) => { self.published.insert(key.to_string(), (rev, value, state)); self.pending.remove(key); }
@@ -470,7 +651,7 @@ impl Peer {
                 // the value cannot be stored at all (the key is over its capacity): the cell says so, instead of keeping an old value. A table that is full is not this: room comes back (below)
                 let reason = json!(why);
                 // what is remembered is what was ASKED (a live value), so an unchanged value that does not fit is not written again every turn
-                if self.cells.mark(key, rev, CellState::Refused, &why).is_ok() { self.published.insert(key.to_string(), (rev, value, state)); self.pending.remove(key); }
+                if self.cells.as_mut().map_or(false, |c| c.mark(key, rev, CellState::Refused, &why).is_ok()) { self.published.insert(key.to_string(), (rev, value, state)); self.pending.remove(key); }
                 else { self.keep(key, value, state, &reason); }   // not even that fits: the table is full
             }
             Err(why) => self.keep(key, value, state, &json!(why)),
