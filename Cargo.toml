@@ -72,3 +72,12 @@ graphlink-net = { version = "0.1.6" }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 # the Rust tests' own executor (a test binary is its own process: it never shares a WAL file with the seat)
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+# The v2 link (events instead of cells, graphlink docs/events-v2.md) is merged in graphlink's main and not released yet: until a graphlink release has it, the crates come from that commit.
+# (Remove this table, and move the versions above, when the release is out.)
+[patch.crates-io]
+graphlink-core = { git = "https://github.com/chedim/graphlink", rev = "d97169f" }
+graphlink-auth = { git = "https://github.com/chedim/graphlink", rev = "d97169f" }
+graphlink-net = { git = "https://github.com/chedim/graphlink", rev = "d97169f" }
+graphlink-shm = { git = "https://github.com/chedim/graphlink", rev = "d97169f" }
+graphlink-bridge = { git = "https://github.com/chedim/graphlink", rev = "d97169f" }
