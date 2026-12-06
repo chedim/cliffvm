@@ -1440,7 +1440,11 @@ impl Host {
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
     pub fn entity_props(&self, eid: &str) -> Option<Map<String, J>> {
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
-        self.eng().0.docs.get(eid).map(|e| e.props.clone())
+        let g = self.eng();
+        let mut p = g.0.docs.get(eid).map(|e| e.props.clone());
+        // the engine-provided PORT values of this entity are its cells too (docs/field-as-derivation.md): the LINK publishes them, so a peer sees them
+        for ((e, k), v) in g.0.engine_values.iter() { if e == eid { p.get_or_insert_with(Map::new).insert(k.clone(), v.clone()); } }
+        p
     }
     /// Whether an entity exists: loaded, or stored and not loaded yet.
     pub fn exists(&self, eid: &str) -> bool { let e = self.eng(); e.0.docs.contains_key(eid) || e.0.unloaded.contains_key(eid) }
