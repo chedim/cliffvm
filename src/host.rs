@@ -539,12 +539,6 @@ impl Host {
         // an outside None written to an ENTITY (no property) is its death, the mirror of a birth: journalled as the `retire = true` it is, so a replay destroys it again
         let (prop, new) = if prop.is_empty() && new.is_null() { ("retire", json!(true)) } else { (prop, new) };
         if crate::vm::vm_provided(prop).is_some() { return; }   // the VM's own, read-only: refused, not journalled
-        // THE WRITE side under derivation (docs/field-as-derivation.md): a write's home is a setter (→ another setter or a real port) or a
-        // real entity (an output port). A write with no setter lands on the PORT store (engine_values) — the entity holds no graph cell.
-        if self.derivation && prop != "retire" {
-            let cls = self.eng().0.docs.get(eid).map(|e| e.cls.clone()).unwrap_or_else(|| class_of_eid(eid));
-            if !self.eng().1.has_setter(&cls, prop) { self.provide(eid, prop, new); return; }
-        }
         let ts = self.now();
         // a MAPPED class's `v` is journalled COMPACT (base64 of the f16 bytes), so a replay restores the same f16 values; a refused one is a receipt, not a journal line
         let new = match self.vector_form(eid, prop, new, ts) { Ok(n) => n, Err(()) => return };
@@ -1338,10 +1332,16 @@ impl Host {
         let ts = self.stamp_ts();
         if self.storage_of(known.as_deref().or(cls).unwrap_or("")) == crate::fields::Storage::Virtual { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // RAM only: no row, but it has its `updated`
         if known.as_deref().or(cls).unwrap_or("") == "Signal" { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // signal notices are memory-only
-        if self.derivation && known.as_deref().or(cls).unwrap_or("") != PACK_CLASS { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // derivation: only Packs persist (docs/field-as-derivation.md)
-        // A GETTER's value is ephemeral (operator 2026-11-24): the engine holds it in memory, the row never does (a restore computes it again, `restore_props`). A row an older seat
-        // stored with one has it dropped here, the next time the row is written.
+        // A GETTER's value is the cache (ephemeral): held in memory, handled as before (not a port value)
         if is_getter_write(stamp) { self.drop_stored_getter(eid, prop); self.eng().0.updated.insert(eid.to_string(), ts); return; }
+        if self.derivation && known.as_deref().or(cls).unwrap_or("") != PACK_CLASS {
+            // derivation: a non-Pack OUTSIDE/derived value does not persist — it goes to the PORT store (the entity holds no graph cell)
+            let mut g = self.eng();
+            let (core, f, _) = &mut *g;
+            core.engine_values.insert((eid.to_string(), prop.to_string()), new.clone());
+            f.register_engine_prop(prop);
+            return;
+        }
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         self.load(&db, eid);
         let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1434,6 +1434,7 @@ impl Host {
     pub fn get(&self, eid: &str, prop: &str) -> J {
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
         if let Some(v) = self.eng().0.docs.get(eid).and_then(|e| e.props.get(prop).cloned()) { return v; }
+        if let Some(v) = self.eng().0.engine_values.get(&(eid.to_string(), prop.to_string())).cloned() { return v; }   // an engine-provided port value (docs/field-as-derivation.md)
         self.eng().0.lazy_get(eid, prop).unwrap_or(J::Null)   // a lazy getter is not held: it is evaluated by the read
     }
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
@@ -1510,19 +1511,11 @@ pub fn boot_started(h: &Host, facts: &Map<String, J>, announce: bool) {
         p.insert("name".into(), json!("this seat's start"));
         h.born("Boot:seat", "Boot", p, BOOT_WRITER);
     }
-    if h.derivation() {
-        // the full rewrite: boot facts are engine-provided PORT values, not data cells
-        h.provide("Boot:seat", "name", json!("this seat's start"));
-        for (k, v) in facts { h.provide("Boot:seat", k, v.clone()); }
-        h.provide("Boot:seat", "facts", J::Object(facts.clone()));
-        if announce { h.provide("Boot:seat", "started", json!(h.now())); }
-    } else {
-        for (k, v) in facts { h.write("Boot:seat", k, v.clone(), BOOT_WRITER); }
-        let mut whole = h.get("Boot:seat", "facts").as_object().cloned().unwrap_or_default();
-        for (k, v) in facts { whole.insert(k.clone(), v.clone()); }
-        h.write("Boot:seat", "facts", J::Object(whole), BOOT_WRITER);
-        if announce { h.write("Boot:seat", "started", json!(h.now()), BOOT_WRITER); }
-    }
+    for (k, v) in facts { h.write("Boot:seat", k, v.clone(), BOOT_WRITER); }
+    let mut whole = h.get("Boot:seat", "facts").as_object().cloned().unwrap_or_default();
+    for (k, v) in facts { whole.insert(k.clone(), v.clone()); }
+    h.write("Boot:seat", "facts", J::Object(whole), BOOT_WRITER);
+    if announce { h.write("Boot:seat", "started", json!(h.now()), BOOT_WRITER); }
 }
 /// THE ENVIRONMENT (#1143, operator 2026-11-14: "Environment node that holds envvars as its properties"): at the start the host writes ONE entity, `Environment:host`, whose PROPERTIES ARE the
 /// environment variables (property name = variable name; a variable that is not set is absent). A STORED entity (class `Environment`, RESIDENT, declared by the pack `environment`), written by a
@@ -1566,12 +1559,7 @@ pub fn boot_environment(h: &Host, facts: &Map<String, J>, env: &[(String, String
     let old: Vec<String> = h.snapshot().get(ENV_ENTITY).and_then(|e| e["props"].as_object().map(|p| p.keys().cloned().collect())).unwrap_or_default();
     // a property a getter of the class owns is the getter's, not a variable's: never cleared, never stored over
     let owned = |k: &str| h.eng().1.has_getter("Environment", k);
-    if h.derivation() {
-        // the full rewrite: the environment is engine-provided port values, not data cells
-        for (k, v) in &props { if !owned(k) { h.provide(ENV_ENTITY, k, v.clone()); } }
-    } else {
-        for k in old { if k != "parents" && !props.contains_key(&k) && !owned(&k) { h.write(ENV_ENTITY, &k, J::Null, ENV_WRITER); } }
-        for (k, v) in &props { if !owned(k) { h.write(ENV_ENTITY, k, v.clone(), ENV_WRITER); } }
-    }
+    for k in old { if k != "parents" && !props.contains_key(&k) && !owned(&k) { h.write(ENV_ENTITY, &k, J::Null, ENV_WRITER); } }
+    for (k, v) in &props { if !owned(k) { h.write(ENV_ENTITY, k, v.clone(), ENV_WRITER); } }
     refused
 }

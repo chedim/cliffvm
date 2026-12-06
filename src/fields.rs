@@ -1870,7 +1870,7 @@ impl Fields {
     }
 
     /// Is `prop` one of the verbs the drivers run (drivers::VERBS) on this entity's class?
-    fn is_driver_verb(core: &Core, eid: &str, prop: &str) -> bool {
+    pub fn is_driver_verb(core: &Core, eid: &str, prop: &str) -> bool {
         #[cfg(feature = "store")]
         { return core.docs.get(eid).map_or(false, |e| crate::drivers::VERBS.iter().any(|(c, v)| *c == e.cls && *v == prop)); }
         #[cfg(not(feature = "store"))]
