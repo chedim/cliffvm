@@ -387,6 +387,10 @@ pub struct Fields {
     pub recall: bool,
     /// row 5: written calls (adapters.rs) are on; the calls they asked the host to run
     pub adapters: bool,
+    /// THE DERIVATION MODE (docs/field-as-derivation.md): the field is a pure cache — every property is a getter and a class's
+    /// vocabulary IS its declared getters. A getter that reads a name no getter defines is refused (the add side of the closure).
+    /// Set by the host from the boot fact `field_derivation`; off until the packs migrate.
+    pub derivation: bool,
     pub method_calls: Vec<J>,
     /// row 6: self's learned triggers (learn.rs) are on
     pub learn: Option<crate::learn::Learner>,
@@ -524,7 +528,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -565,6 +569,18 @@ impl Fields {
             }
             return Err(e);
         }
+        // THE ADD SIDE of the closure rule under derivation (docs/field-as-derivation.md): a getter that reads a name no getter
+        // defines is refused with the missing names; the model defines them and reloads (park-and-retry). Roll back like an import error.
+        if self.derivation {
+            let missing = self.undefined_reads(name);
+            if !missing.is_empty() {
+                match old {
+                    Some(o) => { self.packs.insert(name.to_string(), o); self.compose(); }
+                    None => { self.packs.remove(name); self.load_order.retain(|n| n != name); self.compose(); }
+                }
+                return Err(format!("pack {name}: getters read names no getter defines ({}): define them or drop the read (docs/field-as-derivation.md)", missing.join(", ")));
+            }
+        }
         Ok(())
     }
 
@@ -600,6 +616,33 @@ impl Fields {
 
     fn pack_getters(&self, name: &str) -> Vec<(String, String)> {
         self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default()
+    }
+
+    /// Turn the derivation mode on/off (the host reads the boot fact `field_derivation`).
+    pub fn set_derivation(&mut self, d: bool) { self.derivation = d; }
+
+    /// THE ADD side of the closure rule (docs/field-as-derivation.md): the names a pack's getters read that NO loaded getter
+    /// defines (and no VM-provided name or builtin provides). Under derivation the vocabulary IS the declared getters, so any
+    /// such read is a getter the model meant to define — the caller refuses the pack and reports these (the model defines them
+    /// and reloads: the park-and-retry of the add side). `Class.name` for a class-known read, the bare name otherwise.
+    pub fn undefined_reads(&self, name: &str) -> Vec<String> {
+        let Some(p) = self.packs.get(name) else { return vec![] };
+        let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut out: Vec<String> = vec![];
+        for (i, g) in p.getters.iter().enumerate() {
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+            for r in rs {
+                if crate::vm::vm_provided(&r.name).is_some() { continue; }
+                let defined = match &r.cls {
+                    Some(c) => self.getters.iter().any(|gg| gg.cls == *c && gg.prop == r.name),
+                    None => self.getters.iter().any(|gg| gg.prop == r.name),
+                };
+                if !defined { out.push(if let Some(c) = &r.cls { format!("{c}.{}", r.name) } else { r.name.clone() }); }
+            }
+        }
+        out.sort(); out.dedup();
+        out
     }
 
     /// The active getters (in OTHER packs) that read — directly or through a chain — a getter `name` defines: the reverse of the

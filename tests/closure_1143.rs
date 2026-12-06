@@ -50,3 +50,23 @@ fn reloading_a_pack_reports_the_getters_its_new_text_would_orphan() {
     // a text that does not parse is left to set_pack to refuse
     assert_eq!(f.reload_dependents("base", "not a pack"), Vec::<String>::new());
 }
+
+// ---- the ADD side (derive mode): a getter reading a name no getter defines is refused with the name ----
+
+#[test]
+fn under_derivation_a_getter_reading_an_undefined_name_is_refused() {
+    let mut f = Fields::goalgraph();
+    f.set_derivation(true);
+    let err = f.set_pack("top", "PACK top 1\nVIRTUAL C\nC.b getter: this.a\n").unwrap_err();
+    assert!(err.contains("C.a"), "the missing getter is named: {err}");
+    assert!(!f.has_pack("top"), "the refused pack is not kept");
+    // define C.a, then the pack loads (the model defines it and retries — park and auto-run)
+    f.set_pack("base", "PACK base 1\nVIRTUAL C\nC.a getter: 1\n").unwrap();
+    f.set_pack("top", "PACK top 1\nIMPORT base 1\nC.b getter: this.a\n").unwrap();
+}
+
+#[test]
+fn without_derivation_a_getter_may_read_any_name() {
+    let mut f = Fields::goalgraph();
+    f.set_pack("top", "PACK top 1\nVIRTUAL C\nC.b getter: this.a\n").unwrap();
+}
