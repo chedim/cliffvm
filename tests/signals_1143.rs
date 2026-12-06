@@ -90,3 +90,14 @@ fn boot_facts_are_engine_provided_under_derive() {
     assert_eq!(h.get("Boot:seat", "n"), json!("Memo"), "a boot fact is an engine-provided port value, not a data cell");
     assert_eq!(h.get("Boot:seat", "f")["seat_name"], json!("Memo"));
 }
+
+#[test]
+fn an_env_var_provided_before_load_reads_as_a_getter() {
+    // the engine provides the value FIRST (as boot must), then the pack loads and its getter reads it
+    let h = seat_derive();
+    h.provide("Environment:host", "HOME", json!("/home/x"));
+    h.load_pack("env", "PACK env 1\nRESIDENT Environment\nEnvironment.k getter: this.HOME\n").unwrap();
+    h.born("Environment:host", "Environment", Map::new(), "host:environment");
+    h.rebuild();
+    assert_eq!(h.get("Environment:host", "k"), json!("/home/x"), "an env var is an engine-provided port value");
+}

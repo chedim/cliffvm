@@ -1540,7 +1540,12 @@ pub fn boot_environment(h: &Host, facts: &Map<String, J>, env: &[(String, String
     let old: Vec<String> = h.snapshot().get(ENV_ENTITY).and_then(|e| e["props"].as_object().map(|p| p.keys().cloned().collect())).unwrap_or_default();
     // a property a getter of the class owns is the getter's, not a variable's: never cleared, never stored over
     let owned = |k: &str| h.eng().1.has_getter("Environment", k);
-    for k in old { if k != "parents" && !props.contains_key(&k) && !owned(&k) { h.write(ENV_ENTITY, &k, J::Null, ENV_WRITER); } }
-    for (k, v) in &props { if !owned(k) { h.write(ENV_ENTITY, k, v.clone(), ENV_WRITER); } }
+    if h.derivation() {
+        // the full rewrite: the environment is engine-provided port values, not data cells
+        for (k, v) in &props { if !owned(k) { h.provide(ENV_ENTITY, k, v.clone()); } }
+    } else {
+        for k in old { if k != "parents" && !props.contains_key(&k) && !owned(&k) { h.write(ENV_ENTITY, &k, J::Null, ENV_WRITER); } }
+        for (k, v) in &props { if !owned(k) { h.write(ENV_ENTITY, k, v.clone(), ENV_WRITER); } }
+    }
     refused
 }
