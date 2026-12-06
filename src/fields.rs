@@ -609,6 +609,10 @@ impl Fields {
     /// Turn the derivation mode on/off (the host reads the boot fact `field_derivation`).
     pub fn set_derivation(&mut self, d: bool) { self.derivation = d; }
 
+    /// Whether a setter targets `(class, prop)`: a write to it has a home (the setter). The WRITE side of the closure rule
+    /// (docs/field-as-derivation.md): under derivation a write with no setter is refused.
+    pub fn has_setter(&self, cls: &str, prop: &str) -> bool { self.setters.iter().any(|s| s.cls == cls && s.prop == prop) }
+
     /// THE ADD side of the closure rule (docs/field-as-derivation.md): the names a pack's getters read that NO loaded getter
     /// defines (and no VM-provided name or builtin provides). Under derivation the vocabulary IS the declared getters, so any
     /// such read is a getter the model meant to define — the caller refuses the pack and reports these (the model defines them
