@@ -1433,6 +1433,20 @@ impl Host {
     pub fn signals(&self, since: i64) -> Vec<J> {
         self.eng().1.sink_log.iter().filter(|r| r["seq"].as_i64().unwrap_or(0) > since).cloned().collect()
     }
+    /// Provide an ENGINE-PROVIDED port value for `(eid, prop)` (docs/field-as-derivation.md, the full rewrite): the value a getter reading
+    /// that name returns, in place of an entity data cell. The name joins the engine's vocabulary (the closure treats it as defined).
+    /// Drivers and the host call this instead of writing a data property under derive mode.
+    pub fn provide(&self, eid: &str, prop: &str, value: J) {
+        let mut g = self.eng();
+        let (core, f, _) = &mut *g;
+        core.engine_values.insert((eid.to_string(), prop.to_string()), value);
+        f.register_engine_prop(prop);
+    }
+    /// Drop an engine-provided port value (its driver's output is gone).
+    pub fn unprovide(&self, eid: &str, prop: &str) {
+        let mut g = self.eng();
+        g.0.engine_values.remove(&(eid.to_string(), prop.to_string()));
+    }
     /// Expose the signals as `Signal:<seq>` entities (docs/field-as-derivation.md): the reactor subscribes to `Signal:` and reads
     /// them off the link — reacting to what the field derived and nothing consumes, instead of the authored change feed. Derived
     /// (never journalled); under derivation they are memory-only.

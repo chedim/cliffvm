@@ -67,3 +67,13 @@ fn a_signal_is_published_as_a_signal_entity() {
     assert!(!sigs.is_empty(), "a Signal entity is born for the uncovered getter");
     assert!(sigs.iter().any(|e| h.get(e, "prop") == json!("y") && h.get(e, "value") == json!(2)), "the y signal is exposed: {sigs:?}");
 }
+
+#[test]
+fn an_engine_provided_value_reads_as_a_getter() {
+    let h = seat_derive();
+    h.provide("C:1", "out", json!(42));   // the engine provides C:1.out over a port
+    h.load_pack("p", "PACK p 1\nC.v getter: this.out\n").unwrap();
+    h.born("C:1", "C", props(json!({})), "person");
+    h.rebuild();
+    assert_eq!(h.get("C:1", "v"), json!(42), "the getter reads the engine-provided port value, with no data cell");
+}
