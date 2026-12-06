@@ -1442,6 +1442,8 @@ impl Host {
         core.engine_values.insert((eid.to_string(), prop.to_string()), value);
         f.register_engine_prop(prop);
     }
+    /// Whether the DERIVATION MODE is on (docs/field-as-derivation.md, the full rewrite).
+    pub fn derivation(&self) -> bool { self.derivation }
     /// Drop an engine-provided port value (its driver's output is gone).
     pub fn unprovide(&self, eid: &str, prop: &str) {
         let mut g = self.eng();
@@ -1482,13 +1484,20 @@ pub fn boot_started(h: &Host, facts: &Map<String, J>, announce: bool) {
         p.insert("name".into(), json!("this seat's start"));
         h.born("Boot:seat", "Boot", p, BOOT_WRITER);
     }
-    for (k, v) in facts { h.write("Boot:seat", k, v.clone(), BOOT_WRITER); }
-    let mut whole = h.get("Boot:seat", "facts").as_object().cloned().unwrap_or_default();
-    for (k, v) in facts { whole.insert(k.clone(), v.clone()); }
-    h.write("Boot:seat", "facts", J::Object(whole), BOOT_WRITER);
-    if announce { h.write("Boot:seat", "started", json!(h.now()), BOOT_WRITER); }
+    if h.derivation() {
+        // the full rewrite: boot facts are engine-provided PORT values, not data cells
+        h.provide("Boot:seat", "name", json!("this seat's start"));
+        for (k, v) in facts { h.provide("Boot:seat", k, v.clone()); }
+        h.provide("Boot:seat", "facts", J::Object(facts.clone()));
+        if announce { h.provide("Boot:seat", "started", json!(h.now())); }
+    } else {
+        for (k, v) in facts { h.write("Boot:seat", k, v.clone(), BOOT_WRITER); }
+        let mut whole = h.get("Boot:seat", "facts").as_object().cloned().unwrap_or_default();
+        for (k, v) in facts { whole.insert(k.clone(), v.clone()); }
+        h.write("Boot:seat", "facts", J::Object(whole), BOOT_WRITER);
+        if announce { h.write("Boot:seat", "started", json!(h.now()), BOOT_WRITER); }
+    }
 }
-
 /// THE ENVIRONMENT (#1143, operator 2026-11-14: "Environment node that holds envvars as its properties"): at the start the host writes ONE entity, `Environment:host`, whose PROPERTIES ARE the
 /// environment variables (property name = variable name; a variable that is not set is absent). A STORED entity (class `Environment`, RESIDENT, declared by the pack `environment`), written by a
 /// JOURNALLED outside write (`host:environment`), so a replay shows the value the boot saw. THE SECRET RULE: only the names of `ENV_DEFAULT_ALLOW` (plus the launch fact `env_allow`) carry their

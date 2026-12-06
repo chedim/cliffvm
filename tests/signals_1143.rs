@@ -77,3 +77,16 @@ fn an_engine_provided_value_reads_as_a_getter() {
     h.rebuild();
     assert_eq!(h.get("C:1", "v"), json!(42), "the getter reads the engine-provided port value, with no data cell");
 }
+
+#[test]
+fn boot_facts_are_engine_provided_under_derive() {
+    use cliffvm::host::boot_started;
+    let h = seat_derive();
+    let mut facts = Map::new();
+    facts.insert("seat_name".into(), json!("Memo"));
+    boot_started(&h, &facts, true);
+    h.load_pack("c", "PACK c 1\nBoot.n getter: this.seat_name\nBoot.f getter: this.facts\n").unwrap();
+    h.rebuild();
+    assert_eq!(h.get("Boot:seat", "n"), json!("Memo"), "a boot fact is an engine-provided port value, not a data cell");
+    assert_eq!(h.get("Boot:seat", "f")["seat_name"], json!("Memo"));
+}
