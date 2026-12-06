@@ -951,8 +951,15 @@ impl Host {
         let (core, f, seq) = &mut *g;
         let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
         if src.trim().is_empty() {
-            f.remove_pack_clean(core, &NullHost, name, self.now(), seq);        // its getters' values are cleared too
-            refusals.remove(name);
+            // the REMOVE side of the closure rule (docs/field-as-derivation.md): a definition other getters read may not be
+            // unloaded on its own — refuse and report the transitive dependents; the engine never cascades.
+            let deps = f.pack_dependents(name);
+            if deps.is_empty() {
+                f.remove_pack_clean(core, &NullHost, name, self.now(), seq);        // its getters' values are cleared too
+                refusals.remove(name);
+            } else {
+                refusals.insert(name.to_string(), format!("pack {name}: cannot unload: getters still read what it defines ({})", deps.join(", ")));
+            }
         } else {
             match f.set_pack_clean(core, &NullHost, name, src, self.now(), seq) {
                 Ok(()) => { refusals.remove(name); }

@@ -1,0 +1,39 @@
+//! The closure rule, REMOVE side (docs/field-as-derivation.md): a definition other getters read may not be unloaded on its own —
+//! the engine REFUSES and reports the transitive dependents (`Fields::pack_dependents`); it never cascades. The reverse of the
+//! read graph (`infer::getter_reads`, the same reads that order getters). The ADD side (park + request the missing definition)
+//! lands in a later slice.
+use cliffvm::fields::Fields;
+
+fn world(packs: &[(&str, &str)]) -> Fields {
+    let mut f = Fields::goalgraph();
+    for (n, t) in packs { f.set_pack(n, t).unwrap_or_else(|e| panic!("{n}: {e}")); }
+    f
+}
+
+#[test]
+fn removing_a_pack_reports_the_getters_that_read_it_transitively() {
+    let base = "PACK base 1\nVIRTUAL C\nC.a getter: 1\n";
+    let mid = "PACK mid 1\nIMPORT base 1\nC.b getter: this.a\n";
+    let top = "PACK top 1\nIMPORT base 1\nC.c getter: this.b\n";
+    let f = world(&[("base", base), ("mid", mid), ("top", top)]);
+    assert_eq!(f.pack_dependents("base"), vec!["C.b".to_string(), "C.c".to_string()], "a direct reader and a reader of a reader");
+    assert!(f.pack_dependents("mid").contains(&"C.c".to_string()), "mid is read by top");
+    assert_eq!(f.pack_dependents("top"), Vec::<String>::new(), "nothing reads what top defines");
+}
+
+#[test]
+fn a_read_of_a_plain_property_is_not_a_dependent() {
+    // C.b reads C.n: a plain property, no getter named n anywhere — so base's getter C.a has no dependents
+    let base = "PACK base 1\nVIRTUAL C\nC.a getter: 1\n";
+    let top = "PACK top 1\nIMPORT base 1\nC.b getter: this.n\n";
+    let f = world(&[("base", base), ("top", top)]);
+    assert_eq!(f.pack_dependents("base"), Vec::<String>::new());
+}
+
+#[test]
+fn a_pack_with_no_getters_has_no_dependents() {
+    let base = "PACK base 1\nVIRTUAL C\nC.a getter: 1\n";
+    let other = "PACK other 1\nVIRTUAL D\nD.k getter: 2\n";
+    let f = world(&[("base", base), ("other", other)]);
+    assert_eq!(f.pack_dependents("other"), Vec::<String>::new());
+}

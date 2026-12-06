@@ -602,6 +602,36 @@ impl Fields {
         self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default()
     }
 
+    /// The active getters (in OTHER packs) that read — directly or through a chain — a getter `name` defines: the reverse of the
+    /// read graph (`infer::getter_reads`), taken to its transitive closure. The REMOVE side of the closure rule
+    /// (docs/field-as-derivation.md): a definition other getters read may not be unloaded on its own — the caller REFUSES and
+    /// reports these; the engine never cascades. Returns `Class.prop` names, sorted, the removed pack's own getters excluded.
+    pub fn pack_dependents(&self, name: &str) -> Vec<String> {
+        let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default();
+        if removed.is_empty() { return vec![]; }
+        let others: Vec<&Getter> = self.getters.iter().filter(|g| g.pack != name).collect();
+        let triples: Vec<(&str, &str, &str)> = others.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut broken: std::collections::HashSet<(String, String)> = removed.iter().cloned().collect();
+        let mut out: Vec<String> = vec![];
+        loop {
+            let mut grew = false;
+            for (i, g) in others.iter().enumerate() {
+                let key = (g.cls.clone(), g.prop.clone());
+                if broken.contains(&key) { continue; }
+                let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+                let hits = rs.iter().any(|r| match &r.cls {
+                    Some(c) => broken.contains(&(c.clone(), r.name.clone())),   // `this.a` / `x.a` with the class known
+                    None => broken.iter().any(|(_, p)| *p == r.name),           // a class-unknown read: conservative (any class)
+                });
+                if hits { broken.insert(key); out.push(format!("{}.{}", g.cls, g.prop)); grew = true; }
+            }
+            if !grew { break; }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
     fn clear_gone(&mut self, core: &mut Core, host: &dyn Host, gone: Vec<(String, String)>, now: f64, seq: &mut i64) {
         let mut work = VecDeque::new();
         let keys: std::collections::HashSet<String> = gone.iter().map(|(_, p)| p.clone()).collect();
