@@ -25,6 +25,7 @@ fn a_getters_fallback_arm_does_not_cover_itself() {
 }
 
 fn seat() -> Host { let mut o = Options::new(None); o.effects = false; Host::open(o).unwrap() }
+fn seat_derive() -> Host { let mut o = Options::new(None); o.effects = false; o.derivation = true; Host::open(o).unwrap() }
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 #[test]
@@ -52,4 +53,17 @@ fn a_getter_that_becomes_uncovered_is_signaled() {
     h.load_pack("s1", "PACK s1 1\nA.x getter: 1\n").unwrap();   // reload drops y: x loses its reader
     h.pump();                                                   // a drain flushes the newly-uncovered signal
     assert!(h.signals(since).iter().any(|s| s["prop"] == json!("x")), "x became uncovered: {:?}", h.signals(since));
+}
+
+#[test]
+fn a_signal_is_published_as_a_signal_entity() {
+    let h = seat_derive();
+    h.load_pack("s", "PACK s 1\nA.x getter: 1\nA.y getter: this.x\n").unwrap();
+    h.born("A:1", "A", props(json!({})), "person");
+    h.rebuild();
+    h.load_pack("s", "PACK s 1\nA.x getter: 2\nA.y getter: this.x\n").unwrap();   // A.x 1->2, so A.y 1->2
+    h.pump();   // publish_signals runs at the end of pump (derive mode)
+    let sigs: Vec<String> = h.snapshot().keys().filter(|k| k.starts_with("Signal:")).cloned().collect();
+    assert!(!sigs.is_empty(), "a Signal entity is born for the uncovered getter");
+    assert!(sigs.iter().any(|e| h.get(e, "prop") == json!("y") && h.get(e, "value") == json!(2)), "the y signal is exposed: {sigs:?}");
 }
