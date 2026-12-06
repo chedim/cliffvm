@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval", "changes",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval", "changes", "ordered",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -1371,6 +1371,32 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
                 if desc { o.reverse() } else { o }
             });
             Ok(V::List(out))
+        }
+        // ordered(class, prop[, desc][, limit]) (#1143, docs/field-as-derivation.md): the entities of `class`, ordered by the value
+        // of `prop` (ascending by default, descending when `desc` is true), at most `limit` of them. A hot primitive: one call names
+        // the order the packs would otherwise sort for themselves. (An incremental index under it is a later slice.) Ties keep the
+        // `instances` order. A `desc` truthy, a `limit` a whole number (a null limit = all).
+        "ordered" => {
+            if a.len() < 2 || a.len() > 4 { return Err("ordered(class, prop[, desc][, limit]): 2 to 4 arguments".into()); }
+            let cls = text_of(&a[0])?;
+            let prop = text_of(&a[1])?;
+            let desc = a.get(2).map(truthy).unwrap_or(false);
+            let limit = match a.get(3) {
+                None => None,
+                Some(V::Int(n)) => Some((*n).max(0) as usize),
+                Some(V::Float(x)) => Some(x.max(0.0) as usize),
+                Some(v) if nullish(v) => None,
+                Some(v) => return Err(format!("ordered: limit is a number, got a {}", kind_of(v))),
+            };
+            let ids: Vec<String> = match w.host("instances", &[V::Str(cls.clone())]) {
+                Some(Ok(V::List(l))) => l.into_iter().filter_map(|v| match v { V::Ent(e) | V::Str(e) => Some(e), _ => None }).collect(),
+                Some(Ok(x)) => return Err(format!("ordered: instances({cls}) answered a {}, not a list", kind_of(&x))),
+                Some(Err(e)) => return Err(e),
+                None => return Err(format!("ordered: this evaluation cannot list instances('{cls}')")),
+            };
+            let mut rows: Vec<(V, String)> = ids.into_iter().map(|e| (w.attr(&e, &prop), e)).collect();
+            rows.sort_by(|x, y| { let o = cmp_total(&x.0, &y.0); if desc { o.reverse() } else { o } });   // stable: ties keep the instances order
+            Ok(V::List(rows.into_iter().take(limit.unwrap_or(usize::MAX)).map(|(_, e)| V::Ent(e)).collect()))
         }
         "unspeak" => {
             // speakers.strip_speaker_lines, rule for rule: leading whitespace, a speaker tag -- "[user: X]",
