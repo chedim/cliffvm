@@ -89,7 +89,13 @@ pub fn class_of_eid(eid: &str) -> String { crate::vm::class_of_eid(eid) }
 
 /// The seat's own namespace for the graph link.
 pub const SEAT_NS: &str = "membrane";
-
+/// THE ENGINE'S OWN VOCABULARY (docs/field-as-derivation.md, the full rewrite): the property names the ENGINE provides for its
+/// driver/host/derived outputs over ports. Registered at open, BEFORE packs load, so a pack whose getters read one is not refused by
+/// the closure. (Driver writes are routed to `engine_values`, not entity data cells.)
+pub const ENGINE_VOCAB: &[&str] = &[
+    "started", "command_timeout_s", "run_result", "run_rc", "running", "stdout", "stderr", "rc", "id", "timeout_s", "finished",
+    "path", "seen", "content", "request_result", "open_result", "head", "v", "word", "sentence", "identifier", "number", "url", "start", "end", "of", "name",
+];
 /// How many lazy rows the warm boot loads in the background by default (the boot fact `warm_rows`; a threshold, flagged for the operator).
 pub const DEFAULT_WARM_ROWS: usize = 1000;
 /// One slice of the warm boot loads at most this many rows and stops after this long (flagged for the operator: the loop must answer the door between slices).
@@ -431,6 +437,7 @@ impl Host {
         fields.recall = true;   // the guard of `recall:dials`: a write that fails its guard is put back (fields.rs `recall_on`)
         fields.calls_refused = true;
         fields.set_derivation(o.derivation);   // the boot fact `field_derivation` (docs/field-as-derivation.md)
+        for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
         let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, sink_published: std::sync::atomic::AtomicI64::new(0), waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)

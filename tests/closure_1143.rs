@@ -57,8 +57,8 @@ fn reloading_a_pack_reports_the_getters_its_new_text_would_orphan() {
 fn under_derivation_a_pack_reading_an_undefined_getter_is_parked_then_activates() {
     let mut f = Fields::goalgraph();
     f.set_derivation(true);
-    let err = f.set_pack("top", "PACK top 1\nD.b getter: ${'C:x'}['a']\n").unwrap_err();
-    assert!(err.contains("a"), "the missing getter is named: {err}");
+    let err = f.set_pack("top", "PACK top 1\nD.b getter: C:x.a\n").unwrap_err();
+    assert!(err.contains("C.a"), "the missing getter is named: {err}");
     assert!(f.has_pack("top") && !f.pack_active("top"), "the pack is parked, not dropped");
     // another pack defines a getter `a`: compose re-runs and the parked pack auto-activates
     f.set_pack("base", "PACK base 1\nC.a getter: 1\n").unwrap();

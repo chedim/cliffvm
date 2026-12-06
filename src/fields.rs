@@ -694,9 +694,9 @@ impl Fields {
         let reads = crate::infer::getter_reads(&triples);
         let mut out: Vec<String> = vec![];
         for (i, g) in p.getters.iter().enumerate() {
-            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_default();   // an unparseable getter has no trustworthy reads: skip it (a word-scan of its text over-reads, e.g. SQL)
             for r in rs {
-                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata or an engine-provided port value
+                if r.name.is_empty() || !r.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata, an engine-provided port value, or not a property name (a SQL/dict string)
                 let defined = match &r.cls {
                     Some(c) => self.getters.iter().any(|gg| gg.cls == *c && gg.prop == r.name),
                     None => self.getters.iter().any(|gg| gg.prop == r.name),
@@ -722,12 +722,12 @@ impl Fields {
         let reads = crate::infer::getter_reads(&triples);
         let mut out: Vec<String> = vec![];
         for (i, g) in p.getters.iter().enumerate() {
-            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_default();   // an unparseable getter has no trustworthy reads: skip it (a word-scan of its text over-reads, e.g. SQL)
             for r in rs {
-                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata or an engine-provided port value
+                if r.name.is_empty() || !r.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata, an engine-provided port value, or not a property name (a SQL/dict string)
                 let ok = match &r.cls {
                     Some(c) => defined.contains(&(c.clone(), r.name.clone())) || own.contains(&(c.clone(), r.name.clone())),
-                    None => defined.iter().any(|(_, pr)| *pr == r.name) || own.iter().any(|(_, pr)| *pr == r.name),
+                    None => true,   // a class-unknown read (a dict key, a dynamic access): not a definite getter reference — the closure flags only class-known reads
                 };
                 if !ok { out.push(if let Some(c) = &r.cls { format!("{c}.{}", r.name) } else { r.name.clone() }); }
             }
