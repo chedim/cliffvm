@@ -539,11 +539,11 @@ impl Host {
         // an outside None written to an ENTITY (no property) is its death, the mirror of a birth: journalled as the `retire = true` it is, so a replay destroys it again
         let (prop, new) = if prop.is_empty() && new.is_null() { ("retire", json!(true)) } else { (prop, new) };
         if crate::vm::vm_provided(prop).is_some() { return; }   // the VM's own, read-only: refused, not journalled
-        // THE WRITE side of the closure rule under derivation (docs/field-as-derivation.md): a write's home is a setter (→ another
-        // setter or a real port). A write with no setter has no home — refused, nothing journalled or applied. `retire` is the VM's.
+        // THE WRITE side under derivation (docs/field-as-derivation.md): a write's home is a setter (→ another setter or a real port) or a
+        // real entity (an output port). A write with no setter lands on the PORT store (engine_values) — the entity holds no graph cell.
         if self.derivation && prop != "retire" {
             let cls = self.eng().0.docs.get(eid).map(|e| e.cls.clone()).unwrap_or_else(|| class_of_eid(eid));
-            if !self.eng().1.has_setter(&cls, prop) { return; }
+            if !self.eng().1.has_setter(&cls, prop) { self.provide(eid, prop, new); return; }
         }
         let ts = self.now();
         // a MAPPED class's `v` is journalled COMPACT (base64 of the f16 bytes), so a replay restores the same f16 values; a refused one is a receipt, not a journal line

@@ -32,15 +32,16 @@ fn without_derivation_everything_persists() {
 }
 
 #[test]
-fn in_derivation_a_write_without_a_setter_is_refused() {
+fn in_derivation_a_write_without_a_setter_lands_on_the_port() {
     let mut o = Options::new(None);
     o.effects = false;
     o.derivation = true;
     let h = Host::open(o).unwrap();
-    h.load_pack("t", "PACK t 1\nC.x on-setter s:\n  this.y = 7\n").unwrap();
+    h.load_pack("t", "PACK t 1\nC.x on-setter s:\n  this.y = 7\nC.z getter: this.z\n").unwrap();
     h.born("C:1", "C", props(json!({})), "person");
     h.write("C:1", "x", json!(1), "person");   // x has a setter: it runs and writes y
     assert_eq!(h.get("C:1", "y"), json!(7), "the setter's write lands");
-    h.write("C:1", "z", json!(9), "person");   // z has no setter: the write is refused
-    assert!(h.get("C:1", "z").is_null(), "a write with no declared setter is refused");
+    h.write("C:1", "z", json!(9), "person");   // z has no setter: it lands on the port (a real entity), read by the getter
+    h.rebuild();                                // the seat recomputes readers on the next round
+    assert_eq!(h.get("C:1", "z"), json!(9), "a write with no setter lands on the port");
 }
