@@ -401,6 +401,9 @@ pub struct Fields {
     /// getters that BECAME uncovered at the last compose (they lost their last reader): their current value is to be signaled
     /// (docs/field-as-derivation.md). Flushed by the host after a drain.
     pending_uncovered: Vec<(String, String)>,
+    /// THE ENGINE-PROVIDED VOCABULARY (docs/field-as-derivation.md, the full rewrite): the property names the ENGINE provides (driver
+    /// and host outputs, over ports). The closure treats a getter's read of one as defined — the engine is its home, not a pack getter.
+    pub engine_props: std::collections::HashSet<String>,
     pub method_calls: Vec<J>,
     /// row 6: self's learned triggers (learn.rs) are on
     pub learn: Option<crate::learn::Learner>,
@@ -538,7 +541,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, pending_uncovered: vec![], method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, pending_uncovered: vec![], engine_props: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -619,6 +622,10 @@ impl Fields {
     /// Turn the derivation mode on/off (the host reads the boot fact `field_derivation`).
     pub fn set_derivation(&mut self, d: bool) { self.derivation = d; }
 
+    /// Register an ENGINE-PROVIDED name (a driver/host output exposed over a port): the closure treats a getter's read of it as
+    /// defined (docs/field-as-derivation.md, the full rewrite).
+    pub fn register_engine_prop(&mut self, name: &str) { self.engine_props.insert(name.to_string()); }
+
     /// Whether a setter targets `(class, prop)`: a write to it has a home (the setter). The WRITE side of the closure rule
     /// (docs/field-as-derivation.md): under derivation a write with no setter is refused.
     pub fn has_setter(&self, cls: &str, prop: &str) -> bool { self.setters.iter().any(|s| s.cls == cls && s.prop == prop) }
@@ -689,7 +696,7 @@ impl Fields {
         for (i, g) in p.getters.iter().enumerate() {
             let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
             for r in rs {
-                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" { continue; }   // parents is the entity's class list (metadata), writable but not a getter
+                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata or an engine-provided port value
                 let defined = match &r.cls {
                     Some(c) => self.getters.iter().any(|gg| gg.cls == *c && gg.prop == r.name),
                     None => self.getters.iter().any(|gg| gg.prop == r.name),
@@ -717,7 +724,7 @@ impl Fields {
         for (i, g) in p.getters.iter().enumerate() {
             let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
             for r in rs {
-                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" { continue; }   // parents is the entity's class list (metadata), writable but not a getter
+                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata or an engine-provided port value
                 let ok = match &r.cls {
                     Some(c) => defined.contains(&(c.clone(), r.name.clone())) || own.contains(&(c.clone(), r.name.clone())),
                     None => defined.iter().any(|(_, pr)| *pr == r.name) || own.iter().any(|(_, pr)| *pr == r.name),
