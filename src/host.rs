@@ -105,6 +105,14 @@ pub const ENGINE_VOCAB: &[&str] = &[
     "facts", "minds", "seat_project", "seat_stt", "ui_dir", "default_port", "seat_aliases", "seat_blurp", "seat_voice_out", "seat_named", "app_dirs", "build_id",
     // the launcher's boot facts (link/embed/backend) — engine-provided like every fact
     "link_hold_s", "link_lease_hidden_s", "link_lease_s", "link_max_frame", "link_max_links", "link_max_subs", "link_max_value", "link_window", "peer_writes", "peers", "embed_model", "seat_backend",
+    // the door's family-interface vocabulary (the router reads every family's getters even when a family pack is not loaded) and the
+    // remaining pack/driver state the shipped packs read
+    "verify_result",
+    "o_decisions", "o_fieldvm", "o_link", "o_models", "o_self", "o_session", "o_settings", "o_state", "o_tools", "o_voice",
+    "r_decisions", "r_fieldvm", "r_link", "r_models", "r_self", "r_session", "r_settings", "r_state", "r_tools", "r_voice",
+    "m_decisions", "m_fieldvm", "m_link", "m_models", "m_self", "m_session", "m_settings", "m_state", "m_tools", "m_voice",
+    "mentioned_in", "ask_job", "ask_rr", "assoc_source", "mentions", "skey", "ent_weight", "entity_votes", "ml_weight", "movelog_votes", "recall_on", "related_n", "armed", "layer",
+    "chat", "header_dial", "ns", "file",
 ];
 /// How many lazy rows the warm boot loads in the background by default (the boot fact `warm_rows`; a threshold, flagged for the operator).
 pub const DEFAULT_WARM_ROWS: usize = 1000;
@@ -504,6 +512,7 @@ impl Host {
         let mut l = Loaded { names: vec![], msgs: vec![] };
         for (name, text) in crate::apps::in_dependency_order(packs) {
             if trusted { self.eng().1.note_grant(&name, true, "host"); }
+            self.eng().1.register_boot_pack(&name);   // the ENGINE's own pack (a dist file): the closure does not guard it (docs/field-as-derivation.md)
             if let Err(e) = self.load_pack(&name, &text) {
                 if !(e.contains("isn't loaded") || e.contains("isn't active")) { l.msgs.push(e); }
             }

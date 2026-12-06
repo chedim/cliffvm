@@ -404,6 +404,9 @@ pub struct Fields {
     /// THE ENGINE-PROVIDED VOCABULARY (docs/field-as-derivation.md, the full rewrite): the property names the ENGINE provides (driver
     /// and host outputs, over ports). The closure treats a getter's read of one as defined — the engine is its home, not a pack getter.
     pub engine_props: std::collections::HashSet<String>,
+    /// Packs loaded from the dist FILES at boot (the engine's own program): the closure does NOT guard them — it guards what the MODEL
+    /// authors at runtime (docs/field-as-derivation.md). The closure keeps the MODEL's authored graph honest, not the shipped engine.
+    pub boot_packs: std::collections::HashSet<String>,
     pub method_calls: Vec<J>,
     /// row 6: self's learned triggers (learn.rs) are on
     pub learn: Option<crate::learn::Learner>,
@@ -541,7 +544,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, pending_uncovered: vec![], engine_props: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -625,6 +628,9 @@ impl Fields {
     /// Register an ENGINE-PROVIDED name (a driver/host output exposed over a port): the closure treats a getter's read of it as
     /// defined (docs/field-as-derivation.md, the full rewrite).
     pub fn register_engine_prop(&mut self, name: &str) { self.engine_props.insert(name.to_string()); }
+
+    /// Mark a pack as the ENGINE's own (loaded from the dist files at boot): the closure does not guard it (docs/field-as-derivation.md).
+    pub fn register_boot_pack(&mut self, name: &str) { self.boot_packs.insert(name.to_string()); }
 
     /// Whether a setter targets `(class, prop)`: a write to it has a home (the setter). The WRITE side of the closure rule
     /// (docs/field-as-derivation.md): under derivation a write with no setter is refused.
@@ -824,7 +830,7 @@ impl Fields {
                 // THE ADD side of the closure rule under derivation (docs/field-as-derivation.md): a pack whose getters read a name
                 // no ACTIVE getter defines is PARKED (not active, its reason kept) and re-tried each pass — it auto-activates when
                 // another pack defines the missing getters. No reload, no rollback.
-                if self.derivation {
+                if self.derivation && !self.boot_packs.contains(n) {
                     let missing = self.pack_undefined_reads(n, &defined);
                     if !missing.is_empty() {
                         self.pack_errors.insert(n.clone(), format!("pack {}: getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", n, missing.join(", ")));
@@ -867,7 +873,7 @@ impl Fields {
                 Some(_) if !active.contains(i) => Some(format!("imports {}, which isn't active", i)),
                 _ => None,
             }).unwrap_or_else(|| {
-                if self.derivation {
+                if self.derivation && !self.boot_packs.contains(n) {
                     let missing = self.pack_undefined_reads(n, &defined);
                     if !missing.is_empty() { return format!("getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", missing.join(", ")); }
                 }
