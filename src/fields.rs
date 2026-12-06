@@ -717,7 +717,10 @@ impl Fields {
     /// stays inactive (parked) until the missing getters arrive — then compose activates it (auto-run), no reload needed.
     fn pack_undefined_reads(&self, name: &str, defined: &std::collections::HashSet<(String, String)>) -> Vec<String> {
         let Some(p) = self.packs.get(name) else { return vec![] };
-        let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect();
+        let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
+            .chain(p.setters.iter().map(|s| (s.cls.clone(), s.prop.clone())))
+            .chain(p.setters.iter().flat_map(|s| s.writes.iter().filter(|(_, pr, _)| !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_')).map(move |(_, pr, _)| (s.cls.clone(), pr.clone()))).collect::<Vec<_>>())
+            .collect();
         let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
         let reads = crate::infer::getter_reads(&triples);
         let mut out: Vec<String> = vec![];
@@ -846,6 +849,8 @@ impl Fields {
                 for c in p.classes() { owner.entry(c).or_insert_with(|| n.clone()); }
                 active.push(n.clone());
                 for g in &self.packs[n].getters { defined.insert((g.cls.clone(), g.prop.clone())); }   // the read vocabulary grows as packs activate
+                for s in &self.packs[n].setters { defined.insert((s.cls.clone(), s.prop.clone())); }   // a prop a setter writes is a known name too (its home is the setter)
+                for s in &self.packs[n].setters { for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }   // a name a setter's body writes is known too
             }
             if !moved { break; }
         }
