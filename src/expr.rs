@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval", "changes", "ordered",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval", "changes", "ordered", "by_value", "count_by",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -1397,6 +1397,39 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let mut rows: Vec<(V, String)> = ids.into_iter().map(|e| (w.attr(&e, &prop), e)).collect();
             rows.sort_by(|x, y| { let o = cmp_total(&x.0, &y.0); if desc { o.reverse() } else { o } });   // stable: ties keep the instances order
             Ok(V::List(rows.into_iter().take(limit.unwrap_or(usize::MAX)).map(|(_, e)| V::Ent(e)).collect()))
+        }
+        // by_value(class, prop, value) (#1143, docs/field-as-derivation.md): the entities of `class` whose `prop` equals `value`
+        // (a list prop matches when it holds `value`). One call for a filter packs would otherwise run over every instance.
+        "by_value" => {
+            if a.len() != 3 { return Err("by_value(class, prop, value): 3 arguments".into()); }
+            let cls = text_of(&a[0])?;
+            let prop = text_of(&a[1])?;
+            let want = &a[2];
+            let ids: Vec<String> = match w.host("instances", &[V::Str(cls.clone())]) {
+                Some(Ok(V::List(l))) => l.into_iter().filter_map(|v| match v { V::Ent(e) | V::Str(e) => Some(e), _ => None }).collect(),
+                Some(Ok(x)) => return Err(format!("by_value: instances({cls}) answered a {}, not a list", kind_of(&x))),
+                Some(Err(e)) => return Err(e),
+                None => return Err(format!("by_value: this evaluation cannot list instances('{cls}')")),
+            };
+            let hit = |v: &V| match v { V::List(l) => l.iter().any(|x| cmp_total(x, want) == std::cmp::Ordering::Equal), _ => cmp_total(v, want) == std::cmp::Ordering::Equal };
+            Ok(V::List(ids.into_iter().filter(|e| hit(&w.attr(e, &prop))).map(V::Ent).collect()))
+        }
+        // count_by(class, prop) (#1143, docs/field-as-derivation.md): {value: count} over the entities of `class` — a maintained
+        // aggregate's shape, one call for the tally packs compute with a fold.
+        "count_by" => {
+            if a.len() != 2 { return Err("count_by(class, prop): 2 arguments".into()); }
+            let cls = text_of(&a[0])?;
+            let prop = text_of(&a[1])?;
+            let ids: Vec<String> = match w.host("instances", &[V::Str(cls.clone())]) {
+                Some(Ok(V::List(l))) => l.into_iter().filter_map(|v| match v { V::Ent(e) | V::Str(e) => Some(e), _ => None }).collect(),
+                Some(Ok(x)) => return Err(format!("count_by: instances({cls}) answered a {}, not a list", kind_of(&x))),
+                Some(Err(e)) => return Err(e),
+                None => return Err(format!("count_by: this evaluation cannot list instances('{cls}')")),
+            };
+            let key = |v: &V| -> String { match v { V::Str(s) => s.clone(), V::Int(n) => n.to_string(), V::Float(f) => f.to_string(), V::Bool(b) => b.to_string(), V::Ent(e) => e.clone(), V::None | V::Nil(_) => "null".to_string(), other => format!("{other:?}") } };
+            let mut m: std::collections::BTreeMap<String, i64> = Default::default();
+            for e in ids { *m.entry(key(&w.attr(&e, &prop))).or_insert(0) += 1; }
+            Ok(V::Dict(m.into_iter().map(|(k, n)| (k, V::Int(n))).collect()))
         }
         "unspeak" => {
             // speakers.strip_speaker_lines, rule for rule: leading whitespace, a speaker tag -- "[user: X]",
