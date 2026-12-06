@@ -569,18 +569,6 @@ impl Fields {
             }
             return Err(e);
         }
-        // THE ADD SIDE of the closure rule under derivation (docs/field-as-derivation.md): a getter that reads a name no getter
-        // defines is refused with the missing names; the model defines them and reloads (park-and-retry). Roll back like an import error.
-        if self.derivation {
-            let missing = self.undefined_reads(name);
-            if !missing.is_empty() {
-                match old {
-                    Some(o) => { self.packs.insert(name.to_string(), o); self.compose(); }
-                    None => { self.packs.remove(name); self.load_order.retain(|n| n != name); self.compose(); }
-                }
-                return Err(format!("pack {name}: getters read names no getter defines ({}): define them or drop the read (docs/field-as-derivation.md)", missing.join(", ")));
-            }
-        }
         Ok(())
     }
 
@@ -649,6 +637,30 @@ impl Fields {
     /// read graph (`infer::getter_reads`), taken to its transitive closure. The REMOVE side of the closure rule
     /// (docs/field-as-derivation.md): a definition other getters read may not be unloaded on its own — the caller REFUSES and
     /// reports these; the engine never cascades. Returns `Class.prop` names, sorted, the removed pack's own getters excluded.
+    /// THE ADD side, for `compose` (docs/field-as-derivation.md): the names a pack's getters read that no getter in `defined`
+    /// (the getters of the packs active so far) and no getter of the pack ITSELF defines, excluding VM-provided names. The pack
+    /// stays inactive (parked) until the missing getters arrive — then compose activates it (auto-run), no reload needed.
+    fn pack_undefined_reads(&self, name: &str, defined: &std::collections::HashSet<(String, String)>) -> Vec<String> {
+        let Some(p) = self.packs.get(name) else { return vec![] };
+        let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect();
+        let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut out: Vec<String> = vec![];
+        for (i, g) in p.getters.iter().enumerate() {
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+            for r in rs {
+                if crate::vm::vm_provided(&r.name).is_some() { continue; }
+                let ok = match &r.cls {
+                    Some(c) => defined.contains(&(c.clone(), r.name.clone())) || own.contains(&(c.clone(), r.name.clone())),
+                    None => defined.iter().any(|(_, pr)| *pr == r.name) || own.iter().any(|(_, pr)| *pr == r.name),
+                };
+                if !ok { out.push(if let Some(c) = &r.cls { format!("{c}.{}", r.name) } else { r.name.clone() }); }
+            }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
     pub fn pack_dependents(&self, name: &str) -> Vec<String> {
         let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default();
         self.dependents_of_set(&removed, name)
@@ -716,6 +728,7 @@ impl Fields {
         let mut active: Vec<String> = vec![];
         let mut done: HashSet<String> = HashSet::new();
         let names: Vec<String> = self.load_order.iter().filter(|n| self.packs.contains_key(*n)).cloned().collect();
+        let mut defined: std::collections::HashSet<(String, String)> = HashSet::new();   // the getters of the packs active so far (the read closure)
         loop {
             let mut moved = false;
             for n in &names {
@@ -723,7 +736,18 @@ impl Fields {
                 let p = &self.packs[n];
                 let ready = p.imports.iter().all(|(i, maj)| active.contains(i) && self.packs.get(i).map(|q| q.major()) == Some(*maj));
                 if !ready { continue; }
+                // THE ADD side of the closure rule under derivation (docs/field-as-derivation.md): a pack whose getters read a name
+                // no ACTIVE getter defines is PARKED (not active, its reason kept) and re-tried each pass — it auto-activates when
+                // another pack defines the missing getters. No reload, no rollback.
+                if self.derivation {
+                    let missing = self.pack_undefined_reads(n, &defined);
+                    if !missing.is_empty() {
+                        self.pack_errors.insert(n.clone(), format!("pack {}: getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", n, missing.join(", ")));
+                        continue;
+                    }
+                }
                 done.insert(n.clone());
+                self.pack_errors.remove(n);   // it was parked in an earlier pass (a missing import or an undefined read): it activates now, so the reason goes
                 moved = true;
                 // RULE A: a class is defined by its owner; a declaration on it needs `IMPORT <owner>`, UNLESS the declaration overrides what a pack
                 // this one imports (DIRECTLY) defines: a getter by class+property, a setter by class+property+name (docs/c1f-layers.md)
@@ -746,6 +770,7 @@ impl Fields {
                 for c in p.virtuals.iter().chain(p.residents.iter()).chain(p.mapped.iter().map(|(c, _)| c)) { owner.entry(c.clone()).or_insert_with(|| n.clone()); }
                 for c in p.classes() { owner.entry(c).or_insert_with(|| n.clone()); }
                 active.push(n.clone());
+                for g in &self.packs[n].getters { defined.insert((g.cls.clone(), g.prop.clone())); }   // the read vocabulary grows as packs activate
             }
             if !moved { break; }
         }
@@ -757,7 +782,13 @@ impl Fields {
                 Some(q) if q.major() != *maj => Some(format!("imports {} {}, but {} {} is loaded", i, maj, i, q.version)),
                 Some(_) if !active.contains(i) => Some(format!("imports {}, which isn't active", i)),
                 _ => None,
-            }).unwrap_or_else(|| "its imports form a cycle".into());
+            }).unwrap_or_else(|| {
+                if self.derivation {
+                    let missing = self.pack_undefined_reads(n, &defined);
+                    if !missing.is_empty() { return format!("getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", missing.join(", ")); }
+                }
+                "its imports form a cycle".into()
+            });
             self.pack_errors.insert(n.clone(), format!("pack {}: {}", n, why));
         }
         // LAYERS: a pack later in `active` is above the packs before it (an importing pack always comes after what it imports).
