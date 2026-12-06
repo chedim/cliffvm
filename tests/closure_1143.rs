@@ -37,3 +37,16 @@ fn a_pack_with_no_getters_has_no_dependents() {
     let f = world(&[("base", base), ("other", other)]);
     assert_eq!(f.pack_dependents("other"), Vec::<String>::new());
 }
+
+#[test]
+fn reloading_a_pack_reports_the_getters_its_new_text_would_orphan() {
+    let base = "PACK base 1\nVIRTUAL C\nC.a getter: 1\n";
+    let top = "PACK top 1\nIMPORT base 1\nC.b getter: this.a\n";
+    let f = world(&[("base", base), ("top", top)]);
+    // the new base text DROPS C.a: C.b reads it → refused
+    assert_eq!(f.reload_dependents("base", "PACK base 1\nVIRTUAL C\n"), vec!["C.b".to_string()]);
+    // a text that keeps C.a is fine
+    assert_eq!(f.reload_dependents("base", "PACK base 1\nVIRTUAL C\nC.a getter: 2\n"), Vec::<String>::new());
+    // a text that does not parse is left to set_pack to refuse
+    assert_eq!(f.reload_dependents("base", "not a pack"), Vec::<String>::new());
+}

@@ -608,6 +608,23 @@ impl Fields {
     /// reports these; the engine never cascades. Returns `Class.prop` names, sorted, the removed pack's own getters excluded.
     pub fn pack_dependents(&self, name: &str) -> Vec<String> {
         let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default();
+        self.dependents_of_set(&removed, name)
+    }
+
+    /// The getters that read a definition a RELOAD of `name` would DROP (an old getter the new text lacks): the replacement's
+    /// remove side. The caller refuses the reload and reports these. Empty for a text that does not parse (set_pack refuses it anyway).
+    pub fn reload_dependents(&self, name: &str, new_src: &str) -> Vec<String> {
+        let new_getters: std::collections::HashSet<(String, String)> = match crate::syntax::parse_full(new_src) {
+            Ok(p) => p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect(),
+            Err(_) => return vec![],
+        };
+        let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).filter(|k| !new_getters.contains(k)).collect()).unwrap_or_default();
+        self.dependents_of_set(&removed, name)
+    }
+
+    /// The active getters (in OTHER packs) that read — directly or through a chain — any definition in `removed`, to its transitive
+    /// closure. The reverse of the read graph (`infer::getter_reads`). `Class.prop` names, sorted.
+    fn dependents_of_set(&self, removed: &[(String, String)], name: &str) -> Vec<String> {
         if removed.is_empty() { return vec![]; }
         let others: Vec<&Getter> = self.getters.iter().filter(|g| g.pack != name).collect();
         let triples: Vec<(&str, &str, &str)> = others.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();

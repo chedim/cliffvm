@@ -966,11 +966,17 @@ impl Host {
                 refusals.insert(name.to_string(), format!("pack {name}: cannot unload: getters still read what it defines ({})", deps.join(", ")));
             }
         } else {
-            match f.set_pack_clean(core, &NullHost, name, src, self.now(), seq) {
-                Ok(()) => { refusals.remove(name); }
-                // a NEW pack waiting for an import stays in the engine and its reason is the engine's (it clears when the import arrives)
-                Err(_) if f.pack_errors.contains_key(name) => { refusals.remove(name); }
-                Err(e) => { refusals.insert(name.to_string(), e); }
+            // the RELOAD's remove side (docs/field-as-derivation.md): a text that DROPS a getter other getters read is refused
+            let deps = f.reload_dependents(name, src);
+            if !deps.is_empty() {
+                refusals.insert(name.to_string(), format!("pack {name}: cannot reload: getters still read what the new text drops ({})", deps.join(", ")));
+            } else {
+                match f.set_pack_clean(core, &NullHost, name, src, self.now(), seq) {
+                    Ok(()) => { refusals.remove(name); }
+                    // a NEW pack waiting for an import stays in the engine and its reason is the engine's (it clears when the import arrives)
+                    Err(_) if f.pack_errors.contains_key(name) => { refusals.remove(name); }
+                    Err(e) => { refusals.insert(name.to_string(), e); }
+                }
             }
         }
         self.packs_dirty.store(true, Ordering::SeqCst);
