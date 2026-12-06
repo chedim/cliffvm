@@ -806,7 +806,14 @@ impl Fields {
         let mut active: Vec<String> = vec![];
         let mut done: HashSet<String> = HashSet::new();
         let names: Vec<String> = self.load_order.iter().filter(|n| self.packs.contains_key(*n)).cloned().collect();
-        let mut defined: std::collections::HashSet<(String, String)> = HashSet::new();   // the getters of the packs active so far (the read closure)
+        // THE VOCABULARY (docs/field-as-derivation.md): every getter and setter a LOADED pack declares (its props, the props its setters
+        // write) — NOT just already-active packs. This is what lets a pack read a getter defined by a pack that imports it (a mutual
+        // dependency through imports); otherwise the closure parks both for ever. A read defined by NO loaded pack at all is still refused.
+        let mut defined: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for p in self.packs.values() {
+            for g in &p.getters { defined.insert((g.cls.clone(), g.prop.clone())); }
+            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }
+        }
         loop {
             let mut moved = false;
             for n in &names {
@@ -848,9 +855,6 @@ impl Fields {
                 for c in p.virtuals.iter().chain(p.residents.iter()).chain(p.mapped.iter().map(|(c, _)| c)) { owner.entry(c.clone()).or_insert_with(|| n.clone()); }
                 for c in p.classes() { owner.entry(c).or_insert_with(|| n.clone()); }
                 active.push(n.clone());
-                for g in &self.packs[n].getters { defined.insert((g.cls.clone(), g.prop.clone())); }   // the read vocabulary grows as packs activate
-                for s in &self.packs[n].setters { defined.insert((s.cls.clone(), s.prop.clone())); }   // a prop a setter writes is a known name too (its home is the setter)
-                for s in &self.packs[n].setters { for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }   // a name a setter's body writes is known too
             }
             if !moved { break; }
         }
