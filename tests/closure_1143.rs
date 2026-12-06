@@ -70,3 +70,11 @@ fn without_derivation_a_getter_may_read_any_name() {
     let mut f = Fields::goalgraph();
     f.set_pack("top", "PACK top 1\nVIRTUAL C\nC.b getter: this.a\n").unwrap();
 }
+
+#[test]
+fn vm_provided_metadata_is_not_an_undefined_getter() {
+    // eid/cls/parents/updated/born_by are the VM's: a getter reading them is not refused under derivation
+    let mut f = Fields::goalgraph();
+    f.set_derivation(true);
+    f.set_pack("e", "PACK e 1\nVIRTUAL C\nC.kind getter: this.parents\nC.id getter: this.eid\nC.when getter: this.updated\n").unwrap();
+}

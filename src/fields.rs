@@ -689,7 +689,7 @@ impl Fields {
         for (i, g) in p.getters.iter().enumerate() {
             let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
             for r in rs {
-                if crate::vm::vm_provided(&r.name).is_some() { continue; }
+                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" { continue; }   // parents is the entity's class list (metadata), writable but not a getter
                 let defined = match &r.cls {
                     Some(c) => self.getters.iter().any(|gg| gg.cls == *c && gg.prop == r.name),
                     None => self.getters.iter().any(|gg| gg.prop == r.name),
@@ -717,7 +717,7 @@ impl Fields {
         for (i, g) in p.getters.iter().enumerate() {
             let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
             for r in rs {
-                if crate::vm::vm_provided(&r.name).is_some() { continue; }
+                if crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" { continue; }   // parents is the entity's class list (metadata), writable but not a getter
                 let ok = match &r.cls {
                     Some(c) => defined.contains(&(c.clone(), r.name.clone())) || own.contains(&(c.clone(), r.name.clone())),
                     None => defined.iter().any(|(_, pr)| *pr == r.name) || own.iter().any(|(_, pr)| *pr == r.name),
