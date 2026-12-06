@@ -1420,6 +1420,12 @@ impl Host {
     pub fn snapshot(&self) -> std::collections::BTreeMap<String, J> {
         self.eng().0.docs.iter().map(|(k, e)| (k.clone(), json!({"cls": e.cls, "props": e.props}))).collect()
     }
+    /// THE SIGNAL FEED (docs/field-as-derivation.md): the uncovered getters (the read-graph sinks) that reevaluated, batched, one
+    /// entry per change `{seq, eid, cls, prop, value}`. `since` is a seq: the signals after it (0 = all the kept log, bounded 4096).
+    /// The reactor reads this INSTEAD of the authored change feed: it reacts to what got derived, nothing consumes it.
+    pub fn signals(&self, since: i64) -> Vec<J> {
+        self.eng().1.sink_log.iter().filter(|r| r["seq"].as_i64().unwrap_or(0) > since).cloned().collect()
+    }
     /// The cap on the slow drivers' workers (Command, File, Fetch), the boot fact `effect_workers`.
     pub fn set_command_timeout(&self, s: f64) { if let Some(st) = &self.eng().0.store { st.set_command_timeout(s); } }
     pub fn set_effect_workers(&self, n: usize) { if let Some(st) = &self.eng().0.store { st.set_effect_workers(n); } }

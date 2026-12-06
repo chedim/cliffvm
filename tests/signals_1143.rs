@@ -1,6 +1,8 @@
 //! The uncovered getters (docs/field-as-derivation.md): the SINKS of the read graph — declared getters no other getter and no
 //! setter reads. The reactive loop is to react to these (a derivation nothing consumes), replacing the raw change feed.
 use cliffvm::fields::Fields;
+use cliffvm::host::{Host, Options};
+use serde_json::{json, Map, Value as J};
 
 #[test]
 fn uncovered_getters_are_the_unread_sinks() {
@@ -20,4 +22,21 @@ fn a_getters_fallback_arm_does_not_cover_itself() {
     let mut f = Fields::goalgraph();
     f.set_pack("u", "PACK u 1\nA.f getter: this.f\n").unwrap();
     assert!(f.uncovered_getters().contains(&("A".to_string(), "f".to_string())));
+}
+
+fn seat() -> Host { let mut o = Options::new(None); o.effects = false; Host::open(o).unwrap() }
+fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
+
+#[test]
+fn an_uncovered_getter_that_reevaluates_is_a_signal() {
+    let h = seat();
+    h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
+    h.born("A:1", "A", props(json!({"n": 1})), "person");
+    h.rebuild();
+    let sig = h.signals(0);
+    assert!(sig.iter().any(|s| s["eid"] == json!("A:1") && s["prop"] == json!("y") && s["value"] == json!(1)), "the sink is reported (baseline): {sig:?}");
+    assert!(!sig.iter().any(|s| s["prop"] == json!("x")), "x is covered by y: no signal: {sig:?}");
+    h.write("A:1", "n", json!(2), "person");
+    let last = h.signals(0).into_iter().last().unwrap_or(J::Null);
+    assert_eq!((last["prop"].clone(), last["value"].clone()), (json!("y"), json!(2)), "the sink reevaluated to 2: a signal");
 }

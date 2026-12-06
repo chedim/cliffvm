@@ -391,6 +391,13 @@ pub struct Fields {
     /// vocabulary IS its declared getters. A getter that reads a name no getter defines is refused (the add side of the closure).
     /// Set by the host from the boot fact `field_derivation`; off until the packs migrate.
     pub derivation: bool,
+    /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the read-graph sinks (no getter, no setter reads them), recomputed at
+    /// each `compose`. An uncovered getter that recomputes to a new value is a SIGNAL for the reactive loop.
+    uncovered: std::collections::HashSet<(String, String)>,
+    /// THE SIGNAL LOG: the uncovered getters that reevaluated, batched as `{seq, eid, cls, prop, value}` (bounded, like the journal).
+    /// The reactor reads it (via the host) instead of the authored change feed.
+    pub sink_log: std::collections::VecDeque<J>,
+    sink_seq: u64,
     pub method_calls: Vec<J>,
     /// row 6: self's learned triggers (learn.rs) are on
     pub learn: Option<crate::learn::Learner>,
@@ -528,7 +535,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -1010,6 +1017,7 @@ impl Fields {
             self.glevel = glevel;
             self.getters = gs;
             self.deps.clear(); self.reads.clear(); self.dirty.clear(); self.known.clear(); self.primed = false; self.fresh.clear(); self.link.dirty = true;
+            self.uncovered = self.uncovered_getters().into_iter().collect();
             return;
         }
         let same_prop = |a: &[Getter], b: &[Getter], prop: &str| -> bool {
@@ -1037,6 +1045,7 @@ impl Fields {
         self.glevel = glevel;
         self.getters = gs;
         self.fresh = fresh;
+        self.uncovered = self.uncovered_getters().into_iter().collect();   // the read-graph sinks changed with the getters (docs/field-as-derivation.md)
     }
 
     /// Register entities the getters haven't seen: the first time, a silent rebuild (no setters run); after that,
@@ -1758,6 +1767,21 @@ impl Fields {
     /// A getter's value, written. The first one an entity gets after it was LOADED from the store is not a change (a stored row held it, so a load never differed): it is kept and its readers
     /// recompute, but no setter hears it. Any other value is a write the setters hear.
     fn emit_getter(&mut self, core: &mut Core, work: &mut VecDeque<Write>, eid: &str, prop: &str, new: J, seq: &mut i64, now: f64) {
+        // THE SIGNAL (docs/field-as-derivation.md): an UNCOVERED getter's new value is a signal for the reactive loop. Triggered
+        // eval: this round just recomputed it (nothing force-evaluates). A birth (no old value) and a change both signal; an
+        // equal recompute does not.
+        {
+            let cls = core.docs.get(eid).map(|e| e.cls.clone()).unwrap_or_default();
+            if self.uncovered.contains(&(cls.clone(), prop.to_string())) {
+                let old = core.docs.get(eid).and_then(|d| d.props.get(prop));
+                if old != Some(&new) {
+                    self.sink_seq += 1;
+                    let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": new.clone()});
+                    self.sink_log.push_back(row);
+                    if self.sink_log.len() > 4096 { self.sink_log.pop_front(); }
+                }
+            }
+        }
         let writer = format!("getter:{}", prop);
         // the remembered value is used up only by a CHANGE: an equal recompute (the inputs are not all back yet) leaves it, so the change that comes later in the same run still fires
         let skey = (eid.to_string(), prop.to_string());
