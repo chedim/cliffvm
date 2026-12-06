@@ -170,7 +170,7 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     if setter_log.is_some() { h.set_record_setters(true); }
     // TEST ONLY: MEMBRANE_TEST_RSS names a file that holds the resident size in bytes; the policy reads it at every drain instead of the process's own (unreadable: the real one)
     if let Ok(path) = std::env::var("MEMBRANE_TEST_RSS") { h.set_rss_reading(Box::new(move || std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()).or_else(host::process_rss))); }
-    h.load_stored_packs();                       // the model's own packs, written in an earlier run (Pack:<name>.text)
+    if !derivation { h.load_stored_packs(); }    // the model's own packs, written in an earlier run — under derivation the FILE packs are the seat's program, so they win
     if !derivation { h.load_stored_entities(); } // then every other entity the model wrote — nothing under derivation: there are no non-Pack rows
     h.rebuild();
     // the eval accounting (stats.rs): on unless `--fact eval_stats=false`; `Stats:eval` is told every `eval_stats_window_s` (default stats::DEFAULT_WINDOW_S); needs the shipped pack `stats`
