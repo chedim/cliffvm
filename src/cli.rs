@@ -144,6 +144,9 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     let mut o = Options::new(Some(r.store.clone()));
     o.plain = true;
     o.bind = r.bind.clone();
+    // THE DERIVATION MODE (docs/field-as-derivation.md): the boot fact `field_derivation` makes only Packs persist; off by default
+    let derivation = r.facts.iter().any(|(k, v)| k == "field_derivation" && v.as_bool() == Some(true));
+    o.derivation = derivation;
     let h = match Host::open(o) { Ok(h) => h, Err(e) => { eprintln!("cliffvm: {e}"); return 2; } };
     for (i, app) in r.apps.iter().enumerate() {                 // the first app is the root of trust; each later one a layer above
         match h.load_app(std::path::Path::new(app), i == 0) {
@@ -168,7 +171,7 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     // TEST ONLY: MEMBRANE_TEST_RSS names a file that holds the resident size in bytes; the policy reads it at every drain instead of the process's own (unreadable: the real one)
     if let Ok(path) = std::env::var("MEMBRANE_TEST_RSS") { h.set_rss_reading(Box::new(move || std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()).or_else(host::process_rss))); }
     h.load_stored_packs();                       // the model's own packs, written in an earlier run (Pack:<name>.text)
-    h.load_stored_entities();                    // then every other entity the model wrote (banner lines, trips, messages), minus what a getter computed
+    if !derivation { h.load_stored_entities(); } // then every other entity the model wrote — nothing under derivation: there are no non-Pack rows
     h.rebuild();
     // the eval accounting (stats.rs): on unless `--fact eval_stats=false`; `Stats:eval` is told every `eval_stats_window_s` (default stats::DEFAULT_WINDOW_S); needs the shipped pack `stats`
     let has_pack = h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("stats");   // the pack that declares the class
