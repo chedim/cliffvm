@@ -148,6 +148,12 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     let derivation = r.facts.iter().any(|(k, v)| k == "field_derivation" && v.as_bool() == Some(true));
     o.derivation = derivation;
     let h = match Host::open(o) { Ok(h) => h, Err(e) => { eprintln!("cliffvm: {e}"); return 2; } };
+    // the full rewrite: pre-provide the boot facts BEFORE packs load, so a derive-mode pack that reads one resolves (boot order)
+    if h.derivation() {
+        let mut pre = facts(r);
+        pre.extend(admin_facts.clone());
+        for (k, v) in pre { h.provide("Boot:seat", &k, v); }
+    }
     for (i, app) in r.apps.iter().enumerate() {                 // the first app is the root of trust; each later one a layer above
         match h.load_app(std::path::Path::new(app), i == 0) {
             Ok(l) => for m in l.msgs { eprintln!("cliffvm: {m}"); },

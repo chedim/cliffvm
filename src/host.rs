@@ -95,6 +95,16 @@ pub const SEAT_NS: &str = "membrane";
 pub const ENGINE_VOCAB: &[&str] = &[
     "started", "command_timeout_s", "run_result", "run_rc", "running", "stdout", "stderr", "rc", "id", "timeout_s", "finished",
     "path", "seen", "content", "request_result", "open_result", "head", "v", "word", "sentence", "identifier", "number", "url", "start", "end", "of", "name",
+    // semtext engine (a port): `text` is its INPUT; spans/words/sentences are its OUTPUTS
+    "text", "sentences", "words", "identifiers", "count",
+    // other engine ports: the edit driver, the llm driver, the boot plan / timer, the sql store
+    "state", "base_mtime", "landed", "new", "old", "armed_ts", "cloud_models", "seat_default", "about", "model", "prompt", "reasoning", "system", "counted",
+    // the door / link / http drivers (their inputs/outputs): the request, the http listener, the vm/peer, cron, sql source
+    "method", "headers", "body", "query", "peer", "sub", "authed", "claims", "override", "page_cookie", "page_hold",
+    "listen_rc", "listen_result", "link", "heard", "talk", "page_hidden", "was_hidden", "grants", "late", "mode",
+    "facts", "minds", "seat_project", "seat_stt", "ui_dir", "default_port", "seat_aliases", "seat_blurp", "seat_voice_out", "seat_named", "app_dirs", "build_id",
+    // the launcher's boot facts (link/embed/backend) — engine-provided like every fact
+    "link_hold_s", "link_lease_hidden_s", "link_lease_s", "link_max_frame", "link_max_links", "link_max_subs", "link_max_value", "link_window", "peer_writes", "peers", "embed_model", "seat_backend",
 ];
 /// How many lazy rows the warm boot loads in the background by default (the boot fact `warm_rows`; a threshold, flagged for the operator).
 pub const DEFAULT_WARM_ROWS: usize = 1000;
