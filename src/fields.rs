@@ -613,6 +613,35 @@ impl Fields {
     /// (docs/field-as-derivation.md): under derivation a write with no setter is refused.
     pub fn has_setter(&self, cls: &str, prop: &str) -> bool { self.setters.iter().any(|s| s.cls == cls && s.prop == prop) }
 
+    /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the declared getters NO other getter and NO setter reads — the
+    /// SINKS of the read graph. The reactive loop reacts to THESE (an unconsumed derivation) instead of the raw change feed.
+    /// A getter read by anything that routes the data elsewhere is covered; a getter that reads itself (its fallback arm) does
+    /// not cover itself. `(Class, prop)`, sorted.
+    pub fn uncovered_getters(&self) -> Vec<(String, String)> {
+        let triples: Vec<(&str, &str, &str)> = self.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut read: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for (i, g) in self.getters.iter().enumerate() {
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+            for r in rs {
+                match &r.cls {
+                    Some(c) => { if !(c == &g.cls && r.name == g.prop) { read.insert((c.clone(), r.name.clone())); } }
+                    None => for gg in &self.getters { if gg.prop == r.name && !(gg.cls == g.cls && gg.prop == g.prop) { read.insert((gg.cls.clone(), gg.prop.clone())); } },
+                }
+            }
+        }
+        // a setter body reading a getter covers it too (it routes the value elsewhere)
+        for s in &self.setters {
+            let mut exprs: Vec<&str> = vec![s.when.as_str()];
+            for (_, _, v) in &s.writes { exprs.push(v.as_str()); }
+            for (cond, ws) in &s.els { exprs.push(cond.as_str()); for (_, _, v) in ws { exprs.push(v.as_str()); } }
+            for g in &self.getters { if exprs.iter().any(|e| reads_this(e, &g.prop)) { read.insert((g.cls.clone(), g.prop.clone())); } }
+        }
+        let mut out: Vec<(String, String)> = self.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).filter(|k| !read.contains(k)).collect();
+        out.sort(); out.dedup();
+        out
+    }
+
     /// THE ADD side of the closure rule (docs/field-as-derivation.md): the names a pack's getters read that NO loaded getter
     /// defines (and no VM-provided name or builtin provides). Under derivation the vocabulary IS the declared getters, so any
     /// such read is a getter the model meant to define — the caller refuses the pack and reports these (the model defines them
