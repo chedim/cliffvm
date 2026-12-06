@@ -40,3 +40,16 @@ fn an_uncovered_getter_that_reevaluates_is_a_signal() {
     let last = h.signals(0).into_iter().last().unwrap_or(J::Null);
     assert_eq!((last["prop"].clone(), last["value"].clone()), (json!("y"), json!(2)), "the sink reevaluated to 2: a signal");
 }
+
+#[test]
+fn a_getter_that_becomes_uncovered_is_signaled() {
+    let h = seat();
+    h.load_pack("s1", "PACK s1 1\nA.x getter: 1\nA.y getter: this.x\n").unwrap();
+    h.born("A:1", "A", props(json!({})), "person");
+    h.rebuild();
+    assert!(!h.signals(0).iter().any(|s| s["prop"] == json!("x")), "x is covered while y reads it");
+    let since = h.signals(0).iter().map(|s| s["seq"].as_i64().unwrap_or(0)).max().unwrap_or(0);
+    h.load_pack("s1", "PACK s1 1\nA.x getter: 1\n").unwrap();   // reload drops y: x loses its reader
+    h.pump();                                                   // a drain flushes the newly-uncovered signal
+    assert!(h.signals(since).iter().any(|s| s["prop"] == json!("x")), "x became uncovered: {:?}", h.signals(since));
+}

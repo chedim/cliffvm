@@ -868,6 +868,8 @@ impl Host {
         let reactions = self.pack_reactions(reactions, &packs_written, &packs_retired);
         let any = any || !reactions.is_empty();
         for (req, list) in reactions { self.inject_write(ts, &req, "reactions", list, "reactions", &stamp_writer("reactions")); }
+        // SIGNAL: a getter that BECAME uncovered (lost its last reader) at this drain's pack changes — its current value is now unhandled
+        { let mut g = self.eng(); let (core, f, _) = &mut *g; f.flush_uncovered_signals(core); }
         if self.packs_dirty.swap(false, Ordering::SeqCst) { self.refresh_packs(); self.load_new_residents(); return true; }
         any
     }

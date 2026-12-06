@@ -398,6 +398,9 @@ pub struct Fields {
     /// The reactor reads it (via the host) instead of the authored change feed.
     pub sink_log: std::collections::VecDeque<J>,
     sink_seq: u64,
+    /// getters that BECAME uncovered at the last compose (they lost their last reader): their current value is to be signaled
+    /// (docs/field-as-derivation.md). Flushed by the host after a drain.
+    pending_uncovered: Vec<(String, String)>,
     pub method_calls: Vec<J>,
     /// row 6: self's learned triggers (learn.rs) are on
     pub learn: Option<crate::learn::Learner>,
@@ -535,7 +538,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, pending_uncovered: vec![], method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -647,6 +650,31 @@ impl Fields {
         let mut out: Vec<(String, String)> = self.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).filter(|k| !read.contains(k)).collect();
         out.sort(); out.dedup();
         out
+    }
+
+    /// Recompute the uncovered set from the current getters/setters; remember the ones that BECAME uncovered (they lost their last
+    /// reader: their current value is now unhandled and is to be signaled, docs/field-as-derivation.md).
+    fn refresh_uncovered(&mut self) {
+        let old = std::mem::take(&mut self.uncovered);
+        let new: std::collections::HashSet<(String, String)> = self.uncovered_getters().into_iter().collect();
+        for k in new.difference(&old) { self.pending_uncovered.push(k.clone()); }
+        self.uncovered = new;
+    }
+
+    /// Emit a signal for each getter that BECAME uncovered (its current value is now unhandled). Called by the host after a drain.
+    pub fn flush_uncovered_signals(&mut self, core: &Core) {
+        let pend = std::mem::take(&mut self.pending_uncovered);
+        for (cls, prop) in pend {
+            let mut eids: Vec<String> = core.docs.iter().filter(|(_, e)| e.cls == cls).map(|(k, _)| k.clone()).collect();
+            eids.sort();
+            for eid in eids {
+                let v = core.docs.get(&eid).and_then(|d| d.props.get(&prop)).cloned().unwrap_or(J::Null);
+                self.sink_seq += 1;
+                let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": v});
+                self.sink_log.push_back(row);
+                if self.sink_log.len() > 4096 { self.sink_log.pop_front(); }
+            }
+        }
     }
 
     /// THE ADD side of the closure rule (docs/field-as-derivation.md): the names a pack's getters read that NO loaded getter
@@ -1017,7 +1045,7 @@ impl Fields {
             self.glevel = glevel;
             self.getters = gs;
             self.deps.clear(); self.reads.clear(); self.dirty.clear(); self.known.clear(); self.primed = false; self.fresh.clear(); self.link.dirty = true;
-            self.uncovered = self.uncovered_getters().into_iter().collect();
+            self.refresh_uncovered();
             return;
         }
         let same_prop = |a: &[Getter], b: &[Getter], prop: &str| -> bool {
@@ -1045,7 +1073,7 @@ impl Fields {
         self.glevel = glevel;
         self.getters = gs;
         self.fresh = fresh;
-        self.uncovered = self.uncovered_getters().into_iter().collect();   // the read-graph sinks changed with the getters (docs/field-as-derivation.md)
+        self.refresh_uncovered();   // the read-graph sinks changed with the getters (docs/field-as-derivation.md)
     }
 
     /// Register entities the getters haven't seen: the first time, a silent rebuild (no setters run); after that,
