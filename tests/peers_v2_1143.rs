@@ -32,7 +32,7 @@ impl State for PeerGraph {
 struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, old_table: bool, support: Vec<u32> }
 impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, old_table: false, support: vec![VERSION, V2] } } }
 
-struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64 }
+struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J> }
 
 fn entry(name: &str, c: &Cfg) -> J {
     let mut e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
@@ -52,7 +52,7 @@ impl World {
         let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: c.support.clone(), initiator: false });
-        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0 };
+        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![] };
         let limits = OwnerLimits { queue_bytes: c.queue as usize, window: c.window, stall_s: c.stall, frame_limit: w.ctl.frame_limit() };
         w.owner = Some(Owner::new(limits, V2, 0.0));
         for _ in 0..50 { w.turn(); if w.link.is_open() { break; } }
@@ -74,6 +74,7 @@ impl World {
                     Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. })) => { let ch = self.replica.apply(&op); self.changes.extend(ch); }
                     Event::Op(Op::Sub { target, props, .. }) => { if let Some(o) = self.owner.as_mut() { o.sub(target, props, &self.graph); } }
                     Event::Op(Op::Unsub { target }) => { if let Some(o) = self.owner.as_mut() { o.unsub(&target); } }
+                    Event::Op(Op::Signal { seq, eid, cls, prop, value, by }) => self.sig.push(json!({"seq": seq, "eid": eid, "cls": cls, "prop": prop, "value": value, "by": by})),
                     Event::Op(Op::Bye { why }) => self.got_bye = Some(why),
                     Event::Closed { .. } | Event::Failed { .. } => { if self.got_bye.is_none() { self.got_bye = Some("closed".into()); } }
                     _ => {}
@@ -100,6 +101,10 @@ impl World {
         let f = self.link.send(vec![Op::Sub { target: Target::Prefix(prefix.into()), props: None, limit: None }]).unwrap();
         self.ctl.send(&f).unwrap();
     }
+    /// the peer subscribes to the seat's SIGNAL channel from `since` (docs/signals.md)
+    fn watch_signals(&mut self, since: f64) { let f = self.link.send(vec![Op::Signals { since }]).unwrap(); self.ctl.send(&f).unwrap(); }
+    /// the peer acks consuming signals up to `seq`
+    fn ack_signals(&mut self, seq: f64) { let f = self.link.send(vec![Op::Ack { seq }]).unwrap(); self.ctl.send(&f).unwrap(); }
     fn peer_changes(&mut self, eid: &str, mut m: Map<String, J>) {
         let r = self.graph.0.get(eid).map_or(1.0, |(r, _)| r + 1.0);
         let mut cur = self.graph.0.get(eid).map(|(_, p)| p.clone()).unwrap_or_default();
@@ -263,4 +268,31 @@ fn the_numbers_of_a_v2_declaration_are_the_owners_and_a_bad_one_is_named() {
     let e = ok(half).err().expect("half a table");
     assert!(e.contains("key_cap") || e.contains("val_cap"), "{e}");
     let _ = ValBody::Gone;
+}
+
+#[test]
+fn the_seat_pushes_signals_to_a_subscribed_peer_and_resends_un_acked_ones() {
+    // Box.d is an uncovered getter (nothing reads it): its value changes ARE signals (docs/signals.md)
+    let pack = "PACK sg 1\nBox.d getter: this.v\n";
+    let mut w = World::start_with(Cfg::new(), Some(("sg", pack)));
+    w.watch_signals(0.0);
+    w.turns(3);
+    w.h.born("Box:1", "Box", Map::new(), "link:react");
+    w.h.write("Box:1", "v", json!(7), "link:react");
+    w.wait("no signal with the new value reached the subscribed peer", |w| w.sig.iter().any(|s| s["eid"] == json!("Box:1") && s["prop"] == json!("d") && s["value"] == json!(7)));
+    let s = w.sig.iter().find(|s| s["prop"] == json!("d") && s["value"] == json!(7)).cloned().unwrap();
+    assert_eq!(s["cls"], json!("Box"));
+    assert_eq!(s["by"], json!("link:react"), "the signal carries its cause (the round-origin writer): {s}");
+    // the peer never acked: watching again from 0 (a reconnect would do the same) re-sends them -- at-least-once per subscribed client
+    let before = w.sig.len();
+    w.watch_signals(0.0);
+    w.wait("the un-acked signals were not re-sent", |w| w.sig.len() > before);
+    // now it acks: a fresh watch from the acked seq re-sends nothing
+    let top = w.sig.iter().filter_map(|s| s["seq"].as_f64()).fold(0.0f64, f64::max);
+    w.ack_signals(top);
+    w.turns(3);
+    let n = w.sig.len();
+    w.watch_signals(top);
+    w.turns(3);
+    assert_eq!(w.sig.len(), n, "once acked, the signals are not sent again");
 }

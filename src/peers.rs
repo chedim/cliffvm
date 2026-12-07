@@ -86,6 +86,11 @@ struct Peer {
     waiting: HashMap<String, String>,
     /// the counter that names the seat's writes to this peer
     next_wid: u64,
+    /// the SIGNAL channel (docs/signals.md): the peer subscribed (`signals`), the highest `seq` the seat has pushed, and the
+    /// highest it has acked. The seat holds un-acked signals and re-sends them (one-shot, at-least-once per subscribed client).
+    sig_on: bool,
+    sig_sent: u64,
+    sig_acked: u64,
 }
 
 /// The numbers of a version 1 peer's cell tables: all the owner's. `spins` and `depth` say how the seat reads the peer's table.
@@ -241,7 +246,7 @@ impl Peers {
             };
             let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(v2.is_some()), initiator: true });
             ctl.send(&link.open()).map_err(|e| format!("peers: {name}: {e}"))?;
-            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, table, v2, run2: None, clock0: Instant::now(), sent_now: 0, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1 });
+            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, table, v2, run2: None, clock0: Instant::now(), sent_now: 0, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1, sig_on: false, sig_sent: 0, sig_acked: 0 });
             // the rings and the table exist now: the process the owner declared can attach
             let nm = name.to_string();
             if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&nm); }
@@ -290,6 +295,7 @@ impl Peers {
             if !p.gone && p.run2.is_some() { p.publish_v2(h); }
             else if !p.gone && (!p.subs.is_empty() || p.holds_cells()) { p.publish(h); }
             if !p.gone && p.link.is_open() { p.ask(&self.wanted); if p.run2.is_some() { p.follow_v2(h); } else { p.follow(h); } }
+            if !p.gone && p.link.is_open() { p.push_signals(h); }
             // a turn that took frames and made none says what it has taken (the peer's window and its stalled-reader rule read `ack`)
             if !p.gone && p.run2.is_some() && received && p.sent_now == 0 { if let Ok(f) = p.link.ack_frame() { p.say(&f); } }
         }
@@ -343,10 +349,34 @@ impl Peer {
         self.pending.clear();
         self.run2 = None;
         self.refused = false;
+        self.sig_on = false; self.sig_sent = 0; self.sig_acked = 0;   // the signal channel: the peer re-subscribes with its own `since` after the reconnect
         Ok(())
     }
 
     fn eid(&self) -> Option<String> { self.ns.as_ref().map(|n| format!("Vm:{n}")) }
+
+    /// The SIGNAL channel, owner side (docs/signals.md): push one `signal` per uncovered-getter change the peer has not been sent
+    /// yet, bounded per turn. The seat holds un-acked signals (`sig_acked` is how far the peer confirmed consuming them) and
+    /// re-sends them on the next `signals` (one-shot, at-least-once per subscribed client).
+    fn push_signals(&mut self, h: &Host) {
+        if !self.sig_on || self.gone || !self.link.is_open() { return; }
+        let rows = h.signals(self.sig_sent as i64);
+        if rows.is_empty() { return; }
+        let mut ops = vec![];
+        for r in rows.iter().take(64) {
+            let seq = r["seq"].as_u64().unwrap_or(0);
+            ops.push(Op::Signal {
+                seq: seq as f64,
+                eid: r["eid"].as_str().unwrap_or("").to_string(),
+                cls: r["cls"].as_str().unwrap_or("").to_string(),
+                prop: r["prop"].as_str().unwrap_or("").to_string(),
+                value: r["value"].clone(),
+                by: r["by"].as_str().unwrap_or("").to_string(),
+            });
+            self.sig_sent = seq;
+        }
+        if let Ok(f) = self.link.send(ops) { self.say(&f); }
+    }
 
     fn event(&mut self, h: &Host, ev: Event) {
         if self.refused { return; }
@@ -414,6 +444,11 @@ impl Peer {
                 }
                 if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: Some(h.feed_head() as u64) }]) { self.say(&f); }
             }
+            // the SIGNAL channel (docs/signals.md): the peer subscribes from a seq (0 to start, or its last ack on reconnect). The
+            // seat pushes `signal` ops in `push_signals` and holds un-acked ones (one-shot, at-least-once per subscribed client).
+            Event::Op(Op::Signals { since }) => { self.sig_on = true; self.sig_sent = since as u64; self.sig_acked = since as u64; }
+            // the peer consumed every signal up to `seq`: the seat stops re-sending them
+            Event::Op(Op::Ack { seq }) => { if seq as u64 > self.sig_acked { self.sig_acked = seq as u64; } }
             _ => {}
         }
     }
