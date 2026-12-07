@@ -87,3 +87,12 @@ fn an_engine_provided_name_is_not_an_undefined_getter() {
     f.register_engine_prop("run_result");
     f.set_pack("p", "PACK p 1\nVIRTUAL C\nC.out getter: this.run_result\n").unwrap();
 }
+
+#[test]
+fn under_derivation_a_pack_writing_an_undefined_prop_is_parked() {
+    let mut f = Fields::goalgraph();
+    f.set_derivation(true);
+    let err = f.set_pack("t", "PACK t 1\nVIRTUAL C\nC.x on-setter s:\n  this.y = 7\n").unwrap_err();
+    assert!(err.contains("C.y") || err.contains("y"), "the missing write target is named: {err}");
+    assert!(f.has_pack("t") && !f.pack_active("t"), "parked, not dropped");
+}

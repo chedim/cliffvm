@@ -32,16 +32,39 @@ fn without_derivation_everything_persists() {
 }
 
 #[test]
-fn in_derivation_a_write_without_a_setter_lands_on_the_port() {
+fn in_derivation_a_setter_writing_an_unhomed_prop_is_refused() {
+    // THE WRITE SIDE of the closure rule (docs/field-as-derivation.md): a setter writing `this.y` needs a home (a getter or a
+    // setter for y); with none the pack is parked, not silently landed on a port.
     let mut o = Options::new(None);
     o.effects = false;
     o.derivation = true;
     let h = Host::open(o).unwrap();
-    h.load_pack("t", "PACK t 1\nC.x on-setter s:\n  this.y = 7\nC.z getter: this.z\n").unwrap();
+    let err = h.load_pack("t", "PACK t 1\nC.x on-setter s:\n  this.y = 7\n").unwrap_err();
+    assert!(err.contains("C.y"), "the missing home is named: {err}");
+}
+
+#[test]
+fn in_derivation_a_setters_write_with_a_home_lands() {
+    let mut o = Options::new(None);
+    o.effects = false;
+    o.derivation = true;
+    let h = Host::open(o).unwrap();
+    // y has a home (the fallback getter `this.y`), so the setter may write it
+    h.load_pack("t", "PACK t 1\nC.y getter: this.y\nC.x on-setter s:\n  this.y = 7\n").unwrap();
     h.born("C:1", "C", props(json!({})), "person");
-    h.write("C:1", "x", json!(1), "person");   // x has a setter: it runs and writes y
-    assert_eq!(h.get("C:1", "y"), json!(7), "the setter's write lands");
-    h.write("C:1", "z", json!(9), "person");   // z has no setter: it lands on the port (a real entity), read by the getter
-    h.rebuild();                                // the seat recomputes readers on the next round
-    assert_eq!(h.get("C:1", "z"), json!(9), "a write with no setter lands on the port");
+    h.write("C:1", "x", json!(1), "person");
+    assert_eq!(h.get("C:1", "y"), json!(7), "the setter's write lands (y has a home)");
+}
+
+#[test]
+fn in_derivation_an_outside_write_without_a_setter_lands_on_the_port() {
+    let mut o = Options::new(None);
+    o.effects = false;
+    o.derivation = true;
+    let h = Host::open(o).unwrap();
+    h.load_pack("t", "PACK t 1\nC.z getter: this.z\n").unwrap();   // z is a port the getter reads
+    h.born("C:1", "C", props(json!({})), "person");
+    h.write("C:1", "z", json!(9), "person");   // an outside write (no setter): it lands on the port
+    h.rebuild();
+    assert_eq!(h.get("C:1", "z"), json!(9), "an outside write with no setter lands on the port");
 }

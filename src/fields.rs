@@ -750,6 +750,32 @@ impl Fields {
         out
     }
 
+    /// THE WRITE SIDE of the closure rule (docs/field-as-derivation.md): the `this.<prop>` names a pack's setters WRITE that
+    /// no loaded getter or setter defines (and no VM-provided name or builtin provides). Mirror of `pack_undefined_reads`: a
+    /// setter writing a name with no home is parked (the model defines it). Only class-known writes (`this.<prop>`) are flagged.
+    fn pack_undefined_writes(&self, name: &str, defined: &std::collections::HashSet<(String, String)>) -> Vec<String> {
+        let Some(p) = self.packs.get(name) else { return vec![] };
+        // the names the pack DEFINES: its getters and its setters' trigger props. NOT the props its setters write — else a name
+        // a setter writes would define itself and the check would never fire.
+        let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
+            .chain(p.setters.iter().map(|s| (s.cls.clone(), s.prop.clone())))
+            .collect();
+        let mut out: Vec<String> = vec![];
+        for s in &p.setters {
+            let bodies = std::iter::once(&s.writes).chain(s.els.iter().map(|(_, w)| w));
+            for ws in bodies {
+                for (tgt, prop, _) in ws {
+                    if tgt != "this" || prop.is_empty() { continue; }                                            // only a class-known write (`this.<prop>`)
+                    if !prop.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { continue; }                 // a computed/dynamic name: not a definite property
+                    if crate::vm::vm_provided(prop).is_some() || prop == "parents" || self.engine_props.contains(prop) { continue; }
+                    if !(defined.contains(&(s.cls.clone(), prop.clone())) || own.contains(&(s.cls.clone(), prop.clone()))) { out.push(format!("{}.{}", s.cls, prop)); }
+                }
+            }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
     pub fn pack_dependents(&self, name: &str) -> Vec<String> {
         let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default();
         self.dependents_of_set(&removed, name)
@@ -821,9 +847,12 @@ impl Fields {
         // write) — NOT just already-active packs. This is what lets a pack read a getter defined by a pack that imports it (a mutual
         // dependency through imports); otherwise the closure parks both for ever. A read defined by NO loaded pack at all is still refused.
         let mut defined: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        // THE HOMES (the write side): the names with a PRODUCER — a getter or a setter — NOT a prop a setter merely writes.
+        // A setter writing `this.<prop>` needs a home; else the write has nowhere to belong (docs/field-as-derivation.md).
+        let mut homes: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         for p in self.packs.values() {
-            for g in &p.getters { defined.insert((g.cls.clone(), g.prop.clone())); }
-            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }
+            for g in &p.getters { defined.insert((g.cls.clone(), g.prop.clone())); homes.insert((g.cls.clone(), g.prop.clone())); }
+            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); homes.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }
         }
         loop {
             let mut moved = false;
@@ -839,6 +868,12 @@ impl Fields {
                     let missing = self.pack_undefined_reads(n, &defined);
                     if !missing.is_empty() {
                         self.pack_errors.insert(n.clone(), format!("pack {}: getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", n, missing.join(", ")));
+                        continue;
+                    }
+                    // THE WRITE SIDE: a setter writing `this.<prop>` no loaded getter or setter defines is parked too (mirror of the read side)
+                    let bad = self.pack_undefined_writes(n, &homes);
+                    if !bad.is_empty() {
+                        self.pack_errors.insert(n.clone(), format!("pack {}: setters write names no getter or setter defines ({}): define them (docs/field-as-derivation.md)", n, bad.join(", ")));
                         continue;
                     }
                 }
@@ -881,6 +916,8 @@ impl Fields {
                 if self.derivation && !self.boot_packs.contains(n) {
                     let missing = self.pack_undefined_reads(n, &defined);
                     if !missing.is_empty() { return format!("getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", missing.join(", ")); }
+                    let bad = self.pack_undefined_writes(n, &homes);
+                    if !bad.is_empty() { return format!("setters write names no getter or setter defines ({}): define them (docs/field-as-derivation.md)", bad.join(", ")); }
                 }
                 "its imports form a cycle".into()
             });
