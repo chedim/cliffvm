@@ -554,6 +554,7 @@ impl Fields {
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
+        f.register_boot_pack("goalgraph");   // it is the ENGINE's own built-in pack (translate::GOALGRAPH_CH): the closure does not guard it
         f.compose();
         f
     }

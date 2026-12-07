@@ -96,3 +96,12 @@ fn under_derivation_a_pack_writing_an_undefined_prop_is_parked() {
     assert!(err.contains("C.y") || err.contains("y"), "the missing write target is named: {err}");
     assert!(f.has_pack("t") && !f.pack_active("t"), "parked, not dropped");
 }
+
+#[test]
+fn the_builtin_goalgraph_pack_is_exempt_from_the_write_side_closure() {
+    // translate::GOALGRAPH_CH is built into Fields::goalgraph (the engine's own pack): the closure must not park it
+    let mut f = Fields::goalgraph();
+    f.set_derivation(true);
+    f.set_pack("noop", "PACK noop 1\nVIRTUAL Noop\nNoop.x getter: 1\n").unwrap();   // triggers compose
+    assert!(f.pack_active("goalgraph"), "the built-in goalgraph is a boot pack and stays active under derivation");
+}
