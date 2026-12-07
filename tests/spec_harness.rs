@@ -17,6 +17,19 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 const LAMP: &str = "PACK lamp 1\nLamp.lit getter: this.power == 'on'\nLamp.power on-setter g:\n  WHEN this.power == 'on':\n    this.seen = 'yes'\n";
 
 #[test]
+fn a_getter_reading_another_entitys_prop_set_by_a_setter_is_not_one_round_behind() {
+    // the person's message goes through a SETTER that writes `Chat:main.last_person`; a getter on ANOTHER entity (Vm) reads it. It must not lag one write.
+    let d = tmp("settercross");
+    let p = pack_file(&d, "settercross",
+        "PACK settercross 1\nWriter.go on-setter w:\n  WHEN this.go != None:\n    ('Target:1').x = this.go\nReader.val getter: ${'Target:1'}['x']\n");
+    let s = json!({"name": "settercross", "packs": [p],
+        "given": [{"eid": "Target:1", "class": "Target", "props": {"x": "a"}}, {"eid": "Reader:1", "class": "Reader", "props": {}}, {"eid": "Writer:1", "class": "Writer", "props": {}}],
+        "writes": [{"eid": "Writer:1", "prop": "go", "value": "b"}],
+        "expect": [{"eid": "Target:1", "prop": "x", "equals": "b"}, {"eid": "Reader:1", "prop": "val", "equals": "b"}]});
+    assert_eq!(spec::run(&s), Vec::<String>::new(), "a getter reading a prop a SETTER wrote must reflect it, not lag one round");
+}
+
+#[test]
 fn a_passing_spec_passes() {
     let d = tmp("pass");
     let p = pack_file(&d, "lamp", LAMP);
