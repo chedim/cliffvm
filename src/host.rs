@@ -226,8 +226,6 @@ pub struct Host {
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
     /// THE DERIVATION MODE (docs/field-as-derivation.md): only `Pack` entities persist; everything else is memory-only
     derivation: bool,
-    /// THE SIGNAL FEED's published cursor (docs/field-as-derivation.md): the last `sink_log` seq turned into a `Signal:<seq>` entity
-    sink_published: std::sync::atomic::AtomicI64,
     waiter: Option<crate::store::Waiter>,
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
     refusals: Mutex<std::collections::BTreeMap<String, String>>,
@@ -457,7 +455,7 @@ impl Host {
         fields.set_derivation(o.derivation);   // the boot fact `field_derivation` (docs/field-as-derivation.md)
         for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, sink_published: std::sync::atomic::AtomicI64::new(0), waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -715,7 +713,6 @@ impl Host {
             if self.refuse_unlinked_reads() { had = true; }   // a read of a namespace no link is up to says so
             if !applied && !had { break; }
         }
-        if self.derivation { self.publish_signals(); }   // expose signals as Signal:<seq> entities for the reactor (docs/field-as-derivation.md; derive mode)
     }
 
     fn born_at(&self, ts: f64, eid: &str, cls: &str, props: Map<String, J>, writer: &str) {
@@ -1302,7 +1299,6 @@ impl Host {
     fn store_born(&self, eid: &str, cls: &str, props: &Map<String, J>, stamp: &str, by: Option<&str>) {
         let ts = self.stamp_ts();
         if self.storage_of(cls) == crate::fields::Storage::Virtual { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // RAM only: no row, but it has its `updated`
-        if cls == "Signal" { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // signal notices are memory-only, never stored (docs/field-as-derivation.md)
         if self.derivation && cls != PACK_CLASS { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // derivation: only Packs persist (docs/field-as-derivation.md)
         let _t = self.txn();
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -1331,7 +1327,6 @@ impl Host {
         let known = self.eng().0.docs.get(eid).map(|e| e.cls.clone());
         let ts = self.stamp_ts();
         if self.storage_of(known.as_deref().or(cls).unwrap_or("")) == crate::fields::Storage::Virtual { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // RAM only: no row, but it has its `updated`
-        if known.as_deref().or(cls).unwrap_or("") == "Signal" { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // signal notices are memory-only
         // A GETTER's value is the cache (ephemeral): held in memory, handled as before (not a port value)
         if is_getter_write(stamp) { self.drop_stored_getter(eid, prop); self.eng().0.updated.insert(eid.to_string(), ts); return; }
         if self.derivation && known.as_deref().or(cls).unwrap_or("") != PACK_CLASS {
@@ -1479,26 +1474,6 @@ impl Host {
     pub fn unprovide(&self, eid: &str, prop: &str) {
         let mut g = self.eng();
         g.0.engine_values.remove(&(eid.to_string(), prop.to_string()));
-    }
-    /// Expose the signals as `Signal:<seq>` entities (docs/field-as-derivation.md): the reactor subscribes to `Signal:` and reads
-    /// them off the link — reacting to what the field derived and nothing consumes, instead of the authored change feed. Derived
-    /// (never journalled); under derivation they are memory-only.
-    fn publish_signals(&self) {
-        let rows: Vec<J> = {
-            let g = self.eng();
-            let from = self.sink_published.load(Ordering::Relaxed);
-            g.1.sink_log.iter().filter(|r| r["seq"].as_i64().unwrap_or(0) > from).cloned().collect()
-        };
-        for r in rows {
-            let seq = r["seq"].as_i64().unwrap_or(0);
-            let mut p = Map::new();
-            p.insert("eid".into(), r["eid"].clone());
-            p.insert("cls".into(), r["cls"].clone());
-            p.insert("prop".into(), r["prop"].clone());
-            p.insert("value".into(), r["value"].clone());
-            self.inject_born(self.now(), &format!("Signal:{seq}"), "Signal", p, "host:signal", "host:signal", None);
-            self.sink_published.store(seq, Ordering::Relaxed);
-        }
     }
     /// The cap on the slow drivers' workers (Command, File, Fetch), the boot fact `effect_workers`.
     pub fn set_command_timeout(&self, s: f64) { if let Some(st) = &self.eng().0.store { st.set_command_timeout(s); } }

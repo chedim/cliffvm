@@ -56,19 +56,6 @@ fn a_getter_that_becomes_uncovered_is_signaled() {
 }
 
 #[test]
-fn a_signal_is_published_as_a_signal_entity() {
-    let h = seat_derive();
-    h.load_pack("s", "PACK s 1\nA.x getter: 1\nA.y getter: this.x\n").unwrap();
-    h.born("A:1", "A", props(json!({})), "person");
-    h.rebuild();
-    h.load_pack("s", "PACK s 1\nA.x getter: 2\nA.y getter: this.x\n").unwrap();   // A.x 1->2, so A.y 1->2
-    h.pump();   // publish_signals runs at the end of pump (derive mode)
-    let sigs: Vec<String> = h.snapshot().keys().filter(|k| k.starts_with("Signal:")).cloned().collect();
-    assert!(!sigs.is_empty(), "a Signal entity is born for the uncovered getter");
-    assert!(sigs.iter().any(|e| h.get(e, "prop") == json!("y") && h.get(e, "value") == json!(2)), "the y signal is exposed: {sigs:?}");
-}
-
-#[test]
 fn an_engine_provided_value_reads_as_a_getter() {
     let h = seat_derive();
     h.provide("C:1", "out", json!(42));   // the engine provides C:1.out over a port
