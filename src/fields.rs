@@ -398,6 +398,9 @@ pub struct Fields {
     /// The reactor reads it (via the host) instead of the authored change feed.
     pub sink_log: std::collections::VecDeque<J>,
     sink_seq: u64,
+    /// the CAUSE of the current round: the writer of the write that started it (the round-origin writer). Stamped on each
+    /// signal (docs/signals.md) so a mind ignores the signals its own writes caused (`by == its own label`).
+    round_by: String,
     /// getters that BECAME uncovered at the last compose (they lost their last reader): their current value is to be signaled
     /// (docs/field-as-derivation.md). Flushed by the host after a drain.
     pending_uncovered: Vec<(String, String)>,
@@ -544,7 +547,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -624,7 +627,9 @@ impl Fields {
 
     /// Turn the derivation mode on/off (the host reads the boot fact `field_derivation`).
     pub fn set_derivation(&mut self, d: bool) { self.derivation = d; }
-
+    /// The cause stamped on the signals of the next round (docs/signals.md): the host passes a birth's writer here, which the
+    /// birth round (an `arrive` + a `settle` with no triggering write) would otherwise leave empty.
+    pub fn set_round_by(&mut self, by: &str) { self.round_by = by.to_string(); }
     /// Register an ENGINE-PROVIDED name (a driver/host output exposed over a port): the closure treats a getter's read of it as
     /// defined (docs/field-as-derivation.md, the full rewrite).
     pub fn register_engine_prop(&mut self, name: &str) { self.engine_props.insert(name.to_string()); }
@@ -683,7 +688,7 @@ impl Fields {
             for eid in eids {
                 let v = core.docs.get(&eid).and_then(|d| d.props.get(&prop)).cloned().unwrap_or(J::Null);
                 self.sink_seq += 1;
-                let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": v});
+                let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": v, "by": self.round_by});
                 self.sink_log.push_back(row);
                 if self.sink_log.len() > 4096 { self.sink_log.pop_front(); }
             }
@@ -1826,7 +1831,7 @@ impl Fields {
                 let old = core.docs.get(eid).and_then(|d| d.props.get(prop));
                 if old != Some(&new) {
                     self.sink_seq += 1;
-                    let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": new.clone()});
+                    let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": new.clone(), "by": self.round_by});
                     self.sink_log.push_back(row);
                     if self.sink_log.len() > 4096 { self.sink_log.pop_front(); }
                 }
@@ -2131,6 +2136,9 @@ impl Fields {
     fn run(&mut self, core: &mut Core, host: &dyn Host, mut work: VecDeque<Write>, now: f64, seq: &mut i64) {
         crate::span!("run");
         core.last_now = now;
+        // the round's cause: stamped on each signal (docs/signals.md). A round that starts from a write takes its writer; a
+        // birth (arrive) or a pure settle sets it via `set_round_by` (the host passes the birth's writer).
+        if let Some(w) = work.front() { self.round_by = w.writer.clone(); }
         if self.record_setters { self.rec_round += 1; self.rec_phase = 0; self.cur_depth = 0; self.depth_of.clear(); }
         self.spec.clear(); self.commit_log.clear();   // what was kept ahead belongs to one run
         self.in_run = true;

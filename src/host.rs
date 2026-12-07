@@ -663,6 +663,7 @@ impl Host {
             let mut g = self.eng();
             let (core, f, seq) = &mut *g;
             f.arrive(core, eid.into(), cls.into(), props, ts);
+            f.set_round_by(stamp);   // the birth round's signals carry the birth's writer (docs/signals.md)
             if let Some(b) = by { core.born_by.insert(eid.to_string(), b.to_string()); }
             f.settle(core, &NullHost, ts, seq);
         }

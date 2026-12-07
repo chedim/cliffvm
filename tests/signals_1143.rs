@@ -43,6 +43,31 @@ fn an_uncovered_getter_that_reevaluates_is_a_signal() {
 }
 
 #[test]
+fn a_signal_carries_its_cause_the_round_origin_writer() {
+    let h = seat();
+    h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
+    h.born("A:1", "A", props(json!({"n": 1})), "person");
+    h.rebuild();
+    let since = h.signals(0).iter().map(|s| s["seq"].as_i64().unwrap_or(0)).max().unwrap_or(0);
+    h.write("A:1", "n", json!(2), "link:react");   // a peer's write: the round's cause
+    let last = h.signals(since).into_iter().last().unwrap_or(J::Null);
+    assert_eq!(last["prop"], json!("y"), "the sink reevaluated: {last:?}");
+    assert_eq!(last["by"], json!("link:react"), "the signal names the round-origin writer (so a mind ignores its own causes): {last:?}");
+}
+
+#[test]
+fn a_births_signal_carries_the_births_writer() {
+    let h = seat();
+    h.load_pack("s", "PACK s 1\nBox.d getter: this.v\n").unwrap();
+    h.rebuild();
+    h.born("Box:1", "Box", props(json!({"v": 7})), "link:react");
+    let sig = h.signals(0);
+    let s = sig.iter().find(|s| s["eid"] == json!("Box:1") && s["prop"] == json!("d")).expect("the birth signaled");
+    assert_eq!(s["value"], json!(7));
+    assert_eq!(s["by"], json!("link:react"), "a birth round carries the birth's writer (so a mind ignores its own births): {s:?}");
+}
+
+#[test]
 fn a_getter_that_becomes_uncovered_is_signaled() {
     let h = seat();
     h.load_pack("s1", "PACK s1 1\nA.x getter: 1\nA.y getter: this.x\n").unwrap();
