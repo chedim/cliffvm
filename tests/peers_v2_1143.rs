@@ -161,6 +161,17 @@ fn the_seat_acknowledges_what_it_takes_so_a_peers_window_keeps_moving() {
 }
 
 #[test]
+fn a_peers_last_frame_is_acknowledged_so_an_idle_link_never_stalls() {
+    // The seat takes a peer frame, then both sides go quiet: the seat must STILL acknowledge it (its frame's `ack`, by the link's own `ack_due` rule -- not a `received && sent_now == 0` guess).
+    // A frame left un-acked and never cleared is what trips a peer's `stall_s` (the reactor dropped `overloaded` after a batch) -- here it must clear with no further traffic.
+    let mut w = World::start(Cfg::new());
+    let f = w.link.send(vec![Op::Wr { wid: "w1".into(), id: "membrane::X:1".into(), prop: "v".into(), value: json!(1) }]).unwrap();
+    w.ctl.send(&f).unwrap();
+    w.turns(5);
+    assert_eq!(w.link.outstanding(), 0, "the seat acknowledged every NON-EMPTY frame the peer sent: none is left outstanding on an idle link (the `stall_s` rule reads outstanding, not the empty acks)");
+}
+
+#[test]
 fn entities_born_and_retired_round_after_round_never_meet_a_limit() {
     // far more entities than the old 16-slot table of the same peer could ever hold at once, and each is retired
     let mut w = World::start(Cfg::new());

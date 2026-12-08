@@ -278,12 +278,10 @@ impl Peers {
         for p in self.list.iter_mut() {
             p.supervise(h);
             p.sent_now = 0;
-            let mut received = false;
             loop {
                 match p.ctl.as_mut().map_or(Ok(None), |c| c.recv()) {
                     Ok(None) => break,
                     Ok(Some(frame)) => {
-                        received = true;
                         let (events, reply) = p.link.receive(frame);
                         if let Some(r) = reply { p.say(&r); }
                         for ev in events { p.event(h, ev); }
@@ -296,8 +294,10 @@ impl Peers {
             else if !p.gone && (!p.subs.is_empty() || p.holds_cells()) { p.publish(h); }
             if !p.gone && p.link.is_open() { p.ask(&self.wanted); if p.run2.is_some() { p.follow_v2(h); } else { p.follow(h); } }
             if !p.gone && p.link.is_open() { p.push_signals(h); }
-            // a turn that took frames and made none says what it has taken (the peer's window and its stalled-reader rule read `ack`)
-            if !p.gone && p.run2.is_some() && received && p.sent_now == 0 { if let Ok(f) = p.link.ack_frame() { p.say(&f); } }
+            // a turn that took frames says what it has taken (the peer's window and its stalled-reader rule read `ack`). The LINK's own rule (`ack_due`: a non-empty frame taken beyond what this
+            // side has carried as `ack`), not a `received && sent_now == 0` guess: a frame that arrived in a turn where this side ALSO published (its piggyback already carried an EARLIER ack) must
+            // still be acknowledged, else that last frame sits un-acked -- and once both sides are idle it never clears and trips `stall_s` (the peer drops the link as `overloaded`).
+            if !p.gone && p.run2.is_some() && p.link.ack_due() { if let Ok(f) = p.link.ack_frame() { p.say(&f); } }
         }
     }
 }
