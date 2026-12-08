@@ -66,7 +66,10 @@ impl Table {
     pub fn intern(&mut self, kind: &str, cls: &str, prop: &str, pack: &str) -> Slot {
         let k = kind_code(kind);
         let mut i = (hash(k, cls, prop, pack) as usize) % SLOTS;
+        let mut probes = 0usize;
         loop {
+            if probes >= SLOTS { return Slot(OTHER_SLOT); }
+            probes += 1;
             match &self.slots[i] {
                 Some(e) if e.kind == k && &*e.cls == cls && &*e.prop == prop && &*e.pack == pack => return Slot(i),
                 Some(_) => i = (i + 1) % SLOTS,

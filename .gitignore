@@ -1,1 +1,4 @@
 target/
+.c1ft/cache/
+.idea/
+.worktrees/
