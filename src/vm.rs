@@ -97,6 +97,9 @@ impl LazyCache {
     pub fn clear(&mut self) { self.entries.clear(); self.subs.clear(); }
 }
 pub type MembersMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Vec<String>, Vec<(String, String)>)>>>;
+/// E2 (the read path, `structure(cls)`): a class's definitions and the PACK that owns each -- what a model that may only author packs needs to see the graph's shape and ownership.
+pub struct Facet { pub owner: String, pub getters: Vec<(String, String)>, pub setters: Vec<(String, String, String)> }
+pub type FacetMap = std::sync::Arc<std::sync::RwLock<HashMap<String, Facet>>>;
 pub type MappedMap = std::sync::Arc<std::sync::RwLock<HashMap<String, String>>>;
 
 /// The class names of a `parents` value (`cls:<name>` entries, the name after the last colon): a list, or one entry.
@@ -299,6 +302,7 @@ pub struct Core {
     pub clock: std::sync::atomic::AtomicU64,
     pub storage: StorageMap,
     pub members: MembersMap,
+    pub facets: FacetMap,
     /// the lazy getters (shared with the field) and their parsed expressions: a read of a property the entity does not hold evaluates the one that applies, in the reader's own evaluation
     pub lazy: LazyMap,
     lazy_parsed: std::sync::Mutex<HashMap<String, std::sync::Arc<Result<Node, expr::Err>>>>,
@@ -506,6 +510,19 @@ impl<'a> expr::World for View<'a> {
             ("setters".into(), V::List(setters.into_iter().map(|(p, n)| V::Dict(vec![("prop".into(), V::Str(p)), ("name".into(), V::Str(n))])).collect())),
         ])
     }
+
+    /// E2 (the read path): the graph's SHAPE -- `structure('')` lists every class; `structure('Chat')` gives one class's getters/setters and the PACK that owns each definition.
+    fn structure(&self, cls: &str) -> V {
+        let f = self.core.facets.read().unwrap_or_else(|e| e.into_inner());
+        let one = |c: &str, fa: &Facet| V::Dict(vec![
+            ("class".into(), V::Str(c.to_string())),
+            ("owner".into(), V::Str(fa.owner.clone())),
+            ("getters".into(), V::Dict(fa.getters.iter().map(|(p, pk)| (p.clone(), V::Str(pk.clone()))).collect())),
+            ("setters".into(), V::Dict(fa.setters.iter().map(|(p, n, pk)| (p.clone(), V::Dict(vec![("name".into(), V::Str(n.clone())), ("pack".into(), V::Str(pk.clone()))]))).collect())),
+        ]);
+        if cls.is_empty() { V::Dict(f.iter().map(|(c, fa)| (c.clone(), one(c, fa))).collect()) }
+        else { match f.get(cls) { Some(fa) => one(cls, fa), None => V::Nil(Reason::Ent(format!("no such class: {cls}"))) } }
+    }
 }
 
 /// A view that records what an evaluation read: (eid, field) for every attribute, and (REFS, prop) for every
@@ -567,6 +584,7 @@ impl<'a> expr::World for Traced<'a> {
         self.inner.is_class(eid, cls)
     }
     /// every property of the entity is read: a change of any of them (and a new one, and its classes) makes the getter that asked dirty
+    fn structure(&self, cls: &str) -> V { self.inner.structure(cls) }
     fn meta(&self, eid: &str) -> V {
         // another namespace's entity: its names are what its OWNER says, a read of the reserved id `<ns>::#meta:<id>` (prop `meta`, pending until the owner answers), tracked as any read
         if self.inner.core.is_foreign(eid) && !self.inner.core.docs.contains_key(eid) {
@@ -640,7 +658,7 @@ impl Core {
         Core {
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),

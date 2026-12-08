@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "eval", "changes", "ordered", "by_value", "count_by",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "structure", "eval", "changes", "ordered", "by_value", "count_by",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -939,6 +939,8 @@ pub trait World {
     fn is_class(&self, _eid: &str, _cls: &str) -> bool { false }
     /// `meta(eid)`: the metadata of an entity as a dict of names (class, parents, properties, getters, setters), no values. A null when it is not there or not loaded yet.
     fn meta(&self, _eid: &str) -> V { V::None }
+    /// E2 (the read path): the graph's SHAPE -- a class's getters/setters and the pack that OWNS each definition, so a model that may only author packs can see what is already defined and who owns it. `""` = every class.
+    fn structure(&self, _cls: &str) -> V { V::None }
     /// `eval(entity, text)`: evaluate a block of text with `this` = the entity, in the reader's own evaluation (what it reads is read by the reader). An Error value when it cannot be.
     fn eval_text(&self, _eid: &str, _src: &str) -> V { V::err("eval is not available in this evaluation") }
     /// `changes(since)`: the AUTHORED changes since the round `since` (#1143), `{head, rows: [{seq, eid, prop, new, by}]}`. Authored = outside + setter-origin; a getter recompute and a VIRTUAL entity are not changes.
@@ -1330,6 +1332,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "keys" => { argn(1)?; match &a[0] { V::Dict(d) => Ok(V::List(d.iter().map(|(k, _)| V::Str(k.clone())).collect())), V::None | V::Nil(_) => Ok(V::List(vec![])), _ => Err("keys(d): d is a dict".into()) } }
         "eval" => { argn(2)?; match (&a[0], &a[1]) { (V::Str(id), V::Str(src)) | (V::Ent(id), V::Str(src)) => Ok(w.eval_text(id, src)), (V::None, _) | (V::Nil(_), _) | (_, V::None) | (_, V::Nil(_)) => Ok(V::None), _ => Err("eval(entity, text): an entity (this) and a text (a block: locals, then the value)".into()) } }
         "meta" => { argn(1)?; match &a[0] { V::Str(id) => Ok(w.meta(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("meta(eid): eid is an entity id".into()) } }
+        "structure" => { argn(1)?; match &a[0] { V::Str(c) => Ok(w.structure(c)), V::None | V::Nil(_) => Ok(w.structure("")), _ => Err("structure(cls): cls is a class name ('' for every class)".into()) } }
         "changes" => { argn(1)?; let since = match &a[0] { V::Int(n) => *n, V::Float(f) => *f as i64, _ => 0 }; Ok(w.changes(since)) }
         "words" => { argn(1)?; Ok(V::List(text_of(&a[0])?.split_whitespace().map(|w| V::Str(w.to_string())).collect())) }
         "spans" => {      // the tokenizer (#1143): [{start, end, text}] of a layer, offsets in chars (docs/semtext-and-legs.md)

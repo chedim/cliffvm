@@ -487,6 +487,7 @@ pub struct Fields {
     /// class -> its storage mode, from the active owner packs' VIRTUAL / RESIDENT header lines (`compose`)
     storage: crate::vm::StorageMap,
     members: crate::vm::MembersMap,
+    facets: crate::vm::FacetMap,
     lazy: crate::vm::LazyMap,
     /// the lazy getters as written (their expressions are read by the eager ones that read them: the levels see through them)
     lazy_getters: Vec<Getter>,
@@ -543,6 +544,8 @@ impl Fields {
     /// The class table the engine's core reads too (`Core::storage`): one shared map, written by `compose`.
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
     pub fn members_handle(&self) -> crate::vm::MembersMap { self.members.clone() }
+    /// E2: the class -> definitions+owner map the core reads at `structure(cls)`.
+    pub fn facets_handle(&self) -> crate::vm::FacetMap { self.facets.clone() }
     /// The lazy getters of the loaded packs (the core reads them at a read: `Core::set_lazy`).
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
@@ -550,7 +553,7 @@ impl Fields {
         let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -992,6 +995,18 @@ impl Fields {
             for g in &getters { let e = m.entry(g.cls.clone()).or_default(); if !e.0.contains(&g.prop) { e.0.push(g.prop.clone()); } }
             for s in &setters { m.entry(s.cls.clone()).or_default().1.push((s.prop.clone(), s.name.clone())); }
             *self.members.write().unwrap_or_else(|e| e.into_inner()) = m;
+        }
+        {   // E2 (`structure(cls)`): the same classes with the PACK that OWNS each definition, so a model that may only author packs sees the graph's shape and who owns it
+            let mut fac: HashMap<String, crate::vm::Facet> = HashMap::new();
+            for g in &getters {
+                let e = fac.entry(g.cls.clone()).or_insert_with(|| crate::vm::Facet { owner: self.owner.get(&g.cls).cloned().unwrap_or_default(), getters: vec![], setters: vec![] });
+                if !e.getters.iter().any(|(p, _)| *p == g.prop) { e.getters.push((g.prop.clone(), g.pack.clone())); }
+            }
+            for s in &setters {
+                let e = fac.entry(s.cls.clone()).or_insert_with(|| crate::vm::Facet { owner: self.owner.get(&s.cls).cloned().unwrap_or_default(), getters: vec![], setters: vec![] });
+                e.setters.push((s.prop.clone(), s.name.clone(), s.pack.clone()));
+            }
+            *self.facets.write().unwrap_or_else(|e| e.into_inner()) = fac;
         }
         self.setters = setters;
         // the lazy getters are not the field's to compute: the core evaluates them where they are read (`Core::lazy_value`)
