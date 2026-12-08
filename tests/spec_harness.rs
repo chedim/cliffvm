@@ -30,6 +30,44 @@ fn a_getter_reading_another_entitys_prop_set_by_a_setter_is_not_one_round_behind
 }
 
 #[test]
+fn an_unknown_class_read_covers_only_the_readers_own_class() {
+    // A read whose receiver class is unknown (`${this.nm}['tag']`) must conserve only the reader's OWN class, never every class's getter of that name: the blanket
+    // cover silently swallowed `Vm:<ns>.recall` (the mind's memory) because the page's recall part reads `['recall']` on a dynamically-typed body.
+    use cliffvm::fields::Fields;
+    let mut f = Fields::goalgraph();
+    f.set_pack("cov", "PACK cov 1\nAa.tag getter: 1\nBb.tag getter: 2\nCc.pick getter: ${this.nm}['tag']\n").unwrap();
+    let u = f.uncovered_getters();
+    assert!(u.contains(&("Aa".to_string(), "tag".to_string())), "Aa.tag is read by nobody: {u:?}");
+    assert!(u.contains(&("Bb".to_string(), "tag".to_string())), "a dynamic ['tag'] read in Cc must NOT cover another class's tag: {u:?}");
+}
+
+#[test]
+fn a_getter_reading_the_same_name_is_still_covered() {
+    // the reader's OWN class IS conserved: a `Cc.nm getter: ... Cc.tag`-style read (a bare `['tag']` on Cc) covers Cc.tag.
+    use cliffvm::fields::Fields;
+    let mut f = Fields::goalgraph();
+    f.set_pack("cov", "PACK cov 1\nCc.tag getter: 1\nCc.pick getter: ${this.nm}['tag']\n").unwrap();
+    let u = f.uncovered_getters();
+    assert!(!u.contains(&("Cc".to_string(), "tag".to_string())), "Cc.pick reads Cc.tag, so Cc.tag is covered: {u:?}");
+}
+
+#[test]
+fn a_getter_reads_the_live_cell_not_a_stale_derivation_port() {
+    // DERIVATION mode (docs/field-as-derivation.md) keeps a derived value's copy in the port store (`engine_values`), refreshed by the host AFTER the round. A
+    // getter read DURING the round must read the entity's live cell, not that one-round-stale copy: Memo's reactor saw the PREVIOUS person's message because the
+    // notification getter lagged one write.
+    let d = tmp("portlag");
+    let p = pack_file(&d, "portlag",
+        "PACK portlag 1\nWriter.go on-setter w:\n  WHEN this.go != None:\n    ('Target:1').x = this.go\nReader.val getter: ${'Target:1'}['x']\n");
+    let s = json!({"name": "portlag", "packs": [p],
+        "given": [{"eid": "Target:1", "class": "Target", "props": {"x": "a"}}, {"eid": "Reader:1", "class": "Reader", "props": {}}, {"eid": "Writer:1", "class": "Writer", "props": {}}],
+        "ports": [{"eid": "Target:1", "prop": "x", "value": "a"}],
+        "writes": [{"eid": "Writer:1", "prop": "go", "value": "b"}],
+        "expect": [{"eid": "Target:1", "prop": "x", "equals": "b"}, {"eid": "Reader:1", "prop": "val", "equals": "b"}]});
+    assert_eq!(spec::run(&s), Vec::<String>::new(), "a getter must read the entity's live cell, not the one-round-stale port copy");
+}
+
+#[test]
 fn a_passing_spec_passes() {
     let d = tmp("pass");
     let p = pack_file(&d, "lamp", LAMP);

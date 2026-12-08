@@ -655,7 +655,10 @@ impl Fields {
             for r in rs {
                 match &r.cls {
                     Some(c) => { if !(c == &g.cls && r.name == g.prop) { read.insert((c.clone(), r.name.clone())); } }
-                    None => for gg in &self.getters { if gg.prop == r.name && !(gg.cls == g.cls && gg.prop == g.prop) { read.insert((gg.cls.clone(), gg.prop.clone())); } },
+                    // an unknown-class read (`${some_text}['name']`: the receiver's class is not known) conserves only the READER'S OWN class, never every class's
+                    // getter of that name. The blanket cover silently swallowed `Vm:<ns>.recall` -- the mind's memory: the page's recall part reads `['recall']` on a
+                    // dynamically-typed body, which covered the peer root's recall getter too, so it never signalled and the mind forgot between turns.
+                    None => { if r.name != g.prop { read.insert((g.cls.clone(), r.name.clone())); } }
                 }
             }
         }

@@ -447,17 +447,23 @@ impl<'a> expr::World for View<'a> {
               // the class `Error` overlay: a property listed in the entity's `failed` reads as the Error, whatever it stores (the getter still recomputes under it)
               if let Some(r) = e.failure(attr) { return V::Error(r); }
               if attr == VECTOR_PROP && self.core.is_mapped(&e.cls) { return self.core.vector_value(&e.cls, eid); }
+              // the entity's own cell first: in DERIVATION mode a derived value is ALSO kept in the port store (`engine_values`), but that copy is only refreshed
+              // when the host drains the round, so reading it DURING the round lags the write by one round (the notification getter saw the previous message). The
+              // graph cell is the live value of the round; the port store answers only when the entity holds no cell (a value the host provides: a driver output).
+              if let Some(j) = e.props.get(attr).filter(|j| !j.is_null()) {
+                  let mut v = expr::from_json(j);
+                  if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); }
+                  return v;
+              }
               // an engine-provided port value (a driver/host output): read it in place of a data cell (docs/field-as-derivation.md, the full rewrite)
               if let Some(j) = self.core.engine_values.get(&(eid.to_string(), attr.to_string())) { return expr::from_json(j); }
               if let Some((src, cached)) = self.core.lazy_src_c(eid, attr) {
                   if cached { if let Some((v, _)) = self.core.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(eid.to_string(), attr.to_string())) { return v; } }
                   return self.core.lazy_value(self, eid, attr, &src);
               }
-              match e.props.get(attr) {
-                Some(j) if !j.is_null() => { let mut v = expr::from_json(j); if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); } v }
-                // a getter that computed None (`nulled`) is a plain null; a property the entity never had says `absent`, naming both
-                _ => self.core.why.get(&(eid.to_string(), attr.to_string())).map(|r| V::Nil(r.clone())).unwrap_or_else(|| if self.core.nulled.contains(&(eid.to_string(), attr.to_string())) { V::None } else { V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) }),
-            } },
+              // a getter that computed None (`nulled`) is a plain null; a property the entity never had says `absent`, naming both
+              self.core.why.get(&(eid.to_string(), attr.to_string())).map(|r| V::Nil(r.clone())).unwrap_or_else(|| if self.core.nulled.contains(&(eid.to_string(), attr.to_string())) { V::None } else { V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) })
+            },
         }
     }
     fn refs(&self, eid: &str, prop: &str) -> Vec<String> { self.core.rec_read(REFS, &format!("{}\u{0}{}", prop, eid)); self.core.refs(eid, prop) }
