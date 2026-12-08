@@ -43,6 +43,21 @@ fn an_uncovered_getter_that_reevaluates_is_a_signal() {
 }
 
 #[test]
+fn signals_are_coalesced_by_getter_so_a_replay_never_carries_stale_values() {
+    // An uncovered getter is a LATEST-VALUE notification: however many times it reevaluates, a (re)subscribe from 0 gets ONE signal per getter, the newest value. So a peer that reconnects (a
+    // reactor restart) does not re-see old values -- which re-queued OLD chat messages to the mind ("older messages go to the loop").
+    let h = seat();
+    h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
+    h.born("A:1", "A", props(json!({"n": 1})), "person");
+    h.rebuild();
+    for n in 2..=6 { h.write("A:1", "n", json!(n), "person"); }
+    let sig = h.signals(0);
+    let ys: Vec<&J> = sig.iter().filter(|s| s["eid"] == json!("A:1") && s["prop"] == json!("y")).collect();
+    assert_eq!(ys.len(), 1, "the feed keeps only the NEWEST signal per getter, never the whole history: {sig:?}");
+    assert_eq!(ys[0]["value"], json!(6), "and it is the latest value: {sig:?}");
+}
+
+#[test]
 fn a_signal_carries_its_cause_the_round_origin_writer() {
     let h = seat();
     h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
