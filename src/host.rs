@@ -226,6 +226,9 @@ pub struct Host {
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
     /// THE DERIVATION MODE (docs/field-as-derivation.md): only `Pack` entities persist; everything else is memory-only
     derivation: bool,
+    /// WHERE MODEL PACKS LIVE AS FILES (docs/field-as-derivation.md, "Storage"): `<store dir>/packs`; a `Pack:<name>.text` write mirrors to `<pack_dir>/<name>.c1f` and a boot under
+    /// derivation loads those files (the shipped packs still come from `--root`). None when the store is in memory.
+    pack_dir: Option<std::path::PathBuf>,
     waiter: Option<crate::store::Waiter>,
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
     refusals: Mutex<std::collections::BTreeMap<String, String>>,
@@ -455,7 +458,8 @@ impl Host {
         fields.set_derivation(o.derivation);   // the boot fact `field_derivation` (docs/field-as-derivation.md)
         for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let pack_dir = o.store.as_ref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("packs"));   // the model's packs, as files (mirrored on write, loaded at boot): docs/field-as-derivation.md
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -1009,7 +1013,19 @@ impl Host {
                 }
             }
         }
+        self.mirror_pack(name, &src);
         self.packs_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// Mirror a model-written pack to its file (docs/field-as-derivation.md, "Storage"): `<pack_dir>/<name>.c1f`, or remove it when the text is emptied. Best-effort (a failure is logged, not fatal).
+    fn mirror_pack(&self, name: &str, text: &str) {
+        let Some(dir) = &self.pack_dir else { return };
+        let file = dir.join(format!("{name}.c1f"));
+        if text.trim().is_empty() {
+            let _ = std::fs::remove_file(&file);
+        } else if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, text)) {
+            eprintln!("cliffvm: cannot mirror pack {name} to {}: {e}", file.display());
+        }
     }
 
     /// Mirror every Pack entity's state back as DERIVED writes (`trigger:field:pack`, not journalled: a replay loads the same texts again
@@ -1039,6 +1055,29 @@ impl Host {
             set("good_text", rest["good_text"].clone());
             set("granted_by", rest["granted_by"].clone());      // who wrote the grant, from the engine: never from the pack's own text
         }
+    }
+
+    /// Start-up under DERIVATION (docs/field-as-derivation.md, "Storage"): the model's packs are FILES (`<pack_dir>/*.c1f`). Each is loaded by its file stem, in name order, on top of the
+    /// shipped packs (`--root`). The shipped packs win by load order; a model pack may IMPORT them. -> the names that loaded.
+    pub fn load_pack_dir(&self) -> Vec<String> {
+        let Some(dir) = &self.pack_dir else { return vec![] };
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path())
+            .filter(|p| p.extension().map_or(false, |x| x == "c1f")).collect()).unwrap_or_default();
+        files.sort();
+        let mut names = vec![];
+        for p in files {
+            let Some(name) = p.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                let _ = self.load_pack(&name, &text);
+                // birth the `Pack:<name>` ENTITY too (the door's write path does; the boot path must, or the model cannot see/manage the packs it wrote before the last restart): `refresh_packs`
+                // mirrors `.state`/`.error`/`.good_text` back on the next drain, so `entity_query kind:Pack` lists them.
+                let mut props = Map::new();
+                props.insert("text".into(), json!(text));
+                self.born(&format!("{PACK_PREFIX}{name}"), PACK_CLASS, props, "host:boot");
+                names.push(name);
+            }
+        }
+        names
     }
 
     /// Start-up: every stored `Pack:*` row loads (name order) from its `text`, else from `good_text` (the error stays shown). The rows
