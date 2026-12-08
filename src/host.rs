@@ -1455,10 +1455,20 @@ impl Host {
         self.eng().0.docs.iter().map(|(k, e)| (k.clone(), json!({"cls": e.cls, "props": e.props}))).collect()
     }
     /// THE SIGNAL FEED (docs/field-as-derivation.md): the uncovered getters (the read-graph sinks) that reevaluated, batched, one
-    /// entry per change `{seq, eid, cls, prop, value}`. `since` is a seq: the signals after it (0 = all the kept log, bounded 4096).
-    /// The reactor reads this INSTEAD of the authored change feed: it reacts to what got derived, nothing consumes it.
+    /// entry per getter `{seq, eid, cls, prop, value, by}`. `since` is a seq: the signals after it. COALESCED by `(eid, prop)`: an uncovered
+    /// getter is a LATEST-VALUE notification, not a queue, so the feed carries only the NEWEST value per getter -- a peer that (re)subscribes
+    /// from 0 (a reconnect, a restart) gets ONE signal per getter, never a value that has since moved on and been sent again. Replaying the
+    /// whole log re-queued OLD chat messages on every reactor restart (the "older messages go to the loop" bug).
     pub fn signals(&self, since: i64) -> Vec<J> {
-        self.eng().1.sink_log.iter().filter(|r| r["seq"].as_i64().unwrap_or(0) > since).cloned().collect()
+        let mut latest: std::collections::HashMap<(String, String), J> = std::collections::HashMap::new();
+        for r in self.eng().1.sink_log.iter() {
+            if r["seq"].as_i64().unwrap_or(0) <= since { continue; }
+            let k = (r["eid"].as_str().unwrap_or("").to_string(), r["prop"].as_str().unwrap_or("").to_string());
+            if latest.get(&k).map_or(true, |cur| cur["seq"].as_i64().unwrap_or(0) < r["seq"].as_i64().unwrap_or(0)) { latest.insert(k, r.clone()); }
+        }
+        let mut out: Vec<J> = latest.into_values().collect();
+        out.sort_by_key(|r| r["seq"].as_i64().unwrap_or(0));
+        out
     }
     /// Provide an ENGINE-PROVIDED port value for `(eid, prop)` (docs/field-as-derivation.md, the full rewrite): the value a getter reading
     /// that name returns, in place of an entity data cell. The name joins the engine's vocabulary (the closure treats it as defined).
