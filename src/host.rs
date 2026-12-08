@@ -89,7 +89,31 @@ pub fn class_of_eid(eid: &str) -> String { crate::vm::class_of_eid(eid) }
 
 /// The seat's own namespace for the graph link.
 pub const SEAT_NS: &str = "membrane";
-
+/// THE ENGINE'S OWN VOCABULARY (docs/field-as-derivation.md, the full rewrite): the property names the ENGINE provides for its
+/// driver/host/derived outputs over ports. Registered at open, BEFORE packs load, so a pack whose getters read one is not refused by
+/// the closure. (Driver writes are routed to `engine_values`, not entity data cells.)
+pub const ENGINE_VOCAB: &[&str] = &[
+    "started", "command_timeout_s", "run_result", "run_rc", "running", "stdout", "stderr", "rc", "id", "timeout_s", "finished",
+    "path", "seen", "content", "request_result", "open_result", "head", "v", "word", "sentence", "identifier", "number", "url", "start", "end", "of", "name",
+    // semtext engine (a port): `text` is its INPUT; spans/words/sentences are its OUTPUTS
+    "text", "sentences", "words", "identifiers", "count",
+    // other engine ports: the edit driver, the llm driver, the boot plan / timer, the sql store
+    "state", "base_mtime", "landed", "new", "old", "armed_ts", "cloud_models", "seat_default", "about", "model", "prompt", "reasoning", "system", "counted",
+    // the door / link / http drivers (their inputs/outputs): the request, the http listener, the vm/peer, cron, sql source
+    "method", "headers", "body", "query", "peer", "sub", "authed", "claims", "override", "page_cookie", "page_hold",
+    "listen_rc", "listen_result", "link", "heard", "talk", "page_hidden", "was_hidden", "grants", "late", "mode",
+    "facts", "minds", "seat_project", "seat_stt", "ui_dir", "default_port", "seat_aliases", "seat_blurp", "seat_voice_out", "seat_named", "app_dirs", "build_id",
+    // the launcher's boot facts (link/embed/backend) — engine-provided like every fact
+    "link_hold_s", "link_lease_hidden_s", "link_lease_s", "link_max_frame", "link_max_links", "link_max_subs", "link_max_value", "link_window", "peer_writes", "peers", "embed_model", "seat_backend",
+    // the door's family-interface vocabulary (the router reads every family's getters even when a family pack is not loaded) and the
+    // remaining pack/driver state the shipped packs read
+    "verify_result",
+    "o_decisions", "o_fieldvm", "o_link", "o_models", "o_self", "o_session", "o_settings", "o_state", "o_tools", "o_voice",
+    "r_decisions", "r_fieldvm", "r_link", "r_models", "r_self", "r_session", "r_settings", "r_state", "r_tools", "r_voice",
+    "m_decisions", "m_fieldvm", "m_link", "m_models", "m_self", "m_session", "m_settings", "m_state", "m_tools", "m_voice",
+    "mentioned_in", "ask_job", "ask_rr", "assoc_source", "mentions", "skey", "ent_weight", "entity_votes", "ml_weight", "movelog_votes", "recall_on", "related_n", "armed", "layer",
+    "chat", "header_dial", "ns", "file",
+];
 /// How many lazy rows the warm boot loads in the background by default (the boot fact `warm_rows`; a threshold, flagged for the operator).
 pub const DEFAULT_WARM_ROWS: usize = 1000;
 /// One slice of the warm boot loads at most this many rows and stops after this long (flagged for the operator: the loop must answer the door between slices).
@@ -170,10 +194,13 @@ pub struct Options {
     /// the barest seat: the door verifies nothing (operator decision); `bind` is the address a listen binds (default 127.0.0.1)
     pub plain: bool,
     pub bind: Option<String>,
+    /// THE DERIVATION MODE (docs/field-as-derivation.md): only `Pack` entities persist; every other entity lives in memory and is
+    /// re-derived from packs + real objects. Off by default while the packs and sources migrate; the boot fact `field_derivation` turns it on.
+    pub derivation: bool,
 }
 
 impl Options {
-    pub fn new(store: Option<String>) -> Options { Options { store, effects: true, clock: Box::new(system_now), plain: false, bind: None } }
+    pub fn new(store: Option<String>) -> Options { Options { store, effects: true, clock: Box::new(system_now), plain: false, bind: None, derivation: false } }
 }
 
 /// What `load_app` loaded: the pack names in load order, and the messages for what could not load.
@@ -197,6 +224,8 @@ pub struct Host {
     /// the writes for the peers' drivers (a page's stay on its link's row for now)
     peer_out: Mutex<Vec<(String, String, J, String)>>,
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
+    /// THE DERIVATION MODE (docs/field-as-derivation.md): only `Pack` entities persist; everything else is memory-only
+    derivation: bool,
     waiter: Option<crate::store::Waiter>,
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
     refusals: Mutex<std::collections::BTreeMap<String, String>>,
@@ -423,8 +452,10 @@ impl Host {
         fields.inbound_by_host = true;
         fields.recall = true;   // the guard of `recall:dials`: a write that fails its guard is put back (fields.rs `recall_on`)
         fields.calls_refused = true;
+        fields.set_derivation(o.derivation);   // the boot fact `field_derivation` (docs/field-as-derivation.md)
+        for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -479,6 +510,7 @@ impl Host {
         let mut l = Loaded { names: vec![], msgs: vec![] };
         for (name, text) in crate::apps::in_dependency_order(packs) {
             if trusted { self.eng().1.note_grant(&name, true, "host"); }
+            self.eng().1.register_boot_pack(&name);   // the ENGINE's own pack (a dist file): the closure does not guard it (docs/field-as-derivation.md)
             if let Err(e) = self.load_pack(&name, &text) {
                 if !(e.contains("isn't loaded") || e.contains("isn't active")) { l.msgs.push(e); }
             }
@@ -631,6 +663,7 @@ impl Host {
             let mut g = self.eng();
             let (core, f, seq) = &mut *g;
             f.arrive(core, eid.into(), cls.into(), props, ts);
+            f.set_round_by(stamp);   // the birth round's signals carry the birth's writer (docs/signals.md)
             if let Some(b) = by { core.born_by.insert(eid.to_string(), b.to_string()); }
             f.settle(core, &NullHost, ts, seq);
         }
@@ -856,6 +889,8 @@ impl Host {
         let reactions = self.pack_reactions(reactions, &packs_written, &packs_retired);
         let any = any || !reactions.is_empty();
         for (req, list) in reactions { self.inject_write(ts, &req, "reactions", list, "reactions", &stamp_writer("reactions")); }
+        // SIGNAL: a getter that BECAME uncovered (lost its last reader) at this drain's pack changes — its current value is now unhandled
+        { let mut g = self.eng(); let (core, f, _) = &mut *g; f.flush_uncovered_signals(core); }
         if self.packs_dirty.swap(false, Ordering::SeqCst) { self.refresh_packs(); self.load_new_residents(); return true; }
         any
     }
@@ -951,14 +986,27 @@ impl Host {
         let (core, f, seq) = &mut *g;
         let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
         if src.trim().is_empty() {
-            f.remove_pack_clean(core, &NullHost, name, self.now(), seq);        // its getters' values are cleared too
-            refusals.remove(name);
+            // the REMOVE side of the closure rule (docs/field-as-derivation.md): a definition other getters read may not be
+            // unloaded on its own — refuse and report the transitive dependents; the engine never cascades.
+            let deps = f.pack_dependents(name);
+            if deps.is_empty() {
+                f.remove_pack_clean(core, &NullHost, name, self.now(), seq);        // its getters' values are cleared too
+                refusals.remove(name);
+            } else {
+                refusals.insert(name.to_string(), format!("pack {name}: cannot unload: getters still read what it defines ({})", deps.join(", ")));
+            }
         } else {
-            match f.set_pack_clean(core, &NullHost, name, src, self.now(), seq) {
-                Ok(()) => { refusals.remove(name); }
-                // a NEW pack waiting for an import stays in the engine and its reason is the engine's (it clears when the import arrives)
-                Err(_) if f.pack_errors.contains_key(name) => { refusals.remove(name); }
-                Err(e) => { refusals.insert(name.to_string(), e); }
+            // the RELOAD's remove side (docs/field-as-derivation.md): a text that DROPS a getter other getters read is refused
+            let deps = f.reload_dependents(name, src);
+            if !deps.is_empty() {
+                refusals.insert(name.to_string(), format!("pack {name}: cannot reload: getters still read what the new text drops ({})", deps.join(", ")));
+            } else {
+                match f.set_pack_clean(core, &NullHost, name, src, self.now(), seq) {
+                    Ok(()) => { refusals.remove(name); }
+                    // a NEW pack waiting for an import stays in the engine and its reason is the engine's (it clears when the import arrives)
+                    Err(_) if f.pack_errors.contains_key(name) => { refusals.remove(name); }
+                    Err(e) => { refusals.insert(name.to_string(), e); }
+                }
             }
         }
         self.packs_dirty.store(true, Ordering::SeqCst);
@@ -1252,6 +1300,7 @@ impl Host {
     fn store_born(&self, eid: &str, cls: &str, props: &Map<String, J>, stamp: &str, by: Option<&str>) {
         let ts = self.stamp_ts();
         if self.storage_of(cls) == crate::fields::Storage::Virtual { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // RAM only: no row, but it has its `updated`
+        if self.derivation && cls != PACK_CLASS { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // derivation: only Packs persist (docs/field-as-derivation.md)
         let _t = self.txn();
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         self.load(&db, eid);
@@ -1279,9 +1328,16 @@ impl Host {
         let known = self.eng().0.docs.get(eid).map(|e| e.cls.clone());
         let ts = self.stamp_ts();
         if self.storage_of(known.as_deref().or(cls).unwrap_or("")) == crate::fields::Storage::Virtual { self.eng().0.updated.insert(eid.to_string(), ts); return; }   // RAM only: no row, but it has its `updated`
-        // A GETTER's value is ephemeral (operator 2026-11-24): the engine holds it in memory, the row never does (a restore computes it again, `restore_props`). A row an older seat
-        // stored with one has it dropped here, the next time the row is written.
+        // A GETTER's value is the cache (ephemeral): held in memory, handled as before (not a port value)
         if is_getter_write(stamp) { self.drop_stored_getter(eid, prop); self.eng().0.updated.insert(eid.to_string(), ts); return; }
+        if self.derivation && known.as_deref().or(cls).unwrap_or("") != PACK_CLASS {
+            // derivation: a non-Pack OUTSIDE/derived value does not persist — it goes to the PORT store (the entity holds no graph cell)
+            let mut g = self.eng();
+            let (core, f, _) = &mut *g;
+            core.engine_values.insert((eid.to_string(), prop.to_string()), new.clone());
+            f.register_engine_prop(prop);
+            return;
+        }
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         self.load(&db, eid);
         let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1374,12 +1430,17 @@ impl Host {
     pub fn get(&self, eid: &str, prop: &str) -> J {
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
         if let Some(v) = self.eng().0.docs.get(eid).and_then(|e| e.props.get(prop).cloned()) { return v; }
+        if let Some(v) = self.eng().0.engine_values.get(&(eid.to_string(), prop.to_string())).cloned() { return v; }   // an engine-provided port value (docs/field-as-derivation.md)
         self.eng().0.lazy_get(eid, prop).unwrap_or(J::Null)   // a lazy getter is not held: it is evaluated by the read
     }
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
     pub fn entity_props(&self, eid: &str) -> Option<Map<String, J>> {
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
-        self.eng().0.docs.get(eid).map(|e| e.props.clone())
+        let g = self.eng();
+        let mut p = g.0.docs.get(eid).map(|e| e.props.clone());
+        // the engine-provided PORT values of this entity are its cells too (docs/field-as-derivation.md): the LINK publishes them, so a peer sees them
+        for ((e, k), v) in g.0.engine_values.iter() { if e == eid { p.get_or_insert_with(Map::new).insert(k.clone(), v.clone()); } }
+        p
     }
     /// Whether an entity exists: loaded, or stored and not loaded yet.
     pub fn exists(&self, eid: &str) -> bool { let e = self.eng(); e.0.docs.contains_key(eid) || e.0.unloaded.contains_key(eid) }
@@ -1392,6 +1453,28 @@ impl Host {
     /// The engine's mirror: eid -> {cls, props}.
     pub fn snapshot(&self) -> std::collections::BTreeMap<String, J> {
         self.eng().0.docs.iter().map(|(k, e)| (k.clone(), json!({"cls": e.cls, "props": e.props}))).collect()
+    }
+    /// THE SIGNAL FEED (docs/field-as-derivation.md): the uncovered getters (the read-graph sinks) that reevaluated, batched, one
+    /// entry per change `{seq, eid, cls, prop, value}`. `since` is a seq: the signals after it (0 = all the kept log, bounded 4096).
+    /// The reactor reads this INSTEAD of the authored change feed: it reacts to what got derived, nothing consumes it.
+    pub fn signals(&self, since: i64) -> Vec<J> {
+        self.eng().1.sink_log.iter().filter(|r| r["seq"].as_i64().unwrap_or(0) > since).cloned().collect()
+    }
+    /// Provide an ENGINE-PROVIDED port value for `(eid, prop)` (docs/field-as-derivation.md, the full rewrite): the value a getter reading
+    /// that name returns, in place of an entity data cell. The name joins the engine's vocabulary (the closure treats it as defined).
+    /// Drivers and the host call this instead of writing a data property under derive mode.
+    pub fn provide(&self, eid: &str, prop: &str, value: J) {
+        let mut g = self.eng();
+        let (core, f, _) = &mut *g;
+        core.engine_values.insert((eid.to_string(), prop.to_string()), value);
+        f.register_engine_prop(prop);
+    }
+    /// Whether the DERIVATION MODE is on (docs/field-as-derivation.md, the full rewrite).
+    pub fn derivation(&self) -> bool { self.derivation }
+    /// Drop an engine-provided port value (its driver's output is gone).
+    pub fn unprovide(&self, eid: &str, prop: &str) {
+        let mut g = self.eng();
+        g.0.engine_values.remove(&(eid.to_string(), prop.to_string()));
     }
     /// The cap on the slow drivers' workers (Command, File, Fetch), the boot fact `effect_workers`.
     pub fn set_command_timeout(&self, s: f64) { if let Some(st) = &self.eng().0.store { st.set_command_timeout(s); } }
@@ -1414,7 +1497,6 @@ pub fn boot_started(h: &Host, facts: &Map<String, J>, announce: bool) {
     h.write("Boot:seat", "facts", J::Object(whole), BOOT_WRITER);
     if announce { h.write("Boot:seat", "started", json!(h.now()), BOOT_WRITER); }
 }
-
 /// THE ENVIRONMENT (#1143, operator 2026-11-14: "Environment node that holds envvars as its properties"): at the start the host writes ONE entity, `Environment:host`, whose PROPERTIES ARE the
 /// environment variables (property name = variable name; a variable that is not set is absent). A STORED entity (class `Environment`, RESIDENT, declared by the pack `environment`), written by a
 /// JOURNALLED outside write (`host:environment`), so a replay shows the value the boot saw. THE SECRET RULE: only the names of `ENV_DEFAULT_ALLOW` (plus the launch fact `env_allow`) carry their
