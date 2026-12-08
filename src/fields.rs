@@ -387,6 +387,29 @@ pub struct Fields {
     pub recall: bool,
     /// row 5: written calls (adapters.rs) are on; the calls they asked the host to run
     pub adapters: bool,
+    /// THE DERIVATION MODE (docs/field-as-derivation.md): the field is a pure cache — every property is a getter and a class's
+    /// vocabulary IS its declared getters. A getter that reads a name no getter defines is refused (the add side of the closure).
+    /// Set by the host from the boot fact `field_derivation`; off until the packs migrate.
+    pub derivation: bool,
+    /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the read-graph sinks (no getter, no setter reads them), recomputed at
+    /// each `compose`. An uncovered getter that recomputes to a new value is a SIGNAL for the reactive loop.
+    uncovered: std::collections::HashSet<(String, String)>,
+    /// THE SIGNAL LOG: the uncovered getters that reevaluated, batched as `{seq, eid, cls, prop, value}` (bounded, like the journal).
+    /// The reactor reads it (via the host) instead of the authored change feed.
+    pub sink_log: std::collections::VecDeque<J>,
+    sink_seq: u64,
+    /// the CAUSE of the current round: the writer of the write that started it (the round-origin writer). Stamped on each
+    /// signal (docs/signals.md) so a mind ignores the signals its own writes caused (`by == its own label`).
+    round_by: String,
+    /// getters that BECAME uncovered at the last compose (they lost their last reader): their current value is to be signaled
+    /// (docs/field-as-derivation.md). Flushed by the host after a drain.
+    pending_uncovered: Vec<(String, String)>,
+    /// THE ENGINE-PROVIDED VOCABULARY (docs/field-as-derivation.md, the full rewrite): the property names the ENGINE provides (driver
+    /// and host outputs, over ports). The closure treats a getter's read of one as defined — the engine is its home, not a pack getter.
+    pub engine_props: std::collections::HashSet<String>,
+    /// Packs loaded from the dist FILES at boot (the engine's own program): the closure does NOT guard them — it guards what the MODEL
+    /// authors at runtime (docs/field-as-derivation.md). The closure keeps the MODEL's authored graph honest, not the shipped engine.
+    pub boot_packs: std::collections::HashSet<String>,
     pub method_calls: Vec<J>,
     /// row 6: self's learned triggers (learn.rs) are on
     pub learn: Option<crate::learn::Learner>,
@@ -524,13 +547,14 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
+        f.register_boot_pack("goalgraph");   // it is the ENGINE's own built-in pack (translate::GOALGRAPH_CH): the closure does not guard it
         f.compose();
         f
     }
@@ -602,6 +626,203 @@ impl Fields {
         self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default()
     }
 
+    /// Turn the derivation mode on/off (the host reads the boot fact `field_derivation`).
+    pub fn set_derivation(&mut self, d: bool) { self.derivation = d; }
+    /// The cause stamped on the signals of the next round (docs/signals.md): the host passes a birth's writer here, which the
+    /// birth round (an `arrive` + a `settle` with no triggering write) would otherwise leave empty.
+    pub fn set_round_by(&mut self, by: &str) { self.round_by = by.to_string(); }
+    /// Register an ENGINE-PROVIDED name (a driver/host output exposed over a port): the closure treats a getter's read of it as
+    /// defined (docs/field-as-derivation.md, the full rewrite).
+    pub fn register_engine_prop(&mut self, name: &str) { self.engine_props.insert(name.to_string()); }
+
+    /// Mark a pack as the ENGINE's own (loaded from the dist files at boot): the closure does not guard it (docs/field-as-derivation.md).
+    pub fn register_boot_pack(&mut self, name: &str) { self.boot_packs.insert(name.to_string()); }
+
+    /// Whether a setter targets `(class, prop)`: a write to it has a home (the setter). The WRITE side of the closure rule
+    /// (docs/field-as-derivation.md): under derivation a write with no setter is refused.
+    pub fn has_setter(&self, cls: &str, prop: &str) -> bool { self.setters.iter().any(|s| s.cls == cls && s.prop == prop) }
+
+    /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the declared getters NO other getter and NO setter reads — the
+    /// SINKS of the read graph. The reactive loop reacts to THESE (an unconsumed derivation) instead of the raw change feed.
+    /// A getter read by anything that routes the data elsewhere is covered; a getter that reads itself (its fallback arm) does
+    /// not cover itself. `(Class, prop)`, sorted.
+    pub fn uncovered_getters(&self) -> Vec<(String, String)> {
+        let triples: Vec<(&str, &str, &str)> = self.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut read: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for (i, g) in self.getters.iter().enumerate() {
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+            for r in rs {
+                match &r.cls {
+                    Some(c) => { if !(c == &g.cls && r.name == g.prop) { read.insert((c.clone(), r.name.clone())); } }
+                    // an unknown-class read (`${some_text}['name']`: the receiver's class is not known) conserves only the READER'S OWN class, never every class's
+                    // getter of that name. The blanket cover silently swallowed `Vm:<ns>.recall` -- the mind's memory: the page's recall part reads `['recall']` on a
+                    // dynamically-typed body, which covered the peer root's recall getter too, so it never signalled and the mind forgot between turns.
+                    None => { if r.name != g.prop { read.insert((g.cls.clone(), r.name.clone())); } }
+                }
+            }
+        }
+        // a setter body reading a getter covers it too (it routes the value elsewhere)
+        for s in &self.setters {
+            let mut exprs: Vec<&str> = vec![s.when.as_str()];
+            for (_, _, v) in &s.writes { exprs.push(v.as_str()); }
+            for (cond, ws) in &s.els { exprs.push(cond.as_str()); for (_, _, v) in ws { exprs.push(v.as_str()); } }
+            for g in &self.getters { if exprs.iter().any(|e| reads_this(e, &g.prop)) { read.insert((g.cls.clone(), g.prop.clone())); } }
+        }
+        let mut out: Vec<(String, String)> = self.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).filter(|k| !read.contains(k)).collect();
+        out.sort(); out.dedup();
+        out
+    }
+
+    /// Recompute the uncovered set from the current getters/setters; remember the ones that BECAME uncovered (they lost their last
+    /// reader: their current value is now unhandled and is to be signaled, docs/field-as-derivation.md).
+    fn refresh_uncovered(&mut self) {
+        let old = std::mem::take(&mut self.uncovered);
+        let new: std::collections::HashSet<(String, String)> = self.uncovered_getters().into_iter().collect();
+        for k in new.difference(&old) { self.pending_uncovered.push(k.clone()); }
+        self.uncovered = new;
+    }
+
+    /// Emit a signal for each getter that BECAME uncovered (its current value is now unhandled). Called by the host after a drain.
+    pub fn flush_uncovered_signals(&mut self, core: &Core) {
+        let pend = std::mem::take(&mut self.pending_uncovered);
+        for (cls, prop) in pend {
+            let mut eids: Vec<String> = core.docs.iter().filter(|(_, e)| e.cls == cls).map(|(k, _)| k.clone()).collect();
+            eids.sort();
+            for eid in eids {
+                let v = core.docs.get(&eid).and_then(|d| d.props.get(&prop)).cloned().unwrap_or(J::Null);
+                self.sink_seq += 1;
+                let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": v, "by": self.round_by});
+                self.sink_log.push_back(row);
+                if self.sink_log.len() > 4096 { self.sink_log.pop_front(); }
+            }
+        }
+    }
+
+    /// THE ADD side of the closure rule (docs/field-as-derivation.md): the names a pack's getters read that NO loaded getter
+    /// defines (and no VM-provided name or builtin provides). Under derivation the vocabulary IS the declared getters, so any
+    /// such read is a getter the model meant to define — the caller refuses the pack and reports these (the model defines them
+    /// and reloads: the park-and-retry of the add side). `Class.name` for a class-known read, the bare name otherwise.
+    pub fn undefined_reads(&self, name: &str) -> Vec<String> {
+        let Some(p) = self.packs.get(name) else { return vec![] };
+        let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut out: Vec<String> = vec![];
+        for (i, g) in p.getters.iter().enumerate() {
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_default();   // an unparseable getter has no trustworthy reads: skip it (a word-scan of its text over-reads, e.g. SQL)
+            for r in rs {
+                if r.name.is_empty() || !r.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata, an engine-provided port value, or not a property name (a SQL/dict string)
+                let defined = match &r.cls {
+                    Some(c) => self.getters.iter().any(|gg| gg.cls == *c && gg.prop == r.name),
+                    None => self.getters.iter().any(|gg| gg.prop == r.name),
+                };
+                if !defined { out.push(if let Some(c) = &r.cls { format!("{c}.{}", r.name) } else { r.name.clone() }); }
+            }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
+    /// The active getters (in OTHER packs) that read — directly or through a chain — a getter `name` defines: the reverse of the
+    /// read graph (`infer::getter_reads`), taken to its transitive closure. The REMOVE side of the closure rule
+    /// (docs/field-as-derivation.md): a definition other getters read may not be unloaded on its own — the caller REFUSES and
+    /// reports these; the engine never cascades. Returns `Class.prop` names, sorted, the removed pack's own getters excluded.
+    /// THE ADD side, for `compose` (docs/field-as-derivation.md): the names a pack's getters read that no getter in `defined`
+    /// (the getters of the packs active so far) and no getter of the pack ITSELF defines, excluding VM-provided names. The pack
+    /// stays inactive (parked) until the missing getters arrive — then compose activates it (auto-run), no reload needed.
+    fn pack_undefined_reads(&self, name: &str, defined: &std::collections::HashSet<(String, String)>) -> Vec<String> {
+        let Some(p) = self.packs.get(name) else { return vec![] };
+        let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
+            .chain(p.setters.iter().map(|s| (s.cls.clone(), s.prop.clone())))
+            .chain(p.setters.iter().flat_map(|s| s.writes.iter().filter(|(_, pr, _)| !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_')).map(move |(_, pr, _)| (s.cls.clone(), pr.clone()))).collect::<Vec<_>>())
+            .collect();
+        let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut out: Vec<String> = vec![];
+        for (i, g) in p.getters.iter().enumerate() {
+            let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_default();   // an unparseable getter has no trustworthy reads: skip it (a word-scan of its text over-reads, e.g. SQL)
+            for r in rs {
+                if r.name.is_empty() || !r.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || crate::vm::vm_provided(&r.name).is_some() || r.name == "parents" || self.engine_props.contains(&r.name) { continue; }   // metadata, an engine-provided port value, or not a property name (a SQL/dict string)
+                let ok = match &r.cls {
+                    Some(c) => defined.contains(&(c.clone(), r.name.clone())) || own.contains(&(c.clone(), r.name.clone())),
+                    None => true,   // a class-unknown read (a dict key, a dynamic access): not a definite getter reference — the closure flags only class-known reads
+                };
+                if !ok { out.push(if let Some(c) = &r.cls { format!("{c}.{}", r.name) } else { r.name.clone() }); }
+            }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
+    /// THE WRITE SIDE of the closure rule (docs/field-as-derivation.md): the `this.<prop>` names a pack's setters WRITE that
+    /// no loaded getter or setter defines (and no VM-provided name or builtin provides). Mirror of `pack_undefined_reads`: a
+    /// setter writing a name with no home is parked (the model defines it). Only class-known writes (`this.<prop>`) are flagged.
+    fn pack_undefined_writes(&self, name: &str, defined: &std::collections::HashSet<(String, String)>) -> Vec<String> {
+        let Some(p) = self.packs.get(name) else { return vec![] };
+        // the names the pack DEFINES: its getters and its setters' trigger props. NOT the props its setters write — else a name
+        // a setter writes would define itself and the check would never fire.
+        let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
+            .chain(p.setters.iter().map(|s| (s.cls.clone(), s.prop.clone())))
+            .collect();
+        let mut out: Vec<String> = vec![];
+        for s in &p.setters {
+            let bodies = std::iter::once(&s.writes).chain(s.els.iter().map(|(_, w)| w));
+            for ws in bodies {
+                for (tgt, prop, _) in ws {
+                    if tgt != "this" || prop.is_empty() { continue; }                                            // only a class-known write (`this.<prop>`)
+                    if !prop.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { continue; }                 // a computed/dynamic name: not a definite property
+                    if crate::vm::vm_provided(prop).is_some() || prop == "parents" || self.engine_props.contains(prop) { continue; }
+                    if !(defined.contains(&(s.cls.clone(), prop.clone())) || own.contains(&(s.cls.clone(), prop.clone()))) { out.push(format!("{}.{}", s.cls, prop)); }
+                }
+            }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
+    pub fn pack_dependents(&self, name: &str) -> Vec<String> {
+        let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default();
+        self.dependents_of_set(&removed, name)
+    }
+
+    /// The getters that read a definition a RELOAD of `name` would DROP (an old getter the new text lacks): the replacement's
+    /// remove side. The caller refuses the reload and reports these. Empty for a text that does not parse (set_pack refuses it anyway).
+    pub fn reload_dependents(&self, name: &str, new_src: &str) -> Vec<String> {
+        let new_getters: std::collections::HashSet<(String, String)> = match crate::syntax::parse_full(new_src) {
+            Ok(p) => p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect(),
+            Err(_) => return vec![],
+        };
+        let removed: Vec<(String, String)> = self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).filter(|k| !new_getters.contains(k)).collect()).unwrap_or_default();
+        self.dependents_of_set(&removed, name)
+    }
+
+    /// The active getters (in OTHER packs) that read — directly or through a chain — any definition in `removed`, to its transitive
+    /// closure. The reverse of the read graph (`infer::getter_reads`). `Class.prop` names, sorted.
+    fn dependents_of_set(&self, removed: &[(String, String)], name: &str) -> Vec<String> {
+        if removed.is_empty() { return vec![]; }
+        let others: Vec<&Getter> = self.getters.iter().filter(|g| g.pack != name).collect();
+        let triples: Vec<(&str, &str, &str)> = others.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        let mut broken: std::collections::HashSet<(String, String)> = removed.iter().cloned().collect();
+        let mut out: Vec<String> = vec![];
+        loop {
+            let mut grew = false;
+            for (i, g) in others.iter().enumerate() {
+                let key = (g.cls.clone(), g.prop.clone());
+                if broken.contains(&key) { continue; }
+                let rs = reads.get(i).and_then(|r| r.clone()).unwrap_or_else(|| text_reads(&g.expr));
+                let hits = rs.iter().any(|r| match &r.cls {
+                    Some(c) => broken.contains(&(c.clone(), r.name.clone())),   // `this.a` / `x.a` with the class known
+                    None => broken.iter().any(|(_, p)| *p == r.name),           // a class-unknown read: conservative (any class)
+                });
+                if hits { broken.insert(key); out.push(format!("{}.{}", g.cls, g.prop)); grew = true; }
+            }
+            if !grew { break; }
+        }
+        out.sort(); out.dedup();
+        out
+    }
+
     fn clear_gone(&mut self, core: &mut Core, host: &dyn Host, gone: Vec<(String, String)>, now: f64, seq: &mut i64) {
         let mut work = VecDeque::new();
         let keys: std::collections::HashSet<String> = gone.iter().map(|(_, p)| p.clone()).collect();
@@ -626,6 +847,17 @@ impl Fields {
         let mut active: Vec<String> = vec![];
         let mut done: HashSet<String> = HashSet::new();
         let names: Vec<String> = self.load_order.iter().filter(|n| self.packs.contains_key(*n)).cloned().collect();
+        // THE VOCABULARY (docs/field-as-derivation.md): every getter and setter a LOADED pack declares (its props, the props its setters
+        // write) — NOT just already-active packs. This is what lets a pack read a getter defined by a pack that imports it (a mutual
+        // dependency through imports); otherwise the closure parks both for ever. A read defined by NO loaded pack at all is still refused.
+        let mut defined: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        // THE HOMES (the write side): the names with a PRODUCER — a getter or a setter — NOT a prop a setter merely writes.
+        // A setter writing `this.<prop>` needs a home; else the write has nowhere to belong (docs/field-as-derivation.md).
+        let mut homes: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for p in self.packs.values() {
+            for g in &p.getters { defined.insert((g.cls.clone(), g.prop.clone())); homes.insert((g.cls.clone(), g.prop.clone())); }
+            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); homes.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }
+        }
         loop {
             let mut moved = false;
             for n in &names {
@@ -633,7 +865,24 @@ impl Fields {
                 let p = &self.packs[n];
                 let ready = p.imports.iter().all(|(i, maj)| active.contains(i) && self.packs.get(i).map(|q| q.major()) == Some(*maj));
                 if !ready { continue; }
+                // THE ADD side of the closure rule under derivation (docs/field-as-derivation.md): a pack whose getters read a name
+                // no ACTIVE getter defines is PARKED (not active, its reason kept) and re-tried each pass — it auto-activates when
+                // another pack defines the missing getters. No reload, no rollback.
+                if self.derivation && !self.boot_packs.contains(n) {
+                    let missing = self.pack_undefined_reads(n, &defined);
+                    if !missing.is_empty() {
+                        self.pack_errors.insert(n.clone(), format!("pack {}: getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", n, missing.join(", ")));
+                        continue;
+                    }
+                    // THE WRITE SIDE: a setter writing `this.<prop>` no loaded getter or setter defines is parked too (mirror of the read side)
+                    let bad = self.pack_undefined_writes(n, &homes);
+                    if !bad.is_empty() {
+                        self.pack_errors.insert(n.clone(), format!("pack {}: setters write names no getter or setter defines ({}): define them (docs/field-as-derivation.md)", n, bad.join(", ")));
+                        continue;
+                    }
+                }
                 done.insert(n.clone());
+                self.pack_errors.remove(n);   // it was parked in an earlier pass (a missing import or an undefined read): it activates now, so the reason goes
                 moved = true;
                 // RULE A: a class is defined by its owner; a declaration on it needs `IMPORT <owner>`, UNLESS the declaration overrides what a pack
                 // this one imports (DIRECTLY) defines: a getter by class+property, a setter by class+property+name (docs/c1f-layers.md)
@@ -667,7 +916,15 @@ impl Fields {
                 Some(q) if q.major() != *maj => Some(format!("imports {} {}, but {} {} is loaded", i, maj, i, q.version)),
                 Some(_) if !active.contains(i) => Some(format!("imports {}, which isn't active", i)),
                 _ => None,
-            }).unwrap_or_else(|| "its imports form a cycle".into());
+            }).unwrap_or_else(|| {
+                if self.derivation && !self.boot_packs.contains(n) {
+                    let missing = self.pack_undefined_reads(n, &defined);
+                    if !missing.is_empty() { return format!("getters read names no active getter defines ({}): define them (docs/field-as-derivation.md)", missing.join(", ")); }
+                    let bad = self.pack_undefined_writes(n, &homes);
+                    if !bad.is_empty() { return format!("setters write names no getter or setter defines ({}): define them (docs/field-as-derivation.md)", bad.join(", ")); }
+                }
+                "its imports form a cycle".into()
+            });
             self.pack_errors.insert(n.clone(), format!("pack {}: {}", n, why));
         }
         // LAYERS: a pack later in `active` is above the packs before it (an importing pack always comes after what it imports).
@@ -856,6 +1113,7 @@ impl Fields {
             self.glevel = glevel;
             self.getters = gs;
             self.deps.clear(); self.reads.clear(); self.dirty.clear(); self.known.clear(); self.primed = false; self.fresh.clear(); self.link.dirty = true;
+            self.refresh_uncovered();
             return;
         }
         let same_prop = |a: &[Getter], b: &[Getter], prop: &str| -> bool {
@@ -883,6 +1141,7 @@ impl Fields {
         self.glevel = glevel;
         self.getters = gs;
         self.fresh = fresh;
+        self.refresh_uncovered();   // the read-graph sinks changed with the getters (docs/field-as-derivation.md)
     }
 
     /// Register entities the getters haven't seen: the first time, a silent rebuild (no setters run); after that,
@@ -1604,6 +1863,21 @@ impl Fields {
     /// A getter's value, written. The first one an entity gets after it was LOADED from the store is not a change (a stored row held it, so a load never differed): it is kept and its readers
     /// recompute, but no setter hears it. Any other value is a write the setters hear.
     fn emit_getter(&mut self, core: &mut Core, work: &mut VecDeque<Write>, eid: &str, prop: &str, new: J, seq: &mut i64, now: f64) {
+        // THE SIGNAL (docs/field-as-derivation.md): an UNCOVERED getter's new value is a signal for the reactive loop. Triggered
+        // eval: this round just recomputed it (nothing force-evaluates). A birth (no old value) and a change both signal; an
+        // equal recompute does not.
+        {
+            let cls = core.docs.get(eid).map(|e| e.cls.clone()).unwrap_or_default();
+            if self.uncovered.contains(&(cls.clone(), prop.to_string())) {
+                let old = core.docs.get(eid).and_then(|d| d.props.get(prop));
+                if old != Some(&new) {
+                    self.sink_seq += 1;
+                    let row = json!({"seq": self.sink_seq, "eid": eid, "cls": cls, "prop": prop, "value": new.clone(), "by": self.round_by});
+                    self.sink_log.push_back(row);
+                    if self.sink_log.len() > 4096 { self.sink_log.pop_front(); }
+                }
+            }
+        }
         let writer = format!("getter:{}", prop);
         // the remembered value is used up only by a CHANGE: an equal recompute (the inputs are not all back yet) leaves it, so the change that comes later in the same run still fires
         let skey = (eid.to_string(), prop.to_string());
@@ -1642,7 +1916,7 @@ impl Fields {
     }
 
     /// Is `prop` one of the verbs the drivers run (drivers::VERBS) on this entity's class?
-    fn is_driver_verb(core: &Core, eid: &str, prop: &str) -> bool {
+    pub fn is_driver_verb(core: &Core, eid: &str, prop: &str) -> bool {
         #[cfg(feature = "store")]
         { return core.docs.get(eid).map_or(false, |e| crate::drivers::VERBS.iter().any(|(c, v)| *c == e.cls && *v == prop)); }
         #[cfg(not(feature = "store"))]
@@ -1903,6 +2177,9 @@ impl Fields {
     fn run(&mut self, core: &mut Core, host: &dyn Host, mut work: VecDeque<Write>, now: f64, seq: &mut i64) {
         crate::span!("run");
         core.last_now = now;
+        // the round's cause: stamped on each signal (docs/signals.md). A round that starts from a write takes its writer; a
+        // birth (arrive) or a pure settle sets it via `set_round_by` (the host passes the birth's writer).
+        if let Some(w) = work.front() { self.round_by = w.writer.clone(); }
         if self.record_setters { self.rec_round += 1; self.rec_phase = 0; self.cur_depth = 0; self.depth_of.clear(); }
         self.spec.clear(); self.commit_log.clear();   // what was kept ahead belongs to one run
         self.in_run = true;

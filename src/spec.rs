@@ -69,6 +69,12 @@ pub fn run(spec: &J) -> Vec<String> {
     }
     let mut c = Core::new();
     c.store = Some(Store::io_only(std::env::temp_dir().to_str().unwrap_or("/")));
+    // THE PORT STORE (derivation, docs/field-as-derivation.md): the host's post-round drain puts a derived value's copy in `engine_values`. A spec may seed it,
+    // as the previous round left it, to check that a getter reading a prop the entity ALSO holds reads the LIVE cell, not this one-round-stale copy.
+    for p in spec.get("ports").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
+        let (eid, prop) = (p["eid"].as_str().unwrap_or("").to_string(), p["prop"].as_str().unwrap_or("").to_string());
+        c.engine_values.insert((eid, prop), p.get("value").cloned().unwrap_or(J::Null));
+    }
     for g in spec.get("given").and_then(|g| g.as_array()).cloned().unwrap_or_default() {
         let (eid, cls) = (g["eid"].as_str().unwrap_or("").to_string(), g["class"].as_str().unwrap_or("").to_string());
         let props = g.get("props").and_then(|p| p.as_object()).cloned().unwrap_or_default();

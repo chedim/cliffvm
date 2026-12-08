@@ -291,6 +291,10 @@ pub struct Core {
     pub updated: HashMap<String, f64>,
     /// eid -> the eid of the cause of its birth: what `<entity>.born_by` reads. Set once at the birth (or when the row loads); absent for an entity with no cause.
     pub born_by: HashMap<String, String>,
+    /// THE ENGINE-PROVIDED PORT VALUES (docs/field-as-derivation.md, the full rewrite): the values the ENGINE provides for driver/host
+    /// outputs, keyed `(eid, prop)`. A read of such a name returns this value (a getter's home) instead of an entity data cell — so the
+    /// entity holds no cell for it. In-memory (a port value); a real object is read by its driver.
+    pub engine_values: HashMap<(String, String), J>,
     /// the touch clock's counter (see `Ent::touched`) and the classes' storage modes (shared with `Fields`)
     pub clock: std::sync::atomic::AtomicU64,
     pub storage: StorageMap,
@@ -443,15 +447,23 @@ impl<'a> expr::World for View<'a> {
               // the class `Error` overlay: a property listed in the entity's `failed` reads as the Error, whatever it stores (the getter still recomputes under it)
               if let Some(r) = e.failure(attr) { return V::Error(r); }
               if attr == VECTOR_PROP && self.core.is_mapped(&e.cls) { return self.core.vector_value(&e.cls, eid); }
+              // the entity's own cell first: in DERIVATION mode a derived value is ALSO kept in the port store (`engine_values`), but that copy is only refreshed
+              // when the host drains the round, so reading it DURING the round lags the write by one round (the notification getter saw the previous message). The
+              // graph cell is the live value of the round; the port store answers only when the entity holds no cell (a value the host provides: a driver output).
+              if let Some(j) = e.props.get(attr).filter(|j| !j.is_null()) {
+                  let mut v = expr::from_json(j);
+                  if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); }
+                  return v;
+              }
+              // an engine-provided port value (a driver/host output): read it in place of a data cell (docs/field-as-derivation.md, the full rewrite)
+              if let Some(j) = self.core.engine_values.get(&(eid.to_string(), attr.to_string())) { return expr::from_json(j); }
               if let Some((src, cached)) = self.core.lazy_src_c(eid, attr) {
                   if cached { if let Some((v, _)) = self.core.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(eid.to_string(), attr.to_string())) { return v; } }
                   return self.core.lazy_value(self, eid, attr, &src);
               }
-              match e.props.get(attr) {
-                Some(j) if !j.is_null() => { let mut v = expr::from_json(j); if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); } v }
-                // a getter that computed None (`nulled`) is a plain null; a property the entity never had says `absent`, naming both
-                _ => self.core.why.get(&(eid.to_string(), attr.to_string())).map(|r| V::Nil(r.clone())).unwrap_or_else(|| if self.core.nulled.contains(&(eid.to_string(), attr.to_string())) { V::None } else { V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) }),
-            } },
+              // a getter that computed None (`nulled`) is a plain null; a property the entity never had says `absent`, naming both
+              self.core.why.get(&(eid.to_string(), attr.to_string())).map(|r| V::Nil(r.clone())).unwrap_or_else(|| if self.core.nulled.contains(&(eid.to_string(), attr.to_string())) { V::None } else { V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) })
+            },
         }
     }
     fn refs(&self, eid: &str, prop: &str) -> Vec<String> { self.core.rec_read(REFS, &format!("{}\u{0}{}", prop, eid)); self.core.refs(eid, prop) }
@@ -628,7 +640,7 @@ impl Core {
         Core {
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),

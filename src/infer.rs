@@ -525,6 +525,12 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "referencing" => { ar(2, 2); Ty::list(Ty::entity("*")) }
         // the host's own functions (drivers, the seat's recall): untyped edges, except `instances`
         "instances" => match args.first().and_then(const_str) { Some(c) => Ty::list(Ty::entity(c)), None => Ty::list(Ty::entity("*")) },
+        // ordered(class, prop[, desc][, limit]): a list of the class's entities, ordered
+        "ordered" => { if ar(2, 4) { chk(0, Acc::Text); chk(1, Acc::Text); } match args.first().and_then(const_str) { Some(c) => Ty::list(Ty::entity(c)), None => Ty::list(Ty::entity("*")) } },
+        // by_value(class, prop, value): the class's entities whose prop equals (or holds) value
+        "by_value" => { if ar(3, 3) { chk(0, Acc::Text); chk(1, Acc::Text); } match args.first().and_then(const_str) { Some(c) => Ty::list(Ty::entity(c)), None => Ty::list(Ty::entity("*")) } },
+        // count_by(class, prop): a value -> count tally over the class
+        "count_by" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::dict() },
         _ => Ty::any(),
     }
 }
