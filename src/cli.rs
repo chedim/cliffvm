@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value as J};
 use crate::host::{self, Host, Options};
 use crate::plan::{self, Outcome};
 
-pub const USAGE: &str = "usage: cliffvm --version | cliffvm serve [--port <n>] [--data-dir <dir>] [--bind <addr>] [--fact <name>=<value>]... (cliffvm serve --help) | cliffvm run <app> [<app>...] [--store <sqlite>] [--port <n>] [--bind <addr>] [--ui-dir <dir>] [--fact <name>=<value>]... | cliffvm token mint --sub <id> --ttl <30d|12h|15m|45s|seconds> --secret-file <path> [--name <name>]";
+pub const USAGE: &str = "usage: cliffvm --version | cliffvm run <app> [<app>...] [--store <sqlite>] [--port <n>] [--bind <addr>] [--ui-dir <dir>] [--fact <name>=<value>]... | cliffvm token mint --sub <id> --ttl <30d|12h|15m|45s|seconds> --secret-file <path> [--name <name>]   (the seat's assembler is the separate `seat-launcher` binary, bin/seat-launcher)";
 
 #[derive(Debug, PartialEq)]
 pub struct RunArgs { pub apps: Vec<String>, pub store: String, pub port: Option<u16>, pub bind: Option<String>, pub ui_dir: Option<String>, pub facts: Vec<(String, J)> }
@@ -19,7 +19,7 @@ pub struct RunArgs { pub apps: Vec<String>, pub store: String, pub port: Option<
 pub struct MintArgs { pub sub: String, pub name: Option<String>, pub ttl_s: f64, pub secret_file: String }
 
 #[derive(Debug, PartialEq)]
-pub enum Cmd { Version, Help, ServeHelp, Serve(ServeArgs), Run(RunArgs), Mint(MintArgs) }
+pub enum Cmd { Version, Help, Run(RunArgs), Mint(MintArgs) }
 
 /// The released ttl spelling: `30d`, `12h`, `15m`, `45s` or plain seconds, a positive whole number.
 pub fn parse_ttl(s: &str) -> Result<f64, String> {
@@ -41,13 +41,6 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
     match it.next().map(|s| s.as_str()) {
         None | Some("--help") | Some("-h") | Some("help") => Ok(Cmd::Help),
         Some("--version") | Some("-V") | Some("version") => Ok(Cmd::Version),
-        Some("serve") => {
-            // DEPRECATED ALIAS: the seat's assembler is the `seat-launcher` binary now. This alias stays one release so existing
-            // launchers (membrane's pip wrapper, scripts/seat, the dist) keep working; it is removed once they all use seat-launcher.
-            if args[1..].iter().any(|a| a == "--help" || a == "-h") { return Ok(Cmd::ServeHelp); }
-            eprintln!("cliffvm: `serve` is deprecated; use `seat-launcher` (bin/seat-launcher); this alias goes away in a later release");
-            parse_serve(&args[1..]).map(Cmd::Serve)
-        }
         Some("run") => {
             let mut r = RunArgs { apps: vec![], store: "cliffvm.sqlite3".into(), port: None, bind: None, ui_dir: None, facts: vec![] };
             while let Some(a) = it.next() {
@@ -266,15 +259,15 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
 // It only FINDS things (the dist folder, the data folder, the claude CLI) and runs the barest seat there. Every app default (the minds, the models, the local backend, the
 // default port) is in the pack `packs/launcher.c1f`, not here; what is here is where files are.
 pub const SERVE_USAGE: &str = "\
-usage: cliffvm serve [--port <n>] [--data-dir <dir>] [--bind <addr>] [--store <sqlite>] [--root <dist folder>] [--legacy <path>] [--fact <name>=<value>]...
+usage: seat-launcher [--port <n>] [--data-dir <dir>] [--bind <addr>] [--store <sqlite>] [--root <dist folder>] [--legacy <path>] [--fact <name>=<value>]...
 
-Starts the barest seat: the packs listed in <root>/apps/barest.packs, and the app <root>/apps/barest.c1f (the page is its ui/ folder), with the claude CLI as the only model.
+Starts the seat: the common graph's packs (<root>/apps/graph.packs) then the seat's (<root>/apps/seat.packs), and the app <root>/apps/barest.c1f (the page is its ui/ folder). An older dist with only apps/barest.packs loads that one list, with the claude CLI as the only model.
   --port <n>         the door's port (0 = any free port). Default: the one launcher.c1f says (4096).
   --bind <addr>      the address the door opens on. Default 127.0.0.1 (this machine only); 0.0.0.0 opens it to the network.
   --data-dir <dir>   the seat's data: its store (seat.sqlite), the door's secret (door.secret, made at the first run, mode 0600) and the admin token (admin.token, new at every start, mode 0600).
                      Default: $XDG_DATA_HOME/membrane, else ~/Library/Application Support/membrane (macOS) or ~/.local/share/membrane.
   --store <sqlite>   the store file, instead of <data-dir>/seat.sqlite.
-  --root <dir>       the dist folder (has packs/ apps/). Default: the folder above the one this binary is in (bin/cliffvm); the repo's membrane/ folder has the same shape.
+  --root <dir>       the dist folder (has packs/ apps/). Default: the folder above the one this binary is in (bin/seat-launcher); the repo's membrane/ folder has the same shape.
   --legacy <path>     where the old Python seat's store is (a file, or a folder that holds it): told as the fact legacy_path, which the cutover pack (packs/legacy_cutover.c1f) imports from.
                      Default: the old variable MEMBRANE_DATA_DIR when set (that seat's data dir), else the pack searches its own places.
   --fact <name>=<value>   a Boot fact, after the defaults so it wins (repeatable): JSON when the value parses, else text. Defaults: packs/launcher.c1f.
@@ -324,13 +317,20 @@ pub fn serve_plan(s: &ServeArgs, exe: &std::path::Path, env: &dyn Fn(&str) -> Op
     let data = absolute(&data);
     let store = s.store.clone().unwrap_or_else(|| format!("{data}/seat.sqlite"));
     if let Some(d) = std::path::Path::new(&store).parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?; }
-    // the packs are the barest seat's own, one name per line in apps/barest.packs (load order; the first is the root of trust), then the app folder
-    let list = std::fs::read_to_string(root.join("apps/barest.packs")).map_err(|e| format!("apps/barest.packs: {e}"))?;
+    // the packs are the common graph's (apps/graph.packs) then the seat's (apps/seat.packs) when both are shipped -- the graph alone is a
+    // headless seat; a dist that has only apps/barest.packs (an older folder) loads that one list. Each list is one pack name per line, in
+    // load order; the first is the root of trust.
+    let graph = root.join("apps/graph.packs");
+    let seat = root.join("apps/seat.packs");
+    let lists: Vec<std::path::PathBuf> = if graph.is_file() && seat.is_file() { vec![graph, seat] } else { vec![root.join("apps/barest.packs")] };
     let mut apps: Vec<String> = vec![];
-    for name in list.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let p = root.join("packs").join(format!("{name}.c1f"));
-        if !p.is_file() { return Err(format!("apps/barest.packs names the pack {name}, and {} is not there", p.display())); }
-        apps.push(p.to_string_lossy().to_string());
+    for lf in &lists {
+        let list = std::fs::read_to_string(lf).map_err(|e| format!("{}: {e}", lf.display()))?;
+        for name in list.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let p = root.join("packs").join(format!("{name}.c1f"));
+            if !p.is_file() { return Err(format!("{} names the pack {name}, and {} is not there", lf.display(), p.display())); }
+            apps.push(p.to_string_lossy().to_string());
+        }
     }
     // the defaults pack (launcher.c1f): after the list, so `cliffvm run` on barest.packs alone stays a seat with no defaults
     let launcher = root.join("packs/launcher.c1f");
@@ -344,8 +344,8 @@ pub fn serve_plan(s: &ServeArgs, exe: &std::path::Path, env: &dyn Fn(&str) -> Op
     let mut facts: Vec<(String, J)> = vec![("door_secret_file".into(), json!(format!("{data}/door.secret"))), ("seat_data_dir".into(), json!(data))];
     let claude = env("CLAUDE_BIN").filter(|c| !c.is_empty()).or_else(|| env("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("claude")).find(|c| c.is_file()).map(|c| c.to_string_lossy().to_string())));
     match &claude {
-        Some(c) => { facts.push(("chat_claude_bin".into(), json!(c))); notes.push(format!("cliffvm serve: claude CLI: {c}")); }
-        None => notes.push("cliffvm serve: no claude CLI found: the chat answers through it. Name it with CLAUDE_BIN=/path/to/claude, or put `claude` on PATH, then restart.".into()),
+        Some(c) => { facts.push(("chat_claude_bin".into(), json!(c))); notes.push(format!("seat-launcher: claude CLI: {c}")); }
+        None => notes.push("seat-launcher: no claude CLI found: the chat answers through it. Name it with CLAUDE_BIN=/path/to/claude, or put `claude` on PATH, then restart.".into()),
     }
     // the old Python seat's store: `--legacy <path>`, else the old variable MEMBRANE_DATA_DIR (that seat's data dir); c1f cannot read the environment, so it is told as the fact `legacy_path`
     // (packs/legacy_cutover.c1f searches the place; a named path that holds no store is its error)
@@ -353,22 +353,22 @@ pub fn serve_plan(s: &ServeArgs, exe: &std::path::Path, env: &dyn Fn(&str) -> Op
     facts.extend(s.facts.iter().cloned());
     let login = facts.iter().rev().find(|(k, _)| k == "chat_auth").map(|(_, v)| v == &json!("login")).unwrap_or(false);
     if !login && !env("ANTHROPIC_API_KEY").map_or(false, |k| !k.is_empty()) {
-        notes.push("cliffvm serve: no ANTHROPIC_API_KEY in the environment: the chat refuses a message until you set it and restart (or opt into the claude CLI's login: --fact chat_auth=login).".into());
+        notes.push("seat-launcher: no ANTHROPIC_API_KEY in the environment: the chat refuses a message until you set it and restart (or opt into the claude CLI's login: --fact chat_auth=login).".into());
     }
     Ok(ServePlan { run: RunArgs { apps, store, port: s.port, bind: s.bind.clone(), ui_dir: None, facts }, data, notes })
 }
 
 /// `serve`: tell what was found, run the seat, and once the door is up tell the URL and how a local tool uses the admin token.
 pub fn serve(s: &ServeArgs, exe: &std::path::Path, stop: &AtomicBool) -> i32 {
-    let plan = match serve_plan(s, exe, &|k| std::env::var(k).ok()) { Ok(p) => p, Err(e) => { eprintln!("cliffvm serve: {e}"); return 2; } };
+    let plan = match serve_plan(s, exe, &|k| std::env::var(k).ok()) { Ok(p) => p, Err(e) => { eprintln!("seat-launcher: {e}"); return 2; } };
     for n in &plan.notes { println!("{n}"); }
-    println!("cliffvm serve: data {} (the door's secret and the admin token are made here)", plan.data);
+    println!("seat-launcher: data {} (the door's secret and the admin token are made here)", plan.data);
     let token = format!("{}/admin.token", plan.data);
     run_with(&plan.run, stop, &|host, port| {
         let url = format!("http://{host}:{port}/");
-        println!("cliffvm serve: open {url}");
-        println!("cliffvm serve: a localhost peer is not the admin: a local tool sends the admin token, written (mode 600, new at every start) to {token}");
-        println!("cliffvm serve: curl -H \"Authorization: Bearer $(cat {token})\" {url}global/health");
+        println!("seat-launcher: open {url}");
+        println!("seat-launcher: a localhost peer is not the admin: a local tool sends the admin token, written (mode 600, new at every start) to {token}");
+        println!("seat-launcher: curl -H \"Authorization: Bearer $(cat {token})\" {url}global/health");
         use std::io::Write; let _ = std::io::stdout().flush();
     })
 }
