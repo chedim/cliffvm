@@ -1,7 +1,7 @@
 //! seat-launcher: the seat's assembler, split out of the engine `cliffvm` (the common graph keeps only `run` and `token mint`).
-//! It finds the dist folder, the data folder, the door secret and the claude CLI, presses the app lineup (`apps/barest.packs` +
-//! `launcher.c1f` + `apps/barest.c1f`) into one `run`, and layers the seat on the common graph. Its options are `cliffvm serve`'s
-//! (docs/cliffvm.md); `cliffvm serve` is a deprecated alias for this that goes away in a later release.
+//! It finds the dist folder, the data folder, the door secret and the claude CLI, presses the common graph's packs (`apps/graph.packs`)
+//! then the seat's (`apps/seat.packs`) and the page (`apps/barest.c1f`) into one `run`, and layers the seat on the common graph.
+//! Its options are in docs/cliffvm.md.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cliffvm::cli;
