@@ -74,7 +74,7 @@ jobs:
           sum() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
           name="cliffvm-$VER-${{ matrix.target }}"
           rm -rf "dist/$name"; mkdir -p "dist/$name/bin"
-          cp "target/${{ matrix.target }}/release/cliffvm" "target/${{ matrix.target }}/release/graphlink-bridge" "dist/$name/bin/"
+          cp "target/${{ matrix.target }}/release/cliffvm" "target/${{ matrix.target }}/release/graphlink-bridge" "target/${{ matrix.target }}/release/seat-launcher" "dist/$name/bin/"
           chmod 755 "dist/$name/bin/"*
           cp LICENSE "dist/$name/LICENSE"
           printf '%s\n' "$VER" > "dist/$name/VERSION"
