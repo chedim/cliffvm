@@ -383,7 +383,7 @@ pub struct Fields {
     pub reconcile_checks: u64,
     /// how many times `getters_of` asked how near a getter's class is to an entity (the cost of an entity arriving: one per getter was hundreds of ISA walks per entity)
     pub rank_checks: std::sync::atomic::AtomicU64,
-    /// row 4: the recall policy's guard setters and RecallAsk getters (recall.rs) are on
+    /// row 4: the recall policy's dial guards (recall.rs) are on; the pipeline itself is c1f
     pub recall: bool,
     /// row 5: written calls (adapters.rs) are on; the calls they asked the host to run
     pub adapters: bool,
@@ -1811,22 +1811,16 @@ impl Fields {
         self.run(core, host, VecDeque::new(), now, seq);
     }
 
-    /// Row 4: a dial was written -> its guard setter (a bad value goes back to the last accepted one); a dial or an ask
-    /// moved -> recompute every RecallAsk's getters.
+    /// Row 4: a dial was written -> its guard setter (a bad value goes back to the last accepted one). The recall
+    /// PIPELINE is c1f (membrane/packs/mentions.c1f `SemText.recall`); the engine keeps only these dials.
     fn recall_on(&mut self, core: &mut Core, work: &mut VecDeque<Write>, w: &Write, seq: &mut i64, now: f64) {
-        let is_dial = w.eid == crate::recall::DIALS;
-        let is_ask = core.docs.get(&w.eid).map(|e| e.cls == crate::recall::CLASS_ASK).unwrap_or(false);
-        if !is_dial && !is_ask { return; }
-        if is_dial && !crate::recall::guard(&w.prop, &w.new) {
+        if w.eid != crate::recall::DIALS { return; }
+        if !crate::recall::guard(&w.prop, &w.new) {
             let back = self.accepted.get(&w.prop).cloned().or_else(|| crate::recall::defaults().get(&w.prop).cloned());
             if let Some(b) = back { self.emit_unchecked(core, work, &w.eid, &w.prop, b, "recall-guard", seq, now); }
             return;
         }
-        if is_dial { self.accepted.insert(w.prop.clone(), w.new.clone()); }
-        if is_ask && ["lanes", "rank_set", "rerank_top"].contains(&w.prop.as_str()) { return; }   // the ask getters themselves (the dial rerank_top is not one)
-        let mut asks: Vec<String> = core.docs.iter().filter(|(_, e)| e.cls == crate::recall::CLASS_ASK).map(|(k, _)| k.clone()).collect();
-        asks.sort();
-        for a in asks { for (p, v) in crate::recall::ask_values(core, &a) { self.emit_unchecked(core, work, &a, p, v, "recall", seq, now); } }
+        self.accepted.insert(w.prop.clone(), w.new.clone());
     }
 
     /// Row 5: a Method's `invoke` was written -> the verdict (refusal receipt / effect), then the slot is consumed.
