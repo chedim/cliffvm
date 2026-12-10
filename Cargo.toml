@@ -1,6 +1,6 @@
 [package]
 name = "cliffvm"
-version = "0.5.10"
+version = "0.5.11"
 edition = "2021"
 description = "The cliffhanger VM: a reactive graph of entities with getters and setters, a SQLite store, an HTTP door and drivers; the engine of babyseat"
 license = "MIT"
@@ -20,6 +20,13 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "cliffvm"
 path = "src/bin/cliffvm.rs"
+required-features = ["bin"]
+
+# the seat's assembler, split out of the engine's CLI (the common graph, `cliffvm`, keeps only `run` and `token mint`): it
+# finds the dist, the data folder and the claude CLI, presses the app lineup into a `run`, and layers the seat on the graph.
+[[bin]]
+name = "seat-launcher"
+path = "src/bin/seat-launcher.rs"
 required-features = ["bin"]
 
 [[bin]]

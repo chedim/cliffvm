@@ -42,23 +42,11 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
         None | Some("--help") | Some("-h") | Some("help") => Ok(Cmd::Help),
         Some("--version") | Some("-V") | Some("version") => Ok(Cmd::Version),
         Some("serve") => {
-            let mut s = ServeArgs::default();
-            while let Some(a) = it.next() {
-                let mut val = |n: &str| it.next().cloned().ok_or_else(|| format!("{n} needs a value"));
-                match a.as_str() {
-                    "--help" | "-h" => return Ok(Cmd::ServeHelp),
-                    "--port" => s.port = Some(val("--port")?.parse().map_err(|_| "--port: a number 0-65535 (0 = any free port)".to_string())?),
-                    "--bind" => s.bind = Some(val("--bind")?),
-                    "--data-dir" => s.data_dir = Some(val("--data-dir")?),
-                    "--store" => s.store = Some(val("--store")?),
-                    "--root" => s.root = Some(val("--root")?),
-                    "--legacy" => s.legacy = Some(val("--legacy")?),
-                    "--fact" => s.facts.push(fact_arg(&val("--fact")?)?),
-                    x if x.starts_with("--") => return Err(format!("serve: unknown option {x}")),
-                    x => return Err(format!("serve: unexpected argument {x} (serve takes options only)")),
-                }
-            }
-            Ok(Cmd::Serve(s))
+            // DEPRECATED ALIAS: the seat's assembler is the `seat-launcher` binary now. This alias stays one release so existing
+            // launchers (membrane's pip wrapper, scripts/seat, the dist) keep working; it is removed once they all use seat-launcher.
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") { return Ok(Cmd::ServeHelp); }
+            eprintln!("cliffvm: `serve` is deprecated; use `seat-launcher` (bin/seat-launcher); this alias goes away in a later release");
+            parse_serve(&args[1..]).map(Cmd::Serve)
         }
         Some("run") => {
             let mut r = RunArgs { apps: vec![], store: "cliffvm.sqlite3".into(), port: None, bind: None, ui_dir: None, facts: vec![] };
@@ -105,6 +93,27 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
         }
         Some(x) => Err(format!("unknown command {x}")),
     }
+}
+
+/// `serve`'s options (the seat's assembler; the `seat-launcher` binary parses them with this). The args are everything after the subcommand name.
+pub fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
+    let mut s = ServeArgs::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |n: &str| it.next().cloned().ok_or_else(|| format!("{n} needs a value"));
+        match a.as_str() {
+            "--port" => s.port = Some(val("--port")?.parse().map_err(|_| "--port: a number 0-65535 (0 = any free port)".to_string())?),
+            "--bind" => s.bind = Some(val("--bind")?),
+            "--data-dir" => s.data_dir = Some(val("--data-dir")?),
+            "--store" => s.store = Some(val("--store")?),
+            "--root" => s.root = Some(val("--root")?),
+            "--legacy" => s.legacy = Some(val("--legacy")?),
+            "--fact" => s.facts.push(fact_arg(&val("--fact")?)?),
+            x if x.starts_with("--") => return Err(format!("serve: unknown option {x}")),
+            x => return Err(format!("serve: unexpected argument {x} (serve takes options only)")),
+        }
+    }
+    Ok(s)
 }
 
 /// The facts the arguments tell (the names facts.json lists); a source that is missing leaves its fact out.
