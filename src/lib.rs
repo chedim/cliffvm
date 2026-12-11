@@ -45,7 +45,6 @@ pub mod sqlexec;
 #[cfg(feature = "store")]
 pub mod drivers;
 #[cfg(feature = "store")]
-pub mod channel;
 #[cfg(feature = "wasm")]
 pub mod web;
 #[cfg(feature = "store")]

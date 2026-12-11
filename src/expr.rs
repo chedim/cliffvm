@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "structure", "eval", "changes", "ordered", "by_value", "count_by",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "walk", "grep", "git", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "structure", "eval", "changes", "ordered", "by_value", "count_by",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];

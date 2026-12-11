@@ -232,6 +232,8 @@ pub struct Host {
     waiter: Option<crate::store::Waiter>,
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
     refusals: Mutex<std::collections::BTreeMap<String, String>>,
+    /// a refused `Pack:<name>.text` write's text-to-restore (the last text that actually loaded), put back AFTER the write's round is applied
+    pack_restore: Mutex<Vec<(String, String)>>,
     packs_dirty: AtomicBool,
     /// the store's write-ahead log file (None in memory): folded back and truncated by `tick` once it is over WAL_LIMIT_BYTES
     wal: Option<std::path::PathBuf>,
@@ -459,7 +461,7 @@ impl Host {
         for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
         let pack_dir = o.store.as_ref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("packs"));   // the model's packs, as files (mirrored on write, loaded at boot): docs/field-as-derivation.md
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), pack_restore: Mutex::new(Vec::new()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -895,6 +897,7 @@ impl Host {
         for (req, list) in reactions { self.inject_write(ts, &req, "reactions", list, "reactions", &stamp_writer("reactions")); }
         // SIGNAL: a getter that BECAME uncovered (lost its last reader) at this drain's pack changes — its current value is now unhandled
         { let mut g = self.eng(); let (core, f, _) = &mut *g; f.flush_uncovered_signals(core); }
+        self.flush_pack_restores(ts);
         if self.packs_dirty.swap(false, Ordering::SeqCst) { self.refresh_packs(); self.load_new_residents(); return true; }
         any
     }
@@ -983,12 +986,30 @@ impl Host {
     }
 
     /// A write to `text` of `Pack:<name>` loads, replaces or (none/empty) removes the pack; the outcome is mirrored at the end of the drain.
+    /// Put each refused pack's text back to the last text that loaded, once the refused write's round has been applied: the entity's text, the store
+    /// row, the file and the compiled pack all end at the text that RUNS (no silent divergence).
+    fn flush_pack_restores(&self, ts: f64) {
+        let pending: Vec<(String, String)> = std::mem::take(&mut *self.pack_restore.lock().unwrap_or_else(|e| e.into_inner()));
+        if pending.is_empty() { return; }
+        for (eid, good) in pending {
+            let new = J::String(good);
+            let row = self.vector_row(&eid, "text", &new);
+            self.store_prop(&eid, None, "text", &row, "host:pack-restore");
+            { let mut g = self.eng(); if let Some(e) = g.0.docs.get_mut(&eid) { e.props.insert("text".into(), new.clone()); } }
+            self.journal_push(Line::Write { ts, writer: "host:pack-restore".into(), eid, prop: "text".into(), new });
+        }
+        self.packs_dirty.store(true, Ordering::SeqCst);
+    }
+
     fn pack_text(&self, eid: &str, text: &J) {
         let Some(name) = eid.strip_prefix(PACK_PREFIX).filter(|n| !n.is_empty()) else { return };
         let src = text.as_str().unwrap_or("");
         let mut g = self.eng();
         let (core, f, seq) = &mut *g;
+        let good: Option<String> = core.docs.get(eid).and_then(|e| e.props.get("good_text")).and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.trim().is_empty());
         let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+        // The text to MIRROR to the pack's file; None = the write was refused, so the file must keep the text that actually runs (or none).
+        let mut mirror: Option<String> = None;
         if src.trim().is_empty() {
             // the REMOVE side of the closure rule (docs/field-as-derivation.md): a definition other getters read may not be
             // unloaded on its own — refuse and report the transitive dependents; the engine never cascades.
@@ -996,6 +1017,7 @@ impl Host {
             if deps.is_empty() {
                 f.remove_pack_clean(core, &NullHost, name, self.now(), seq);        // its getters' values are cleared too
                 refusals.remove(name);
+                mirror = Some(String::new());
             } else {
                 refusals.insert(name.to_string(), format!("pack {name}: cannot unload: getters still read what it defines ({})", deps.join(", ")));
             }
@@ -1006,14 +1028,24 @@ impl Host {
                 refusals.insert(name.to_string(), format!("pack {name}: cannot reload: getters still read what the new text drops ({})", deps.join(", ")));
             } else {
                 match f.set_pack_clean(core, &NullHost, name, src, self.now(), seq) {
-                    Ok(()) => { refusals.remove(name); }
-                    // a NEW pack waiting for an import stays in the engine and its reason is the engine's (it clears when the import arrives)
-                    Err(_) if f.pack_errors.contains_key(name) => { refusals.remove(name); }
+                    Ok(()) => { refusals.remove(name); mirror = Some(src.to_string()); }
+                    // a NEW pack waiting for an import stays in the engine and loads when the import arrives: its text belongs in the file
+                    Err(_) if f.pack_errors.contains_key(name) => { refusals.remove(name); mirror = Some(src.to_string()); }
                     Err(e) => { refusals.insert(name.to_string(), e); }
                 }
             }
         }
-        self.mirror_pack(name, &src);
+        // ATOMIC: a refused text is not mirrored, and the entity's text goes back to the last text that loaded, so `text` and the compiled
+        // pack never diverge (the seat read a fixed text while the old pack ran and could not tell which was true).
+        match mirror {
+            Some(t) => self.mirror_pack(name, &t),
+            None => {
+                // the file is the last text that actually ran under derivation; else the entity's good_text (non-derivation). It is applied AFTER
+                // this write's round (flush_pack_restores): the engine writes the refused value into the docs after this call returns.
+                let restore = self.pack_dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(format!("{name}.c1f"))).ok()).or(good);
+                if let Some(t) = restore { self.pack_restore.lock().unwrap_or_else(|e| e.into_inner()).push((eid.to_string(), t)); }
+            }
+        }
         self.packs_dirty.store(true, Ordering::SeqCst);
     }
 
@@ -1131,6 +1163,10 @@ impl Host {
         n
     }
 
+    /// Under derivation the seat loads no stored entities at boot (the files are the program), but LEGACY non-Pack rows may remain (from before the switch):
+    /// note them as unloaded so a read of a name the query lists OPENS instead of saying "no such entity".
+    pub fn note_stored_unloaded(&self) { self.note_unloaded(); }
+
     /// Every stored row that is neither loaded, nor of a VIRTUAL class, nor a Pack: noted as unloaded (eid -> class). A covering index answers it (no body is read).
     fn note_unloaded(&self) {
         let rows: Vec<(String, String)> = {
@@ -1141,8 +1177,11 @@ impl Host {
         };
         let mut g = self.eng(); let (core, f, _) = &mut *g;
         for (eid, cls) in rows {
-            if cls.is_empty() || cls == PACK_CLASS || f.storage_of(&cls) != crate::fields::Storage::Lazy || core.docs.contains_key(&eid) { continue; }
-            core.unloaded.insert(eid, cls);
+            if cls.is_empty() || cls == PACK_CLASS || core.docs.contains_key(&eid) { continue; }
+            // Lazy rows load on demand. Under derivation a stored row of a VIRTUAL class is a LEGACY row (the engine stores none now): it is still
+            // noted so a read of a name the query listed OPENS instead of saying "no such entity" (the seat's own complaint).
+            let note = match f.storage_of(&cls) { crate::fields::Storage::Lazy => true, crate::fields::Storage::Virtual => self.derivation, crate::fields::Storage::Resident => false };
+            if note { core.unloaded.insert(eid, cls); }
         }
     }
 

@@ -620,6 +620,18 @@ impl<'a> expr::World for Traced<'a> {
             if matches!(&r.0, Ok(V::Nil(Reason::Ent(t))) if t.starts_with("Pending:")) { self.pending.set(self.pending.get() + 1); }
             return Some(r.0);
         }
+        if f == "walk" || f == "grep" {   // the native search (drivers.rs): asked like a query, no shell
+            let r = self.inner.core.search_request(self.asker, f, a);
+            if let Some(k) = r.1 { self.reads.borrow_mut().push((SQL.to_string(), k)); }
+            if matches!(&r.0, Ok(V::Nil(Reason::Ent(t))) if t.starts_with("Pending:")) { self.pending.set(self.pending.get() + 1); }
+            return Some(r.0);
+        }
+        if f == "git" {   // the native git read (drivers.rs): argv only, asked like a query
+            let r = self.inner.core.git_request(self.asker, a);
+            if let Some(k) = r.1 { self.reads.borrow_mut().push((SQL.to_string(), k)); }
+            if matches!(&r.0, Ok(V::Nil(Reason::Ent(t))) if t.starts_with("Pending:")) { self.pending.set(self.pending.get() + 1); }
+            return Some(r.0);
+        }
         if f == "sql" || f == "jsonl" {       // the store driver: asked, never waited for (store.rs)
             let r = if f == "sql" { self.inner.core.sql_request(self.asker, a) } else { self.inner.core.jsonl_request(self.asker, a) };
             if let Some(k) = r.1 { self.reads.borrow_mut().push((SQL.to_string(), k)); }
@@ -1335,7 +1347,7 @@ impl Core {
             return Some(Ok(V::List(ids.iter().map(|k| V::Ent(k.clone())).collect())));
         }
         if f == "near" { return Some(self.near(a)); }
-        if f != "sql" && f != "jsonl" && f != "read" && f != "listdir" && f != "stat" { return None; }
+        if f != "sql" && f != "jsonl" && f != "read" && f != "listdir" && f != "stat" && f != "walk" && f != "grep" && f != "git" { return None; }
         // a setter runs once, when something is written: it can't wait for a query's rows. A getter reads sql(...)
         // (it recomputes when the rows arrive) and the setter reads the getter's field.
         Some(Err("sql(...) is read in getters: a setter reads the getter's field".into()))
@@ -1451,6 +1463,39 @@ impl Core {
         }
         #[cfg(not(feature = "store"))]
         { let _ = (asker, path); (Err(format!("{}: this build has no drivers", f)), None) }
+    }
+
+    /// A getter's `walk(root, match, max)` / `grep(root, pattern, max)` (drivers.rs): the native filesystem search, asked like
+    /// a query (None until it lands, the getter is dirty again when it does). No shell, no external binary.
+    pub fn search_request(&self, asker: &str, f: &str, a: &[V]) -> (Result<V, String>, Option<String>) {
+        let args: Vec<J> = match a.iter().map(expr::to_json).collect::<Result<Vec<_>, _>>() { Ok(v) => v, Err(e) => return (Err(e), None) };
+        #[cfg(feature = "store")]
+        {
+            let Some(st) = &self.store else { return (Err(format!("{}: no drivers attached to this field", f)), None) };
+            let k = crate::store::scoped(asker, &crate::drivers::search_key(st, f, &args));
+            match crate::drivers::search(st, asker, f, &args) {
+                crate::store::Poll::Ready(r) => (r.map(|mut rows| rows.pop().map(|j| expr::from_json(&j)).unwrap_or(V::None)), Some(k)),
+                crate::store::Poll::Pending => (Ok(V::pending(format!("{}(...)", f))), Some(k)),
+            }
+        }
+        #[cfg(not(feature = "store"))]
+        { let _ = (asker, &args); (Err(format!("{}: this build has no drivers", f)), None) }
+    }
+
+    /// A getter's `git(repo, what, arg)` (drivers.rs): the native git read, asked like a query. argv only, no shell.
+    pub fn git_request(&self, asker: &str, a: &[V]) -> (Result<V, String>, Option<String>) {
+        let args: Vec<J> = match a.iter().map(expr::to_json).collect::<Result<Vec<_>, _>>() { Ok(v) => v, Err(e) => return (Err(e), None) };
+        #[cfg(feature = "store")]
+        {
+            let Some(st) = &self.store else { return (Err("git: no drivers attached to this field".into()), None) };
+            let k = crate::store::scoped(asker, &crate::drivers::git_key(st, &args));
+            match crate::drivers::git(st, asker, &args) {
+                crate::store::Poll::Ready(r) => (r.map(|mut rows| rows.pop().map(|j| expr::from_json(&j)).unwrap_or(V::None)), Some(k)),
+                crate::store::Poll::Pending => (Ok(V::pending(format!("git(...)"))), Some(k)),
+            }
+        }
+        #[cfg(not(feature = "store"))]
+        { let _ = (asker, &args); (Err("git: this build has no drivers".into()), None) }
     }
 
     /// The drivers' effects' receipts since the last round: (entity, verb, receipt).

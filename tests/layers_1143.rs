@@ -187,22 +187,24 @@ fn inside_one_layer_a_double_write_stays_the_error() {
 fn a_shadowed_write_runs_no_effect() {
     let d = std::env::temp_dir().join(format!("layers-fx-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
-    let low = "PACK low 1\nIMPORT base 1\nLight.level on-setter lowrun:\n  ALWAYS:\n    Command:c.run = {'id': 'lower'}\n";
-    let up = "PACK up 1\nIMPORT base 1\nIMPORT low 1\nLight.level on-setter uprun:\n  ALWAYS:\n    Command:c.run = {'id': 'upper'}\n";
+    let files = "PACK files 1\nFile.kind getter: 'file'\n";
+    let low = "PACK low 1\nIMPORT base 1\nIMPORT files 1\nLight.level on-setter lowrun:\n  ALWAYS:\n    File:x.write = {'id': 'lower', 'content': 'low'}\n";
+    let up = "PACK up 1\nIMPORT base 1\nIMPORT low 1\nIMPORT files 1\nLight.level on-setter uprun:\n  ALWAYS:\n    File:x.write = {'id': 'upper', 'content': 'up'}\n";
     let mut f = Fields::goalgraph();
-    for (n, t) in [("base", BASE), ("low", low), ("up", up)] { f.set_pack(n, t).unwrap(); }
+    for (n, t) in [("base", BASE), ("files", files), ("low", low), ("up", up)] { f.set_pack(n, t).unwrap(); }
     let mut c = Core::new();
     c.store = Some(Store::io_only(d.to_str().unwrap()));
     c.load("Light:a".into(), "Light".into(), json!({"level": 0}).as_object().unwrap().clone(), None, 0.0);
     c.load("Box:b".into(), "Box".into(), Default::default(), None, 0.0);
-    c.load("Command:c".into(), "Command".into(), json!({"cmd": ["sh", "-c", "echo hi"]}).as_object().unwrap().clone(), None, 0.0);
+    c.load("File:x".into(), "File".into(), json!({"path": d.join("x.txt")}).as_object().unwrap().clone(), None, 0.0);
     let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
     put(&mut c, &mut f, "Light:a", "level", json!(1));
     let w = c.store.as_ref().unwrap().waiter();
     let t = std::time::Instant::now();
     while w.pending() > 0 && t.elapsed().as_secs() < 10 { w.wait(Some(std::time::Duration::from_millis(100))); let mut s = 30; f.settle(&mut c, &H, 3.0, &mut s); }
     let mut s = 40; f.settle(&mut c, &H, 3.0, &mut s);
-    assert_eq!(c.docs["Command:c"].props["run_result"]["id"], json!("upper"), "only the top layer's command ran");
+    assert_eq!(c.docs["File:x"].props["write_result"]["id"], json!("upper"), "only the top layer's write ran");
+    assert_eq!(std::fs::read_to_string(d.join("x.txt")).unwrap_or_default(), "up");
     let _ = std::fs::remove_dir_all(d);
 }
 

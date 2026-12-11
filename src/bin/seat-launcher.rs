@@ -22,6 +22,5 @@ fn main() {
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from(std::env::args().next().unwrap_or_default()));
     let code = cli::serve(&s, &exe, &STOP);
-    cliffvm::channel::close_all();   // the programs a channel kept open must not outlive the seat
     std::process::exit(code);
 }
