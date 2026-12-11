@@ -49,7 +49,7 @@ impl World {
         let h = Host::open(o).unwrap();
         if let Some((n, text)) = pack { h.load_pack(n, text).unwrap(); }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, now).unwrap();
+        let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: c.support.clone(), initiator: false });
         let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![] };
@@ -235,7 +235,7 @@ fn a_declared_v2_peer_that_speaks_only_version_1_gets_cells_once_the_hello_settl
     let h = Host::open(o).unwrap();
     let mut c = Cfg::new(); c.old_table = true; c.support = vec![VERSION];
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-    let mut peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, now).unwrap();
+    let mut peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
     assert!(CellsReader::attach(format!("/gl-{name}-sc")).is_err(), "no table before the hello has settled");
     let mut ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
     let mut link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: vec![VERSION], initiator: false });
@@ -256,7 +256,7 @@ fn a_declared_v2_peer_that_speaks_only_version_1_gets_cells_once_the_hello_settl
 #[test]
 fn the_numbers_of_a_v2_declaration_are_the_owners_and_a_bad_one_is_named() {
     let now = 0.0;
-    let ok = |e: J| Peers::from_fact("membrane", &json!([e]), None, now);
+    let ok = |e: J| Peers::from_fact("membrane", &json!([e]), None, None, now);
     let base = |v2: J| json!({"name": fresh_name(), "ring_bytes": 65536, "v2": v2});
     for (missing, v2) in [
         ("queue_bytes", json!({"window": 64, "reassembly_bytes": 1024, "stall_s": 60})),

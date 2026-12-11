@@ -2,15 +2,18 @@
 //! seat makes the control rings, runs a `graphlink_core::Link` over them, and shows the peer as `Vm:<its namespace>` (a `link` of `up` or `gone`). It is driven from the loop's per-turn callback
 //! on the engine's thread (`Peers::pump`): it never waits, starts no thread, and every decision is the engine's.
 //!
-//! Two ways to share the graph with a peer, told apart by the owner's declaration and by what the hello settles on:
-//! - **Version 1, cells** (a peer with no `v2` in its entry): the seat also makes its cell table `/gl-<name>-sc` and reads the peer's `/gl-<name>-pc`; one cell per `(entity, prop)`, a fixed number of slots
+//! Two ways to share the graph with a peer, told apart by the owner's declaration and by what the hello settles on: - **Version 1, cells** (a peer with no `v2` in its entry): the seat also makes its cell table `/gl-<name>-sc` and reads the peer's `/gl-<name>-pc`; one cell per `(entity, prop)`, a fixed number of slots
 //!   (graphlink docs/shared-memory.md). The table exists from the declaration, because such a peer attaches it before it has read the seat's hello.
 //! - **Version 2, events** (an entry with `v2`: graphlink docs/events-v2.md): the seat offers 2 in its hello; when the link settles on 2 no cell region is made. The seat is the OWNER of what the peer
 //!   subscribed to (a dirty set, one `val` per changed entity, a bounded queue, the ack window, the stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what it follows
 //!   (the peer's `val`s are kept in a replica and given to the engine with `feed_val`). A peer declared `v2` that speaks only 1 gets its cell table when the hello settles on 1, if the entry names the
 //!   table's numbers; otherwise it is refused (`refused: version`). The slots of a v2 link are not limited: the replica holds only what was subscribed to, and an `unsub` frees it.
+//! - **Routes (the host resolver)**: the fact `routes` says where a namespace no peer owns is reached — a router. The first time the engine reads a node of such a namespace, the seat makes a peer for it
+//!   and starts `graphlink-bridge connect <router> --seek <namespace> --seek-ttl <n>` (built from the route's own numbers): the router fronts the namespace and forwards to its owner, directly or through
+//!   another router. The owner, and the graph, never see a router. Every number in a route is the owner's; there are no defaults.
 #![cfg(unix)]
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use graphlink_core::coalesce::{Owner, OwnerLimits, State};
@@ -177,6 +180,37 @@ pub struct Peers {
     list: Vec<Peer>,
     /// the foreign keys the engine reads (from `link_notices`): node -> props; each goes to the peer that owns the namespace
     wanted: BTreeMap<String, Vec<String>>,
+    /// this seat's namespace (the links say it) and the door secret's bits, kept for a peer the routes make later
+    seat_ns: String,
+    auth: Option<AuthBits>,
+    /// the fact `routes`: where a namespace no peer owns is reached (through a router); a peer is made the first time the engine reads it
+    routes: Vec<Route>,
+    /// the namespaces a routed peer has already been made for, and the ones that failed (tried once, not every turn)
+    routed: BTreeSet<String>,
+    route_failed: HashSet<String>,
+}
+
+/// The door secret's pieces (the `PeerAuth` the caller hands `from_fact`), kept so a route can mint a peer's token the same way a declared peer's is.
+#[derive(Clone)]
+struct AuthBits { secret: Vec<u8>, dir: std::path::PathBuf, ttl: f64 }
+
+/// One `routes` entry: where a namespace (a `prefix` no peer owns) is reached — a router the seat dials by starting a bridge that `seek`s it. Every number is the owner's; there are no defaults.
+#[derive(Clone)]
+struct Route {
+    prefix: String,
+    router: String,
+    bridge: String,
+    ttl: u32,
+    ring: usize,
+    slots: u64,
+    key_cap: u64,
+    val_cap: u64,
+    spins: u64,
+    depth: usize,
+    wait: f64,
+    max: u64,
+    reset: f64,
+    remote_token: Option<String>,
 }
 
 fn field(o: &Map<String, J>, name: &str, k: &str) -> Result<u64, String> {
@@ -195,63 +229,169 @@ fn v2_decl(o: &Map<String, J>, name: &str) -> Result<Option<V2Decl>, String> {
 /// the versions the seat offers in its hello: 2 only for a peer the owner declared `v2` numbers for
 fn supports(v2: bool) -> Vec<u32> { if v2 { vec![VERSION, V2] } else { vec![VERSION] } }
 
+fn epoch_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+/// The fact `routes`: a list of `{prefix, router, bridge, ttl, ring_bytes, slots, key_cap, val_cap, spins, depth, restart_wait_s, max_restarts, reset_after_s, remote_token_file?}`. A `prefix`
+/// (a namespace without `::`) names what a route reaches; the bridge (`bridge`) is started as `connect <router> --seek <prefix> --seek-ttl <ttl>` so the router fronts the namespace. Every number is the
+/// owner's; there are no defaults, and a bad route stops the start and names what is wrong.
+fn parse_routes(v: Option<&J>) -> Result<Vec<Route>, String> {
+    let Some(v) = v else { return Ok(vec![]) };
+    let arr = v.as_array().ok_or("routes: the fact must be a list of route objects")?;
+    let mut out = vec![];
+    for item in arr {
+        let o = item.as_object().ok_or("routes: each route is an object")?;
+        let text = |k: &str| o.get(k).and_then(J::as_str).filter(|s| !s.is_empty());
+        let num = |k: &str| o.get(k).and_then(J::as_u64).filter(|n| *n > 0).ok_or_else(|| format!("routes: `{k}` of a route must be a number above zero (the owner's number: there is no default)"));
+        let secs = |k: &str| o.get(k).and_then(J::as_f64).filter(|n| *n > 0.0 && n.is_finite()).ok_or_else(|| format!("routes: `{k}` of a route must be seconds above zero (the owner's number: there is no default)"));
+        let prefix = text("prefix").ok_or("routes: a route needs `prefix` (a namespace)")?;
+        if prefix.contains("::") { return Err(format!("routes: `prefix` {prefix:?} must be a namespace without `::`")); }
+        let ttl = o.get("ttl").and_then(J::as_u64).filter(|n| *n > 0).ok_or("routes: a route needs `ttl` (the most hops the seek may take, above zero)")?;
+        out.push(Route {
+            prefix: prefix.to_string(),
+            router: text("router").ok_or("routes: a route needs `router` (host:port)")?.to_string(),
+            bridge: text("bridge").ok_or("routes: a route needs `bridge` (the graphlink-bridge program to run)")?.to_string(),
+            ttl: u32::try_from(ttl).map_err(|_| "routes: `ttl` is too big")?,
+            ring: num("ring_bytes")? as usize,
+            slots: num("slots")?, key_cap: num("key_cap")?, val_cap: num("val_cap")?, spins: num("spins")?, depth: num("depth")? as usize,
+            wait: secs("restart_wait_s")?,
+            max: o.get("max_restarts").and_then(J::as_u64).ok_or("routes: a route needs `max_restarts` (a whole number; 0 means never start it again)")?,
+            reset: secs("reset_after_s")?,
+            remote_token: text("remote_token_file").map(str::to_string),
+        });
+    }
+    Ok(out)
+}
+
+/// A region name for a routed peer: letters, digits, `-` and `_` only, short enough for `/gl-<name>-ctl` (at most 31 bytes), and unique among `taken`.
+fn route_name(prefix: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let stem: String = { let s: String = prefix.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(18).collect(); if s.is_empty() { "route".to_string() } else { format!("r-{s}") } };
+    let mut name = stem.clone(); let mut i = 2;
+    while taken(&name) { name = format!("{stem}-{i}"); i += 1; }
+    name
+}
+
+/// The `peers`-entry an operator would have written for a routed namespace, synthesized from a route: the bridge `connect`s to the router and `seek`s the namespace, and the peer's usual numbers come from the route.
+fn route_entry(r: &Route, name: &str, epoch: u64, token_path: Option<&Path>) -> Map<String, J> {
+    let mut argv: Vec<String> = vec![
+        r.bridge.clone(), "connect".into(), r.router.clone(), "--seek".into(), r.prefix.clone(), "--seek-ttl".into(), r.ttl.to_string(),
+        "--peer".into(), name.into(),
+        "--slots".into(), r.slots.to_string(), "--key-cap".into(), r.key_cap.to_string(), "--val-cap".into(), r.val_cap.to_string(),
+        "--epoch".into(), epoch.to_string(), "--spins".into(), r.spins.to_string(), "--depth".into(), r.depth.to_string(),
+    ];
+    if let Some(tp) = token_path { argv.push("--token-file".into()); argv.push(tp.display().to_string()); }
+    if let Some(rt) = &r.remote_token { argv.push("--remote-token-file".into()); argv.push(rt.clone()); }
+    argv.push("--die-with-parent".into());
+    let mut run = Map::new();
+    run.insert("argv".into(), json!(argv));
+    run.insert("restart_wait_s".into(), json!(r.wait));
+    run.insert("max_restarts".into(), json!(r.max));
+    run.insert("reset_after_s".into(), json!(r.reset));
+    let mut o = Map::new();
+    o.insert("name".into(), json!(name));
+    o.insert("ns".into(), json!(r.prefix));
+    o.insert("ring_bytes".into(), json!(r.ring));
+    o.insert("slots".into(), json!(r.slots));
+    o.insert("key_cap".into(), json!(r.key_cap));
+    o.insert("val_cap".into(), json!(r.val_cap));
+    o.insert("spins".into(), json!(r.spins));
+    o.insert("depth".into(), json!(r.depth));
+    o.insert("run".into(), J::Object(run));
+    o
+}
+
+/// One declared (or route-synthesized) peer entry into a `Peer`: the rings, the link, the optional cell table and token. Shared by the fact `peers` and the resolver that makes a routed peer at run time.
+fn build_peer(seat_ns: &str, o: &Map<String, J>, auth: Option<&AuthBits>, now: f64, epoch: u64) -> Result<Peer, String> {
+    let name = o.get("name").and_then(J::as_str).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("peers: `name` of a peer must be letters, digits, `-` and `_`")?;
+    if format!("/gl-{name}-ctl").len() > 31 { return Err(format!("peers: the name {name:?} is too long (a region name is at most 31 bytes: /gl-<name>-ctl)")); }
+    let ring = field(o, name, "ring_bytes")? as usize;
+    let v2 = v2_decl(o, name)?;
+    // the numbers of a cell table: a peer with no `v2` is a version 1 peer and needs them; with `v2` they may be left out (a peer that speaks 2 needs no table) but not half given
+    let table = if v2.is_some() && ["slots", "key_cap", "val_cap", "spins", "depth"].iter().all(|k| o.get(*k).is_none()) { None } else {
+        let (slots, key_cap, val_cap) = (field(o, name, "slots")?, field(o, name, "key_cap")?, field(o, name, "val_cap")?);
+        let (spins, depth) = (field(o, name, "spins")?, field(o, name, "depth")? as usize);
+        Some(Table { slots, key_cap: u32::try_from(key_cap).map_err(|_| "peers: `key_cap` is too big")?, val_cap: u32::try_from(val_cap).map_err(|_| "peers: `val_cap` is too big")?, spins, depth })
+    };
+    let sup = Supervisor::from_decl(name, o)?;
+    let declared_grants = match o.get("grants") {
+        None => None,
+        Some(g) => Some(g.as_array().filter(|a| a.iter().all(|x| x.as_str().map_or(false, |s| !s.is_empty()))).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
+            .ok_or_else(|| format!("peers: `grants` of {name:?} must be a list of non-empty strings (entity-id prefixes; \"*\" is every prefix)"))?),
+    };
+    // with a door secret a peer's namespace is declared: the seat mints the peer's token with it (`ns` claim), and a hello must carry that token
+    let declared = match auth {
+        None => None,
+        Some(a) => {
+            let ns = o.get("ns").and_then(J::as_str).filter(|n| !n.is_empty() && !n.contains("::") && *n != seat_ns).ok_or_else(|| format!("peers: `ns` of {name:?} must be the peer's namespace (a name without `::`, not {seat_ns:?}): the seat has a door secret, so a peer's token names the namespace it may own"))?;
+            std::fs::create_dir_all(&a.dir).map_err(|e| format!("peers: {}: {e}", a.dir.display()))?;
+            let mut claims = vec![("ns", json!(ns))];
+            if let Some(g) = &declared_grants { claims.push(("grants", json!(g))); }
+            let token = crate::jwt::mint_with(&a.secret, &format!("peer:{name}"), name, &claims, a.ttl, now)?;
+            crate::admin::replace_private(&a.dir.join(format!("{name}.token")), &token)?;
+            Some(ns.to_string())
+        }
+    };
+    // the names are THIS seat's (the owner declared them for it, or a route named it): what a dead seat left behind under them is removed first
+    for part in ["ctl", "sc"] { graphlink_shm::remove_region(&format!("/gl-{name}-{part}")).map_err(|e| format!("peers: {name}: {e}"))?; }
+    let mut ctl = Shm::create(format!("/gl-{name}-ctl"), ring).map_err(|e| format!("peers: {name}: {e}"))?;
+    // a peer with no `v2` is spoken to in version 1 as before: its cell table exists from now. A peer declared with `v2` gets one only if its hello settles on 1 (a v2 link makes no cell region)
+    let cells = match (&v2, &table) {
+        (None, Some(t)) => Some(Cells::create(format!("/gl-{name}-sc"), t.slots, t.key_cap, t.val_cap, epoch).map_err(|e| format!("peers: {name}: {e}"))?),
+        _ => None,
+    };
+    let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(v2.is_some()), initiator: true });
+    ctl.send(&link.open()).map_err(|e| format!("peers: {name}: {e}"))?;
+    Ok(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, table, v2, run2: None, clock0: Instant::now(), sent_now: 0, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1, sig_on: false, sig_sent: 0, sig_acked: 0 })
+}
+
 impl Peers {
     /// The fact `peers`: a list of `{name, ring_bytes, ...}`, each with an optional `grants` (a list of non-empty strings: entity-id prefixes the peer may write, `"*"` for every prefix; with a door secret it is minted into the peer's token as the `grants` claim, and a verified hello's claim reaches the write policy as the property `grants` of the `LinkWrite` question; no key, no claim, an empty list). Every number is the owner's; there are no defaults.
     /// - A version 1 peer (no `v2`): `slots, key_cap, val_cap` size the seat's cell table and `spins, depth` say how the seat reads the peer's; the seat makes `/gl-<name>-ctl` (the control rings) and `/gl-<name>-sc` (its cell table).
     /// - A peer with `v2: {queue_bytes, window, reassembly_bytes, stall_s}` is offered version 2 (events): `queue_bytes` is the most the transport may hold unsent before the seat stops encoding changes (they stay dirty and
     ///   are coalesced), `window` the most frames sent and not yet acknowledged, `reassembly_bytes` the most the seat holds of a value received in pieces, and `stall_s` how long (seconds) a reader's acknowledgements may stand
     ///   still before the link is dropped as `overloaded`. The table's five numbers may then be left out (a peer that speaks 2 needs none) but not half given; with them, a peer that speaks only 1 still gets a table.
-    pub fn from_fact(seat_ns: &str, v: &J, auth: Option<crate::admin::PeerAuth>, now: f64) -> Result<Peers, String> {
+    pub fn from_fact(seat_ns: &str, v: &J, auth: Option<crate::admin::PeerAuth>, routes: Option<&J>, now: f64) -> Result<Peers, String> {
+        let auth = auth.map(|a| AuthBits { secret: a.secret, dir: a.dir, ttl: a.ttl });
+        let routes = parse_routes(routes)?;
         let items = v.as_array().ok_or("peers: the fact must be a list of {name, ring_bytes, slots, key_cap, val_cap}")?;
         let mut list = vec![];
         for item in items {
             let o = item.as_object().ok_or("peers: each peer is an object {name, ring_bytes, slots, key_cap, val_cap}")?;
-            let name = o.get("name").and_then(J::as_str).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("peers: `name` of a peer must be letters, digits, `-` and `_`")?;
-            if format!("/gl-{name}-ctl").len() > 31 { return Err(format!("peers: the name {name:?} is too long (a region name is at most 31 bytes: /gl-<name>-ctl)")); }
-            let ring = field(o, name, "ring_bytes")? as usize;
-            let v2 = v2_decl(o, name)?;
-            // the numbers of a cell table: a peer with no `v2` is a version 1 peer and needs them; with `v2` they may be left out (a peer that speaks 2 needs no table) but not half given
-            let table = if v2.is_some() && ["slots", "key_cap", "val_cap", "spins", "depth"].iter().all(|k| o.get(*k).is_none()) { None } else {
-                let (slots, key_cap, val_cap) = (field(o, name, "slots")?, field(o, name, "key_cap")?, field(o, name, "val_cap")?);
-                let (spins, depth) = (field(o, name, "spins")?, field(o, name, "depth")? as usize);
-                Some(Table { slots, key_cap: u32::try_from(key_cap).map_err(|_| "peers: `key_cap` is too big")?, val_cap: u32::try_from(val_cap).map_err(|_| "peers: `val_cap` is too big")?, spins, depth })
-            };
-            let sup = Supervisor::from_decl(name, o)?;
-            let declared_grants = match o.get("grants") {
-                None => None,
-                Some(g) => Some(g.as_array().filter(|a| a.iter().all(|x| x.as_str().map_or(false, |s| !s.is_empty()))).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<_>>())
-                    .ok_or_else(|| format!("peers: `grants` of {name:?} must be a list of non-empty strings (entity-id prefixes; \"*\" is every prefix)"))?),
-            };
-            // with a door secret a peer's namespace is declared: the seat mints the peer's token with it (`ns` claim), and a hello must carry that token
-            let declared = match &auth {
-                None => None,
-                Some(a) => {
-                    let ns = o.get("ns").and_then(J::as_str).filter(|n| !n.is_empty() && !n.contains("::") && *n != seat_ns).ok_or_else(|| format!("peers: `ns` of {name:?} must be the peer's namespace (a name without `::`, not {seat_ns:?}): the seat has a door secret, so a peer's token names the namespace it may own"))?;
-                    std::fs::create_dir_all(&a.dir).map_err(|e| format!("peers: {}: {e}", a.dir.display()))?;
-                    let mut claims = vec![("ns", json!(ns))];
-                    if let Some(g) = &declared_grants { claims.push(("grants", json!(g))); }
-                    let token = crate::jwt::mint_with(&a.secret, &format!("peer:{name}"), name, &claims, a.ttl, now)?;
-                    crate::admin::replace_private(&a.dir.join(format!("{name}.token")), &token)?;
-                    Some(ns.to_string())
-                }
-            };
-            let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            // the names are THIS seat's (the owner declared them for it): what a dead seat left behind under them is removed first
-            for part in ["ctl", "sc"] { graphlink_shm::remove_region(&format!("/gl-{name}-{part}")).map_err(|e| format!("peers: {name}: {e}"))?; }
-            let mut ctl = Shm::create(format!("/gl-{name}-ctl"), ring).map_err(|e| format!("peers: {name}: {e}"))?;
-            // a peer with no `v2` is spoken to in version 1 as before: its cell table exists from now. A peer declared with `v2` gets one only if its hello settles on 1 (a v2 link makes no cell region)
-            let cells = match (&v2, &table) {
-                (None, Some(t)) => Some(Cells::create(format!("/gl-{name}-sc"), t.slots, t.key_cap, t.val_cap, epoch).map_err(|e| format!("peers: {name}: {e}"))?),
-                _ => None,
-            };
-            let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(v2.is_some()), initiator: true });
-            ctl.send(&link.open()).map_err(|e| format!("peers: {name}: {e}"))?;
-            list.push(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, table, v2, run2: None, clock0: Instant::now(), sent_now: 0, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.as_ref().map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1, sig_on: false, sig_sent: 0, sig_acked: 0 });
-            // the rings and the table exist now: the process the owner declared can attach
-            let nm = name.to_string();
-            if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&nm); }
+            let peer = build_peer(seat_ns, o, auth.as_ref(), now, epoch_now())?;
+            let name = peer.name.clone();
+            list.push(peer);
+            if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&name); }
         }
-        Ok(Peers { list, wanted: BTreeMap::new() })
+        Ok(Peers { list, wanted: BTreeMap::new(), seat_ns: seat_ns.to_string(), auth, routes, routed: BTreeSet::new(), route_failed: HashSet::new() })
+    }
+
+    /// A namespace the engine reads that no peer owns and a route covers: make the routed peer now and start its bridge (which dials the router and seeks the namespace). Once per namespace; a
+    /// failure is reported once and not tried again every turn.
+    fn route_new(&mut self) {
+        let mut served: HashSet<String> = HashSet::new();
+        served.insert("membrane".to_string());
+        for p in &self.list { if let Some(ns) = p.declared.clone().or_else(|| p.ns.clone()) { served.insert(ns); } }
+        served.extend(self.routed.iter().cloned());
+        served.extend(self.route_failed.iter().cloned());
+        let mut namespaces: BTreeSet<String> = BTreeSet::new();
+        for eid in self.wanted.keys() { if let Some((ns, _)) = eid.split_once("::") { if !served.contains(ns) { namespaces.insert(ns.to_string()); } } }
+        for ns in namespaces {
+            let Some(route) = self.routes.iter().find(|r| r.prefix == ns).cloned() else { continue };
+            let names: HashSet<String> = self.list.iter().map(|p| p.name.clone()).collect();
+            let name = route_name(&ns, &|n| names.contains(n));
+            let epoch = epoch_now();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            let token_path = self.auth.as_ref().map(|a| a.dir.join(format!("{name}.token")));
+            let o = route_entry(&route, &name, epoch, token_path.as_deref());
+            match build_peer(&self.seat_ns, &o, self.auth.as_ref(), now, epoch) {
+                Ok(mut peer) => {
+                    let pname = peer.name.clone();
+                    if let Some(sup) = peer.sup.as_mut() { sup.start(&pname); }
+                    self.list.push(peer);
+                    self.routed.insert(ns);
+                }
+                Err(e) => { eprintln!("cliffvm: route {ns}: {e}"); self.route_failed.insert(ns); }
+            }
+        }
     }
 
     /// One turn of every peer: take the frames that arrived, tell the engine what they mean, answer. Never waits.
@@ -263,6 +403,8 @@ impl Peers {
             let Some(eid) = n["eid"].as_str() else { continue };
             if let Some(e) = self.wanted.get_mut(eid) { let drop: Vec<&str> = n["props"].as_array().into_iter().flatten().filter_map(J::as_str).collect(); e.retain(|p| !drop.contains(&p.as_str())); if e.is_empty() { self.wanted.remove(eid); } }
         }
+        // a namespace the engine reads that no peer owns: make the routed peer for it now (the host resolver)
+        self.route_new();
         // the writes setters made to entities of other namespaces: each goes to the peer that owns the namespace (the id on the wire has its namespace, as every other op)
         let mine: Vec<String> = self.list.iter().filter_map(|p| p.ns.clone()).collect();
         for (id, prop, value, by) in h.take_forwarded(&|ns| mine.iter().any(|m| m == ns)) {
@@ -710,5 +852,62 @@ impl Peer {
         if let Some(ns) = self.ns.clone() { h.set_linked(&ns, false); }
         for (_, by) in std::mem::take(&mut self.waiting) { h.refuse(&by, format!("refused: {} left before it answered the write", self.ns.clone().unwrap_or_default())); }
         if let Some(eid) = self.eid() { h.write(&eid, "link", json!("gone"), WRITER); }
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    fn route_fact() -> J {
+        json!([{ "prefix": "kitchen", "router": "127.0.0.1:9", "bridge": "graphlink-bridge", "ttl": 8,
+                 "ring_bytes": 4096, "slots": 64, "key_cap": 128, "val_cap": 1024, "spins": 1000, "depth": 8,
+                 "restart_wait_s": 1.0, "max_restarts": 0, "reset_after_s": 1.0 }])
+    }
+
+    #[test]
+    fn a_route_becomes_a_peer_entry_that_seeks_the_router() {
+        let routes = parse_routes(Some(&route_fact())).unwrap();
+        let name = route_name("kitchen", &|_| false);
+        let o = route_entry(&routes[0], &name, 7, Some(Path::new("/tmp/x.token")));
+        let argv: Vec<&str> = o["run"]["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(argv.windows(2).any(|w| w[0] == "--seek" && w[1] == "kitchen"), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w[0] == "--seek-ttl" && w[1] == "8"), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w[0] == "--token-file" && w[1].ends_with("x.token")), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w[0] == "--remote-token-file") == false, "no remote token was given");
+        assert_eq!(o["ns"], json!("kitchen"));
+        assert_eq!(o["name"], json!(name));
+    }
+
+    #[test]
+    fn a_route_missing_the_owners_numbers_is_an_error() {
+        let bad = json!([{ "prefix": "k", "router": "h:1", "bridge": "b", "ttl": 8 }]);
+        assert!(parse_routes(Some(&bad)).is_err(), "a route with no numbers must be refused");
+        assert!(parse_routes(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_names_fit_a_region_and_do_not_collide() {
+        for prefix in ["kitchen", "averyveryverylongnamespacename", "x"] {
+            let n = route_name(prefix, &|_| false);
+            assert!(format!("/gl-{n}-ctl").len() <= 31, "{n}");
+        }
+        assert_eq!(route_name("kitchen", &|n| n == "r-kitchen"), "r-kitchen-2");
+    }
+
+    #[test]
+    fn a_wanted_foreign_namespace_with_a_route_makes_a_peer_once() {
+        // `true` stands in for the bridge: the point here is that the peer is made (rings, link, a supervised process), not the wire
+        let routes = json!([{ "prefix": "routedx", "router": "127.0.0.1:9", "bridge": "true", "ttl": 4,
+                              "ring_bytes": 4096, "slots": 8, "key_cap": 64, "val_cap": 64, "spins": 10, "depth": 4,
+                              "restart_wait_s": 1.0, "max_restarts": 0, "reset_after_s": 1.0 }]);
+        let mut peers = Peers::from_fact("membrane", &json!([]), None, Some(&routes), 0.0).unwrap();
+        assert!(peers.list.is_empty(), "no peer is made until something reads the namespace");
+        peers.wanted.insert("routedx::Thing:1".into(), vec!["p".into()]);
+        peers.route_new();
+        assert_eq!(peers.list.len(), 1, "a wanted namespace with a route gets a peer");
+        assert!(peers.routed.contains("routedx"));
+        peers.route_new();
+        assert_eq!(peers.list.len(), 1, "a second turn does not make another peer for the same namespace");
     }
 }

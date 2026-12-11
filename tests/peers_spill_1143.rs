@@ -30,7 +30,7 @@ impl World {
         let h = Host::open(o).unwrap();
         let entry = json!({"name": name, "ring_bytes": 65536, "slots": slots, "key_cap": 128, "val_cap": VAL_CAP, "spins": SPINS, "depth": DEPTH});
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let peers = Peers::from_fact("membrane", &json!([entry]), None, now).unwrap();
+        let peers = Peers::from_fact("membrane", &json!([entry]), None, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let mine = Cells::create(format!("/gl-{name}-pc"), 8, 128, VAL_CAP, 1).unwrap();
         let sc = CellsReader::attach(format!("/gl-{name}-sc")).unwrap();
