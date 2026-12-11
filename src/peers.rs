@@ -588,7 +588,14 @@ impl Peer {
             }
             // the SIGNAL channel (docs/signals.md): the peer subscribes from a seq (0 to start, or its last ack on reconnect). The
             // seat pushes `signal` ops in `push_signals` and holds un-acked ones (one-shot, at-least-once per subscribed client).
-            Event::Op(Op::Signals { since }) => { self.sig_on = true; self.sig_sent = since as u64; self.sig_acked = since as u64; }
+            // A (re)subscribe resumes at `since` (its last ack) — EXCEPT a `since` from an older seat/reconnect that is AHEAD of this seat's sequence:
+            // resuming there would skip every current signal and the reactor would never wake. Then replay the retained ones from 0 (at-least-once).
+            Event::Op(Op::Signals { since }) => {
+                let head = h.signals(0).into_iter().filter_map(|r| r["seq"].as_u64()).max().unwrap_or(0);
+                let asked = if since.is_finite() && since > 0.0 { since as u64 } else { 0 };
+                let from = if asked > head { 0 } else { asked };
+                self.sig_on = true; self.sig_sent = from; self.sig_acked = from;
+            }
             // the peer consumed every signal up to `seq`: the seat stops re-sending them
             Event::Op(Op::Ack { seq }) => { if seq as u64 > self.sig_acked { self.sig_acked = seq as u64; } }
             _ => {}

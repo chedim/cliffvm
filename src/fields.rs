@@ -850,6 +850,20 @@ impl Fields {
         let mut active: Vec<String> = vec![];
         let mut done: HashSet<String> = HashSet::new();
         let names: Vec<String> = self.load_order.iter().filter(|n| self.packs.contains_key(*n)).cloned().collect();
+        // EXPLICIT OWNERS (docs/c1f-layers.md): `EXPORT <Class>` names the owner of a class, so ownership does not depend on
+        // load order. The lexicographically first pack that exports a class owns it; another pack exporting the same class is refused.
+        let mut exported: HashMap<String, Vec<String>> = HashMap::new();
+        for (n, p) in &self.packs { for c in &p.exports { exported.entry(c.clone()).or_default().push(n.clone()); } }
+        let mut export_conflicts: HashMap<String, String> = HashMap::new();
+        for (c, mut ns) in exported {
+            ns.sort(); ns.dedup();
+            if let Some(win) = ns.first() {
+                owner.entry(c.clone()).or_insert_with(|| win.clone());
+                for loser in ns.iter().skip(1) {
+                    export_conflicts.entry(loser.clone()).or_insert_with(|| format!("pack {}: exports {}, which belongs to pack {} (it exports it too): one pack exports a class", loser, c, win));
+                }
+            }
+        }
         // THE VOCABULARY (docs/field-as-derivation.md): every getter and setter a LOADED pack declares (its props, the props its setters
         // write) — NOT just already-active packs. This is what lets a pack read a getter defined by a pack that imports it (a mutual
         // dependency through imports); otherwise the closure parks both for ever. A read defined by NO loaded pack at all is still refused.
@@ -865,6 +879,7 @@ impl Fields {
             let mut moved = false;
             for n in &names {
                 if done.contains(n) { continue; }
+                if let Some(why) = export_conflicts.get(n) { self.pack_errors.insert(n.clone(), why.clone()); continue; }
                 let p = &self.packs[n];
                 let ready = p.imports.iter().all(|(i, maj)| active.contains(i) && self.packs.get(i).map(|q| q.major()) == Some(*maj));
                 if !ready { continue; }
@@ -913,6 +928,7 @@ impl Fields {
         }
         for n in &names {
             if done.contains(n) { continue; }
+            if let Some(why) = export_conflicts.get(n) { self.pack_errors.insert(n.clone(), why.clone()); continue; }
             let p = &self.packs[n];
             let why = p.imports.iter().find_map(|(i, maj)| match self.packs.get(i) {
                 None => Some(format!("imports {} {}, which isn't loaded", i, maj)),
@@ -2760,14 +2776,6 @@ impl Fields {
                     props.insert("source_eid".into(), json!(src));
                     for (k, p) in [("path", "source_path"), ("mode", "source_mode")] { if let Some(v) = s.props.get(k) { props.insert(p.into(), v.clone()); } }
                 }
-            }
-            if cls == "Channel" && w.prop == "open" {
-                if let Some(c) = w.new.get("cmd").filter(|c| !c.is_null()) { self.emit_unchecked(core, work, &w.eid, "cmd", c.clone(), "driver:cmd", seq, now); }   // `open = {id, cmd}`: the cmd is kept on the entity, so a later open needs none
-            }
-            if cls == "Command" && w.prop == "run" {
-                if let Some(c) = w.new.get("cmd").filter(|c| !c.is_null()) { self.emit_unchecked(core, work, &w.eid, "cmd", c.clone(), "driver:cmd", seq, now); }   // `run = {id, cmd}`: the cmd is kept on the entity
-                // a run in flight reads `running` (proc.c1f `status`) until its receipt lands
-                self.emit_unchecked(core, work, &w.eid, "running", json!({"id": w.new.get("id").cloned().unwrap_or(J::Null), "started": now, "timeout_s": w.new.get("timeout_s").or(props.get("timeout_s")).cloned().unwrap_or(J::Null)   /* only what was STATED: a replay has no store, so the default is not read here */}), "driver:running", seq, now);
             }
             if w.writer.starts_with("script:") || w.writer.starts_with("peer") {
                 let id = w.new.get("id").cloned().unwrap_or(J::Null);

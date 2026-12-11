@@ -50,3 +50,22 @@ fn emptying_a_pack_removes_its_file() {
     assert!(!dir.join("packs/mem.c1f").exists(), "an emptied pack's file is removed");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_refused_text_is_not_mirrored_and_the_entity_keeps_the_text_that_runs() {
+    let dir = tmp("refuse");
+    let store = dir.join("seat.sqlite").to_string_lossy().to_string();
+    let good = "PACK mem 1\nNote:hi.text getter: 'hello'\n";
+    let bad = "PACK mem 1\nnot c1f at all\n";
+    let h = open(&store);
+    h.born("Pack:mem", "Pack", props(json!({})), "person");
+    h.write("Pack:mem", "text", json!(good), "person");
+    assert_eq!(std::fs::read_to_string(dir.join("packs/mem.c1f")).unwrap(), good);
+    assert!(h.engine().lock().unwrap().1.has_pack("mem"));
+    // a text that does not load: the file and the entity's text must both stay the text that runs
+    h.write("Pack:mem", "text", json!(bad), "person");
+    assert_eq!(std::fs::read_to_string(dir.join("packs/mem.c1f")).unwrap(), good, "the file keeps the text that runs");
+    assert_eq!(h.get("Pack:mem", "text"), json!(good), "the entity's text is the text that runs, not the refused one");
+    assert!(h.engine().lock().unwrap().1.has_pack("mem"), "the old pack still runs");
+    let _ = std::fs::remove_dir_all(&dir);
+}

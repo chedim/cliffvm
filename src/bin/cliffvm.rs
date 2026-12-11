@@ -32,7 +32,6 @@ fn main() {
                 libc::signal(libc::SIGINT, on_term as *const () as usize);
             }
             let code = cli::run(&r, &STOP);
-            cliffvm::channel::close_all();
             std::process::exit(code);
         }
         Err(e) => { eprintln!("cliffvm: {e}\n{}", cli::USAGE); std::process::exit(64); }

@@ -158,7 +158,6 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     }
     let fact = |n: &str| r.facts.iter().find(|(k, _)| k == n).map(|(_, v)| v);
     if let Some(n) = fact("effect_workers").and_then(|v| v.as_u64()) { h.set_effect_workers(n.max(1) as usize); }   // the cap on Command / File / Fetch effects running at once (default 4)
-    { let n = |k: &str| fact(k).and_then(|v| v.as_u64()).unwrap_or(0) as usize; if n("channel_max_open") > 0 || n("channel_buffer_kb") > 0 { cliffvm_channel_limits(n("channel_max_open"), n("channel_buffer_kb")); } }   // the channels' limits (channel.rs)
     if let Some(n) = fact("command_timeout_s").and_then(|v| v.as_f64()) { h.set_command_timeout(n); }   // the limit of a Command run that states no timeout_s (default 120 s)
     if let Some(n) = fact("warm_rows").and_then(|v| v.as_u64()) { h.set_warm_rows(n as usize); }   // how many lazy rows the warm boot loads in the background (default host::DEFAULT_WARM_ROWS; 0 = none)
     // the memory policy (docs/cliffvm.md, "Unload"): the budget, the fractions and the batch are the operator's boot facts; a fact left unnamed gets the launcher's default (10% of the machine's memory, a batch of 200, a hard line at 90%), see host.rs `MemoryConfig::with_defaults`
@@ -172,8 +171,8 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     if setter_log.is_some() { h.set_record_setters(true); }
     // TEST ONLY: MEMBRANE_TEST_RSS names a file that holds the resident size in bytes; the policy reads it at every drain instead of the process's own (unreadable: the real one)
     if let Ok(path) = std::env::var("MEMBRANE_TEST_RSS") { h.set_rss_reading(Box::new(move || std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse().ok()).or_else(host::process_rss))); }
-    if derivation { h.load_pack_dir(); } else { h.load_stored_packs(); }    // under derivation the model's packs are FILES (`<data-dir>/packs/*.c1f`, docs/field-as-derivation.md); the shipped `--root` packs win, the model's load on top. Non-derivation reads the store rows.
-    if !derivation { h.load_stored_entities(); } // then every other entity the model wrote — nothing under derivation: there are no non-Pack rows
+    if derivation { h.load_pack_dir(); h.note_stored_unloaded(); } else { h.load_stored_packs(); }    // derivation: the model's packs are FILES; LEGACY non-Pack rows still note as unloaded so reads open them
+    if !derivation { h.load_stored_entities(); } // then every other entity the model wrote
     h.rebuild();
     // the eval accounting (stats.rs): on unless `--fact eval_stats=false`; `Stats:eval` is told every `eval_stats_window_s` (default stats::DEFAULT_WINDOW_S); needs the shipped pack `stats`
     let has_pack = h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("stats");   // the pack that declares the class
@@ -373,7 +372,3 @@ pub fn serve(s: &ServeArgs, exe: &std::path::Path, stop: &AtomicBool) -> i32 {
     })
 }
 
-#[cfg(feature = "store")]
-fn cliffvm_channel_limits(max_open: usize, buffer_kb: usize) { crate::channel::set_limits(max_open, buffer_kb); }
-#[cfg(not(feature = "store"))]
-fn cliffvm_channel_limits(_: usize, _: usize) {}

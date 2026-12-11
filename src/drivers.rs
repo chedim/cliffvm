@@ -112,6 +112,156 @@ pub fn request(st: &Store, asker: &str, f: &str, path: &str) -> Poll {
 }
 pub fn key(st: &Store, f: &str, path: &str) -> String { format!("\u{2}{}\u{0}{}", f, resolve(&st.dir, path).display()) }
 
+// ---- native search (walk / grep; no shell, no external binary) ---------------------------------------------------------------------------------
+
+/// Directory names the search walk never enters (VCS, build output, deps): searching them is noise and slow.
+const SEARCH_SKIP_DIRS: [&str; 10] = [".git", "target", "node_modules", ".venv", "venv", "dist", "build", ".next", ".turbo", "vendor"];
+
+/// A getter's `walk(root, match, max)`: files under `root` whose relative path holds `match` (empty = every file).
+/// `grep(root, pattern, max)`: the lines of those files that hold `pattern`. Native, off the engine's thread.
+pub fn search(st: &Store, asker: &str, f: &str, a: &[J]) -> Poll {
+    let Some(root) = a.first().and_then(J::as_str) else { return Poll::Ready(Err(format!("{f}(root, pattern, max): a root path"))) };
+    let root = resolve(&st.dir, root);
+    let pat = a.get(1).and_then(J::as_str).unwrap_or("").to_string();
+    let max = a.get(2).and_then(J::as_u64).map(|n| n as usize).unwrap_or(200).clamp(1, 2000);
+    let key = search_key(st, f, a);
+    let f = f.to_string();
+    st.request_job(asker, key, false, Box::new(move || scan(&root, &f, &pat, max).map(|rows| vec![J::Array(rows)])))
+}
+
+pub fn search_key(st: &Store, f: &str, a: &[J]) -> String {
+    let root = a.first().and_then(J::as_str).map(|p| resolve(&st.dir, p).display().to_string()).unwrap_or_default();
+    format!("\u{2}{}\u{0}{}\u{0}{}\u{0}{}", f, root, a.get(1).and_then(J::as_str).unwrap_or(""), a.get(2).and_then(J::as_u64).unwrap_or(0))
+}
+
+/// The native scan behind `walk`/`grep` (pure, sync: the test calls it directly). Skips hidden and build directories, binary
+/// files and files over 4 MB; stops at `max` rows (walk: files, grep: matching lines). Paths are relative to `root`.
+pub fn scan(root: &std::path::Path, f: &str, pat: &str, max: usize) -> Result<Vec<J>, String> {
+    if !root.is_dir() { return Err(format!("{f}: not a directory: {}", root.display())); }
+    let mut out: Vec<J> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    'outer: while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut subdirs = Vec::new();
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if ft.is_dir() {
+                if name.starts_with('.') || SEARCH_SKIP_DIRS.contains(&name.as_str()) { continue; }
+                subdirs.push(e.path());
+                continue;
+            }
+            if !ft.is_file() { continue; }
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().into_owned();
+            if f == "walk" {
+                if pat.is_empty() || rel.contains(pat) {
+                    let m = e.metadata().ok();
+                    out.push(json!({"path": rel, "size": m.as_ref().map(|m| m.len()).unwrap_or(0), "mtime": m.as_ref().map(mtime).unwrap_or(J::Null)}));
+                    if out.len() >= max { break 'outer; }
+                }
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.len() > 4_000_000 { continue; }
+            let Ok(bytes) = std::fs::read(&p) else { continue };
+            if bytes.contains(&0) { continue; }                       // a binary file: no lines to grep
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            for (i, line) in text.lines().enumerate() {
+                if line.contains(pat) {
+                    out.push(json!({"path": rel, "line": i + 1, "text": line.chars().take(400).collect::<String>()}));
+                    if out.len() >= max { break 'outer; }
+                }
+            }
+        }
+        subdirs.sort();
+        subdirs.reverse();
+        stack.extend(subdirs);
+    }
+    Ok(out)
+}
+
+// ---- native git (read side; argv only, no shell) -----------------------------------------------------------------------------------------------
+
+/// A getter's `git(repo, what, arg)`: `status` (branch + `{xy, path}` entries), `diff` (the text, `arg` a rev/path), `log`
+/// (`{hash, subject}`, `arg` the count), `branches` (`{name, sha}`), `worktrees` (`{path, head, branch}`). Runs `git` with argv,
+/// never through a shell; the answers are parsed here, off the engine's thread.
+pub fn git(st: &Store, asker: &str, a: &[J]) -> Poll {
+    let Some(repo) = a.first().and_then(J::as_str) else { return Poll::Ready(Err("git(repo, what, arg): a repository path".into())) };
+    let repo = resolve(&st.dir, repo);
+    let what = a.get(1).and_then(J::as_str).unwrap_or("status").to_string();
+    let arg = a.get(2).cloned().unwrap_or(J::Null);
+    let key = git_key(st, a);
+    st.request_job(asker, key, false, Box::new(move || git_scan(&repo, &what, &arg).map(|row| vec![row])))
+}
+
+pub fn git_key(st: &Store, a: &[J]) -> String {
+    let repo = a.first().and_then(J::as_str).map(|p| resolve(&st.dir, p).display().to_string()).unwrap_or_default();
+    format!("\u{2}git\u{0}{}\u{0}{}\u{0}{}", repo, a.get(1).and_then(J::as_str).unwrap_or(""), a.get(2).map(|v| v.to_string()).unwrap_or_default())
+}
+
+/// The native git read (pure, sync: the test calls it directly). No shell: `git -C <repo> <args>`.
+pub fn git_scan(repo: &std::path::Path, what: &str, arg: &J) -> Result<J, String> {
+    if !repo.is_dir() { return Err(format!("git: not a directory: {}", repo.display())); }
+    let run = |args: &[&str]| -> Result<String, String> {
+        let o = std::process::Command::new("git").arg("-C").arg(repo).args(args)
+            .stdin(std::process::Stdio::null()).output().map_err(|e| format!("git: {e}"))?;
+        if !o.status.success() { return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())); }
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    match what {
+        "status" => {
+            let s = run(&["status", "--porcelain=v1", "-b"])?;
+            let mut branch = String::new();
+            let mut entries = Vec::new();
+            for line in s.lines() {
+                if let Some(b) = line.strip_prefix("## ") { branch = b.split("...").next().unwrap_or(b).to_string(); continue; }
+                if line.len() < 4 { continue; }
+                let (xy, path) = line.split_at(2);
+                entries.push(json!({"xy": xy.trim(), "path": path.trim()}));
+            }
+            Ok(json!({"branch": branch, "entries": entries}))
+        }
+        "diff" => {
+            let extra = arg.as_str().unwrap_or("");
+            let mut a = vec!["diff", "--no-color"];
+            if !extra.is_empty() { a.push(extra); }
+            Ok(J::String(run(&a)?))
+        }
+        "log" => {
+            let n = arg.as_u64().unwrap_or(20).clamp(1, 200).to_string();
+            let s = run(&["log", "--format=%h\t%s", "-n", &n])?;
+            Ok(J::Array(s.lines().filter(|l| !l.is_empty()).map(|l| {
+                let (hash, subject) = l.split_once('\t').unwrap_or((l, ""));
+                json!({"hash": hash, "subject": subject})
+            }).collect()))
+        }
+        "branches" => {
+            let s = run(&["for-each-ref", "--format=%(refname:short)\t%(objectname:short)", "refs/heads", "refs/remotes"])?;
+            Ok(J::Array(s.lines().filter(|l| !l.is_empty()).map(|l| {
+                let (name, sha) = l.split_once('\t').unwrap_or((l, ""));
+                json!({"name": name, "sha": sha})
+            }).collect()))
+        }
+        "worktrees" => {
+            let s = run(&["worktree", "list", "--porcelain"])?;
+            let mut out = Vec::new();
+            let mut cur = Map::new();
+            for line in s.lines().chain(std::iter::once("")) {
+                if line.is_empty() {
+                    if !cur.is_empty() { out.push(J::Object(std::mem::take(&mut cur))); }
+                    continue;
+                }
+                if let Some(p) = line.strip_prefix("worktree ") { cur.insert("path".into(), json!(p)); }
+                else if let Some(h) = line.strip_prefix("HEAD ") { cur.insert("head".into(), json!(h)); }
+                else if let Some(b) = line.strip_prefix("branch ") { cur.insert("branch".into(), json!(b.strip_prefix("refs/heads/").unwrap_or(b))); }
+            }
+            Ok(J::Array(out))
+        }
+        other => Err(format!("git(repo, what, arg): unknown what {other:?} (status, diff, log, branches, worktrees)")),
+    }
+}
+
 /// Folders the operating system wipes (a reboot, a battery restart): work done there is lost (the operator, 2026-11-12).
 const EPHEMERAL: [&str; 5] = ["/tmp", "/private/tmp", "/var/tmp", "/var/folders", "/private/var/folders"];
 
@@ -139,7 +289,7 @@ pub(crate) fn receipt(id: &J, rc: i64, head: String, extra: Map<String, J>) -> J
 }
 
 /// The driver verbs the engine runs: (class, verb).
-pub const VERBS: [(&str, &str); 20] = [("Channel", "open"), ("Channel", "send"), ("Channel", "read"), ("Channel", "close"), ("Cron", "arm"), ("File", "write"), ("File", "move"), ("File", "delete"), ("Command", "run"), ("Command", "stop"), ("Store", "run"), ("Http", "listen"), ("Request", "respond"), ("Request", "verify"), ("Request", "mint"), ("Request", "stream"), ("Request", "send"), ("Request", "end"), ("Fetch", "request"), ("SqlQuery", "run")];
+pub const VERBS: [(&str, &str); 14] = [("Cron", "arm"), ("File", "write"), ("File", "move"), ("File", "delete"), ("Store", "run"), ("Http", "listen"), ("Request", "respond"), ("Request", "verify"), ("Request", "mint"), ("Request", "stream"), ("Request", "send"), ("Request", "end"), ("Fetch", "request"), ("SqlQuery", "run")];
 
 /// Run one effect (the engine calls this for a write of a driver verb). `props` are the entity's.
 pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map<String, J>) {
@@ -214,128 +364,6 @@ pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map
         }
         ("Cron", "arm") => {                               // a timer (store.rs `arm_timer`): no effect thread; the host's loop fires it
             st.arm_timer(eid, &id, req.get("at").and_then(|a| a.as_f64()));
-        }
-        ("Channel", "open") | ("Channel", "send") | ("Channel", "read") | ("Channel", "close") => {   // a long-lived port to a program (channel.rs): its own thread, no worker slot (a send may wait for its answer)
-            let (req2, props2, dir2, verb2) = (req.clone(), props.clone(), dir.clone(), verb.to_string());
-            st.effect(eid, verb, Box::new(move |_, eid| crate::channel::run(eid, &verb2, &req2, &props2, &dir2)));
-        }
-        ("Command", "stop") => {
-            let killed = st.kill(eid);
-            st.effect(eid, verb, Box::new(move |_, _| receipt(&id, if killed { 0 } else { 1 },
-                if killed { "stopped".into() } else { "nothing was running".into() }, Map::new())));
-        }
-        ("Command", "run") => {
-            let cmd = req.get("cmd").or(props.get("cmd")).cloned().unwrap_or(J::Null);        // `run = {id, cmd}` starts a command in ONE write; else the entity's cmd
-            let cwd = props.get("cwd").and_then(|v| v.as_str()).map(|p| resolve(&dir, p)).unwrap_or(dir.clone());
-            let env_from: Vec<(String, String)> = props.get("env_from").and_then(|v| v.as_object())
-                .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default();
-            let args: Vec<String> = req.get("args").and_then(|a| a.as_array()).map(|a| a.iter().map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default();
-            let strange = std::iter::once(cwd.clone()).chain(args.iter().filter(|a| a.starts_with('/')).map(|a| resolve(&dir, a)))
-                .find(|p| ephemeral(p, &dir));
-            if let Some(bad) = strange {
-                let (id2, why) = (id.clone(), ephemeral_why(&bad));
-                st.effect_limited(eid, verb, Box::new(move |_, _| receipt(&id2, 2, why.clone(), Map::new())));
-                return;
-            }
-            let timeout_s = match timeout_of(st, req, props) {
-                Ok(t) => t,
-                Err(why) => { let id2 = id.clone(); st.effect_limited(eid, verb, Box::new(move |_, _| receipt(&id2, 2, why.clone(), Map::new()))); return; }
-            };
-            let req2 = req.clone();
-            st.effect_limited(eid, verb, Box::new(move |sh, eid| {
-                let mut c = match &cmd {
-                    J::Array(a) if !a.is_empty() => { let mut c = std::process::Command::new(a[0].as_str().unwrap_or_default()); for x in &a[1..] { c.arg(x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string())); } c }
-                    J::String(s) if !s.trim().is_empty() => { let mut c = std::process::Command::new("sh"); c.arg("-c").arg(s).arg("sh"); c }
-                    _ => return receipt(&id, 2, "a command needs `cmd` (an argument list, or a string for sh -c)".into(), Map::new()),
-                };
-                // `stdin` (text, optional): the child gets a piped stdin that is written on its own thread and then CLOSED; absent, stdin is null
-                let stdin_text: Option<String> = req2.get("stdin").and_then(|t| t.as_str()).map(|t| t.to_string());
-                let stdin_mode = if stdin_text.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() };
-                c.args(&args).current_dir(&cwd).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdin(stdin_mode);
-                std::os::unix::process::CommandExt::process_group(&mut c, 0);   // the child leads its own group: a timeout or a stop ends the whole tree
-                // the values handed over are SECRETS: whatever the child prints of them (a 401 page, a debug line) is masked before it reaches a chunk, a receipt or any row
-                let mut secrets: Vec<String> = Vec::new();
-                for (k, var) in &env_from {
-                    match std::env::var(var) { Ok(v) => { if v.chars().count() >= MIN_SECRET_CHARS { secrets.push(v.clone()); } c.env(k, v); } Err(_) => return receipt(&id, 2, format!("environment variable {} is not set (for {})", var, k), Map::new()) }
-                }
-                let mask = |t: String| -> String { secrets.iter().fold(t, |t, s| t.replace(s.as_str(), MASK)) };
-                let epoch = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                let (t_start, t_clock) = (epoch(), std::time::Instant::now());
-                let child = match c.spawn() { Ok(ch) => ch, Err(e) => return receipt(&id, 127, format!("{}", e), Map::new()) };
-                let pid = child.id() as i32;
-                // THE WATCHDOG: at the deadline SIGTERM to the group, after the grace SIGKILL; it ends when the run does (the channel closes)
-                let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-                let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let watchdog = { let flag = timed_out.clone(); std::thread::spawn(move || {
-                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(std::time::Duration::from_secs_f64(timeout_s.min(3.0e8))) {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        unsafe { libc::kill(-pid, libc::SIGTERM); }
-                        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(std::time::Duration::from_millis(KILL_GRACE_MS)) { unsafe { libc::kill(-pid, libc::SIGKILL); } }
-                    }
-                }) };
-                let slot = crate::store::child_slot(sh, eid);
-                let (mut out_r, mut err_r, in_w) = {
-                    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    *g = Some(child);
-                    let ch = g.as_mut().unwrap();
-                    (ch.stdout.take(), ch.stderr.take(), ch.stdin.take())
-                };
-                // the write is on its own thread: the child may fill its output pipes (read below) before it has read all of its input; dropping the handle closes the pipe (end of input)
-                let in_t = stdin_text.map(|text| std::thread::spawn(move || { if let Some(mut w) = in_w { let _ = std::io::Write::write_all(&mut w, text.as_bytes()); } }));
-                let err_t = std::thread::spawn(move || { let mut s = String::new(); if let Some(r) = err_r.as_mut() { let _ = std::io::Read::read_to_string(r, &mut s); } s });
-                // `partial: true`: what each read brings, cut at its last newline, is pushed as an outside birth `Chunk:<command>:<n>` ({cmd, id, n,
-                // data}) while the process runs; the unterminated tail goes at the end. The receipt below still carries the whole output.
-                let partial = req2.get("partial").and_then(|p| p.as_bool()).unwrap_or(false);
-                let h = Store::from_shared(sh);
-                let (mut all, mut held, mut n): (Vec<u8>, Vec<u8>, i64) = (Vec::new(), Vec::new(), 0);
-                let push = |bytes: &[u8], n: &mut i64| {
-                    *n += 1;
-                    let mut p = Map::new();
-                    p.insert("cmd".into(), json!(eid)); p.insert("id".into(), id.clone()); p.insert("n".into(), json!(*n));
-                    p.insert("data".into(), json!(mask(String::from_utf8_lossy(bytes).to_string())));
-                    h.push_inbound(format!("Chunk:{eid}:{n}"), "Chunk".into(), p);
-                };
-                if let Some(r) = out_r.as_mut() {
-                    let mut buf = [0u8; 16384];
-                    loop {
-                        match std::io::Read::read(r, &mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(k) => {
-                                all.extend_from_slice(&buf[..k]);
-                                if partial {
-                                    held.extend_from_slice(&buf[..k]);
-                                    if let Some(i) = cut_at(&held, &secrets) { let rest = held.split_off(i + 1); push(&held, &mut n); held = rest; }
-                                }
-                            }
-                        }
-                    }
-                }
-                if partial && !held.is_empty() { push(&held, &mut n); }
-                let out = mask(String::from_utf8_lossy(&all).to_string());
-                let err = mask(err_t.join().unwrap_or_default());
-                if let Some(t) = in_t { let _ = t.join(); }
-                let status = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|ch| ch.wait());
-                crate::store::child_done(sh, eid);
-                drop(done_tx);
-                let _ = watchdog.join();
-                let killed = timed_out.load(std::sync::atomic::Ordering::SeqCst);
-                let rc = if killed { TIMEOUT_RC } else { match status { Some(Ok(s)) => s.code().map(|c| c as i64).unwrap_or(-1), _ => -1 } };
-                let mut extra = Map::new();
-                extra.insert("timeout_s".into(), num_json(timeout_s));
-                if killed { extra.insert("killed".into(), json!(true)); }
-                extra.insert("stdout".into(), json!(out));
-                extra.insert("stderr".into(), json!(err));
-                let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
-                extra.insert("started".into(), json!(round3(t_start)));       // epoch seconds: reruns with the same output are told apart by them
-                extra.insert("finished".into(), json!(round3(epoch())));
-                extra.insert("ms".into(), json!(t_clock.elapsed().as_millis() as u64));
-                extra.insert("stdout_bytes".into(), json!(out.len()));
-                extra.insert("stderr_bytes".into(), json!(err.len()));
-                let head = if out.trim().is_empty() { err.clone() } else { out.clone() };
-                let mut rec = receipt(&id, rc, head, extra);
-                if killed { rec["status"] = json!("timeout"); }
-                rec
-            }));
         }
         ("File", v) => {
             let Some(path) = path else {
