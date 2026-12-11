@@ -41,7 +41,7 @@ impl World {
             dir = Some(d);
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-        let peers = Peers::from_fact("membrane", &json!([entry]), auth, now).unwrap();
+        let peers = Peers::from_fact("membrane", &json!([entry]), auth, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let mine = Cells::create(format!("/gl-{name}-pc"), 8, 128, 256, 1).unwrap();   // the peer's own table: the seat reads it, and the peer's acknowledgements go in it
         let sc = CellsReader::attach(format!("/gl-{name}-sc")).unwrap();
@@ -180,7 +180,7 @@ fn bad_grants_in_the_fact_stop_the_start_and_name_the_peer() {
     for bad in [json!("Lamp:"), json!([""]), json!([1]), json!(["Lamp:", ""])] {
         let entry = json!([{"name": "gbad", "ring_bytes": 65536, "slots": 8, "key_cap": 128, "val_cap": 256, "spins": SPINS, "depth": DEPTH, "ns": "tester", "grants": bad}]);
         let auth = cliffvm::admin::PeerAuth { secret: vec![7u8; 32], dir: std::env::temp_dir().join("cliffvm-grants-gbad"), ttl: 3600.0 };
-        let e = Peers::from_fact("membrane", &entry, Some(auth), 0.0).err().expect("a bad grants must stop the start");
+        let e = Peers::from_fact("membrane", &entry, Some(auth), None, 0.0).err().expect("a bad grants must stop the start");
         assert!(e.contains("grants") && e.contains("gbad"), "{e}");
     }
 }
