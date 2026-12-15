@@ -413,7 +413,7 @@ fn kinds_compatible(a: &str, b: &str) -> bool { a == b || (a == "Error" && !VALU
 /// (keep in step with `call`: a test reads its arms)
 pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
-    "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
+    "dot", "norm", "distance", "unit", "random", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
     "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "structure", "eval", "changes", "ordered", "by_value", "count_by",
@@ -1249,6 +1249,8 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         // why(x): the reason a null carries as text (`absent ...`, `error: ...`, `pending: ...`, the text of None('...')); None when x is not a reasoned null
         "why" => { argn(1)?; Ok(match &a[0] { V::Nil(r) | V::Error(r) => r.value(), _ => V::None }) }
         "dot" => { argn(2)?; let (x, y) = (vec_of(&a[0])?, vec_of(&a[1])?); if x.len() != y.len() { return Err(format!("dot: the vectors do not line up, have {} and {} numbers", x.len(), y.len())); } Ok(V::Float(x.iter().zip(&y).map(|(p, q)| p * q).sum())) }
+        // random(): a draw in [0, 1). The VM's only dice: a getter that reads it is cached like any other, so the draw belongs in a setter (its written value is what the journal replays)
+        "random" => { argn(0)?; Ok(V::Float(next_random())) }
         "norm" => { argn(1)?; Ok(V::Float(norm(&vec_of(&a[0])?))) }
         "distance" => { argn(2)?; Ok(V::Float(dist(&vec_of(&a[0])?, &vec_of(&a[1])?))) }
         "unit" => { argn(1)?; let x = vec_of(&a[0])?; let n = norm(&x); Ok(floats(if n > 1e-12 { x.iter().map(|v| v / n).collect() } else { x })) }
@@ -2195,4 +2197,19 @@ mod tests {
         big.sort_by(cmp_total);
         big.sort_by(|a, b| cmp_total(b, a));
     }
+}
+
+thread_local! { static RNG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// xorshift64*: a float in [0, 1) from 53 random bits. Seeded on first use from the clock and the thread; the browser build has no clock to seed from here, so it starts from a fixed odd constant.
+fn next_random() -> f64 {
+    RNG.with(|c| {
+        let mut x = c.get();
+        if x == 0 {
+            #[cfg(not(target_arch = "wasm32"))]
+            { x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0) ^ (std::process::id() as u64).rotate_left(32) ^ (c as *const _ as u64); }
+            if x == 0 { x = 0x9E37_79B9_7F4A_7C15; }
+        }
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27; c.set(x);
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    })
 }

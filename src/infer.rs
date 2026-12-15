@@ -444,6 +444,7 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "None" => { ar(0, 1); Ty::none() }
         "Error" => { ar(1, 1); Ty::error() }
         "dot" => { if ar(2, 2) { chk(0, Acc::List); chk(1, Acc::List); } Ty::float().null_if(any_null) }
+        "random" => { ar(0, 0); Ty::float() }
         "norm" => { if ar(1, 1) { chk(0, Acc::List); } Ty::float().null_if(any_null) }
         "distance" => { if ar(2, 2) { chk(0, Acc::List); chk(1, Acc::List); } Ty::float().null_if(any_null) }
         "unit" => { if ar(1, 1) { chk(0, Acc::List); } Ty::list(Ty::float()).null_if(any_null) }
