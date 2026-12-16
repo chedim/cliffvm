@@ -297,7 +297,7 @@ pub struct Core {
     /// THE ENGINE-PROVIDED PORT VALUES (docs/field-as-derivation.md, the full rewrite): the values the ENGINE provides for driver/host
     /// outputs, keyed `(eid, prop)`. A read of such a name returns this value (a getter's home) instead of an entity data cell — so the
     /// entity holds no cell for it. In-memory (a port value); a real object is read by its driver.
-    pub engine_values: HashMap<(String, String), J>,
+    pub engine_values: HashMap<String, HashMap<String, J>>,   // the port store, entity first: an entity's own cells are one lookup, never a walk over everyone's
     /// the touch clock's counter (see `Ent::touched`) and the classes' storage modes (shared with `Fields`)
     pub clock: std::sync::atomic::AtomicU64,
     pub storage: StorageMap,
@@ -468,7 +468,7 @@ impl<'a> expr::World for View<'a> {
                   return v;
               }
               // an engine-provided port value (a driver/host output): read it in place of a data cell (docs/field-as-derivation.md, the full rewrite)
-              if let Some(j) = self.core.engine_values.get(&(eid.to_string(), attr.to_string())) { return expr::from_json(j); }
+              if let Some(j) = self.core.engine_values.get(eid).and_then(|m| m.get(attr)) { return expr::from_json(j); }
               if let Some((src, cached)) = self.core.lazy_src_c(eid, attr) {
                   if cached { if let Some((v, _)) = self.core.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(eid.to_string(), attr.to_string())) { return v; } }
                   return self.core.lazy_value(self, eid, attr, &src);
