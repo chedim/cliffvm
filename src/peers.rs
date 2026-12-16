@@ -24,6 +24,26 @@ use graphlink_core::transport::Transport;
 use graphlink_shm::{cells::{CellState, Cells, CellsReader, Reclaim}, Shm};
 use serde_json::{json, Map, Value as J};
 
+/// The subscriptions of a peer, by what they name (`Peer::sub_index`).
+struct SubIndex<'a> { ids: HashMap<&'a str, Vec<&'a Option<Vec<String>>>>, prefixes: Vec<(&'a str, &'a Option<Vec<String>>)> }
+impl<'a> SubIndex<'a> {
+    fn new(subs: &'a [(Target, Option<Vec<String>>)]) -> SubIndex<'a> {
+        let mut ids: HashMap<&str, Vec<&Option<Vec<String>>>> = HashMap::new();
+        let mut prefixes: Vec<(&str, &Option<Vec<String>>)> = vec![];
+        for (t, p) in subs { match t { Target::Id(e) => ids.entry(e.as_str()).or_default().push(p), Target::Prefix(pf) => prefixes.push((pf.as_str(), p)) } }
+        SubIndex { ids, prefixes }
+    }
+    /// Whether some subscription covers the node.
+    fn covers(&self, eid: &str) -> bool { self.ids.contains_key(eid) || self.prefixes.iter().any(|(p, _)| eid.starts_with(p)) }
+    /// The props the peer named for a node, over every subscription that covers it: `None` when one of them names none (all of them).
+    fn wanted(&self, eid: &str) -> Option<Vec<String>> {
+        let named = self.ids.get(eid).into_iter().flatten().copied().chain(self.prefixes.iter().filter(|(p, _)| eid.starts_with(p)).map(|(_, n)| *n));
+        let mut out: Vec<String> = vec![];
+        for n in named { match n { None => return None, Some(v) => out.extend(v.iter().cloned()) } }
+        Some(out)
+    }
+}
+
 /// The first `n` bytes of `s`, on a character boundary (a feed row's `new`, clipped so a page fits the link).
 fn clip_text(s: &str, n: usize) -> String { if s.len() <= n { return s.to_string(); } let mut e = n; while !s.is_char_boundary(e) { e -= 1; } s[..e].to_string() }
 
@@ -686,10 +706,11 @@ impl Peer {
         for (t, _) in &self.subs { match t { Target::Id(e) => eids.push(e.clone()), Target::Prefix(p) => eids.extend(h.eids_with_prefix(p)) } }
         eids.sort();
         eids.dedup();
+        let index = self.sub_index();
         let mut seen: HashSet<String> = HashSet::new();
         for eid in eids {
             if foreign(&eid) { continue; }
-            let wanted = self.wanted_props(&eid);
+            let wanted = index.wanted(&eid);
             match h.entity_props(&eid) {
                 None => { if r.snap.remove(&eid).is_some() { r.revs.remove(&eid); r.owner.changed(&eid); } }
                 Some(props) => {
@@ -773,10 +794,12 @@ impl Peer {
         }
         eids.sort();
         eids.dedup();
+        let subs = std::mem::take(&mut self.subs);   // out of self for the turn: the index borrows them while the cells are written
+        let index = SubIndex::new(&subs);
         for eid in &eids {
             // a node another namespace owns is not the seat's to publish (a replica of the peer's own node would go straight back to it)
             if eid.split_once("::").map_or(false, |(ns, _)| ns != "membrane") { continue; }
-            let wanted = self.wanted_props(eid);
+            let wanted = index.wanted(eid);
             match h.entity_props(&eid) {
                 None => self.cell(&format!("{eid}\u{1}"), CellState::Gone, json!(null)),
                 Some(props) => {
@@ -788,24 +811,24 @@ impl Peer {
         // A cell the peer no longer has a claim to becomes Gone, so its slot can be reclaimed once the peer has seen it: the node was retired (its props too, not only its node cell), the peer
         // unsubscribed it (no subscription covers it any more), or the peer no longer names the prop. A prefix lists the loaded entities, so one that is merely unloaded still has its props.
         let mut exists: HashMap<String, bool> = HashMap::new();
+        let mut named: HashMap<String, Option<Vec<String>>> = HashMap::new();
         let mut stale: Vec<String> = vec![];
         for (k, (_, _, st)) in &self.published {
             if *st != CellState::Live { continue; }
             let Some((e, p)) = k.split_once('\u{1}') else { continue };
-            let covered = self.subs.iter().any(|(t, _)| match t { Target::Id(x) => x == e, Target::Prefix(pf) => e.starts_with(pf.as_str()) });
+            let covered = index.covers(e);
             let there = *exists.entry(e.to_string()).or_insert_with(|| h.entity_props(e).is_some());
-            let gone = !covered || !there || (!p.is_empty() && self.wanted_props(e).map_or(false, |w| !w.iter().any(|x| x == p)));
+            let gone = !covered || !there || (!p.is_empty() && named.entry(e.to_string()).or_insert_with(|| index.wanted(e)).as_ref().map_or(false, |w| !w.iter().any(|x| x == p)));
             if gone { stale.push(k.clone()); }
         }
+        drop(index);
+        self.subs = subs;
         stale.sort();
         for k in stale { self.cell(&k, CellState::Gone, json!(null)); }
     }
 
-    /// The props the peer named for a node, over every subscription that covers it: `None` when one of them names none (all of them).
-    fn wanted_props(&self, eid: &str) -> Option<Vec<String>> {
-        let named: Vec<&Option<Vec<String>>> = self.subs.iter().filter(|(t, _)| match t { Target::Id(e) => e == eid, Target::Prefix(p) => eid.starts_with(p.as_str()) }).map(|(_, p)| p).collect();
-        if named.iter().any(|p| p.is_none()) { None } else { Some(named.iter().filter_map(|p| p.as_ref()).flatten().cloned().collect()) }
-    }
+    /// The subscriptions indexed for one turn: a node is looked up, not compared with every subscription.
+    fn sub_index(&self) -> SubIndex<'_> { SubIndex::new(&self.subs) }
 
     /// Cells that are still Live or waiting for a slot: they need a turn of `publish` even when the peer has no subscription left.
     fn holds_cells(&self) -> bool { !self.pending.is_empty() || self.published.values().any(|(_, _, st)| *st == CellState::Live) }
