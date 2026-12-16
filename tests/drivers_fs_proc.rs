@@ -122,9 +122,15 @@ fn a_translated_methods_params_are_positional_words_and_stay_one_word() {
     assert_eq!(r["stdout"], json!("it's a b; echo pwned a b; echo pwned\n"));
 }
 
-// ---- no work under a temporary folder (the operator, 2026-11-12: a battery restart wiped work done under /tmp) ----
+// ---- a temporary folder is a folder like any other (the operator, 2026-12-15: the guard of 2026-11-12 is removed) ----
 
-fn refused_write(path: &str) -> J {
+fn temp_dir_of(tag: &str) -> std::path::PathBuf {
+    let p = std::path::PathBuf::from(format!("/tmp/cliffvm-noguard-{}-{}", std::process::id(), tag));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn write_result(path: &str) -> J {
     let d = dir();
     let (mut c, mut f) = world(&d);
     c.load("File:w".into(), "File".into(), json!({"path": path}).as_object().unwrap().clone(), None, 0.0);
@@ -134,26 +140,31 @@ fn refused_write(path: &str) -> J {
 }
 
 #[test]
-fn a_file_is_not_written_under_a_temporary_folder() {
-    for p in ["/tmp/work/a.txt", "/private/tmp/work/a.txt", "/var/tmp/a.txt", "/var/folders/xx/T/a.txt", "/private/var/folders/xx/T/a.txt"] {
-        let r = refused_write(p);
-        assert_eq!(r["rc"], json!(2), "{p}: {r}");
-        assert!(r["head"].as_str().unwrap().contains("temporary folder"), "{r}");
-        assert!(!std::path::Path::new(p).exists(), "{p} was written");
-    }
+fn a_file_is_written_under_a_temporary_folder() {
+    let t = temp_dir_of("write");
+    let p = t.join("a.txt");
+    let r = write_result(p.to_str().unwrap());
+    assert_eq!(r["rc"], json!(0), "{r}");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "x");
+    let q = std::env::temp_dir().join(format!("cliffvm-noguard-{}-os.txt", std::process::id()));
+    let r = write_result(q.to_str().unwrap());
+    assert_eq!(r["rc"], json!(0), "the OS temp folder too: {r}");
+    let _ = std::fs::remove_file(&q); let _ = std::fs::remove_dir_all(&t);
 }
 
 #[test]
-fn a_move_or_delete_into_or_out_of_a_temporary_folder_is_refused_too() {
+fn a_move_into_a_temporary_folder_works() {
     let d = dir();
+    let t = temp_dir_of("move");
     std::fs::write(d.join("keep.txt"), "x").unwrap();
     let (mut c, mut f) = world(&d);
     c.load("File:m".into(), "File".into(), json!({"path": d.join("keep.txt").to_str().unwrap()}).as_object().unwrap().clone(), None, 0.0);
-    put(&mut c, &mut f, "File:m", "move", json!({"id": "m", "to": "/tmp/elsewhere.txt"}), "model");
+    put(&mut c, &mut f, "File:m", "move", json!({"id": "m", "to": t.join("elsewhere.txt").to_str().unwrap()}), "model");
     land(&mut c, &mut f);
     let r = c.docs["File:m"].props.get("move_result").cloned().unwrap();
-    assert_eq!(r["rc"], json!(2), "{r}");
-    assert!(d.join("keep.txt").exists());
+    assert_eq!(r["rc"], json!(0), "{r}");
+    assert!(t.join("elsewhere.txt").exists() && !d.join("keep.txt").exists());
+    let _ = std::fs::remove_dir_all(&t);
 }
 
 #[test]
@@ -179,12 +190,11 @@ fn run_result(cwd: Option<&str>, args: J) -> J {
 }
 
 #[test]
-fn a_command_does_not_run_in_or_on_a_temporary_folder() {
+fn a_command_runs_in_and_on_a_temporary_folder() {
     let r = run_result(Some("/tmp"), json!(["hi"]));
-    assert_eq!(r["rc"], json!(2), "{r}");
-    assert!(r["head"].as_str().unwrap().contains("temporary folder"));
+    assert_eq!(r["rc"], json!(0), "{r}");
     let r = run_result(None, json!(["clone", "/private/tmp/wt"]));
-    assert_eq!(r["rc"], json!(2), "{r}");
+    assert_eq!(r["rc"], json!(0), "{r}");
     let r = run_result(None, json!(["hello", "world"]));
     assert_eq!(r["rc"], json!(0), "{r}");
 }
