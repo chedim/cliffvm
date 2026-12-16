@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "structure", "eval", "changes", "ordered", "by_value", "count_by",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -944,6 +944,8 @@ pub trait World {
     /// `eval(entity, text)`: evaluate a block of text with `this` = the entity, in the reader's own evaluation (what it reads is read by the reader). An Error value when it cannot be.
     fn eval_text(&self, _eid: &str, _src: &str) -> V { V::err("eval is not available in this evaluation") }
     /// `changes(since)`: the AUTHORED changes since the round `since` (#1143), `{head, rows: [{seq, eid, prop, new, by}]}`. Authored = outside + setter-origin; a getter recompute and a VIRTUAL entity are not changes.
+    /// `reads(eid)`: per getter, the cells it read last (`{getter: [{eid, prop}]}`); the picture of the graph's edges
+    fn reads(&self, _eid: &str) -> V { V::None }
     fn changes(&self, _since: i64) -> V { V::None }
 }
 
@@ -1331,6 +1333,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         // the keys of a dict, in the order it holds them; a read still pending is an empty list (as `pluck`)
         "keys" => { argn(1)?; match &a[0] { V::Dict(d) => Ok(V::List(d.iter().map(|(k, _)| V::Str(k.clone())).collect())), V::None | V::Nil(_) => Ok(V::List(vec![])), _ => Err("keys(d): d is a dict".into()) } }
         "eval" => { argn(2)?; match (&a[0], &a[1]) { (V::Str(id), V::Str(src)) | (V::Ent(id), V::Str(src)) => Ok(w.eval_text(id, src)), (V::None, _) | (V::Nil(_), _) | (_, V::None) | (_, V::Nil(_)) => Ok(V::None), _ => Err("eval(entity, text): an entity (this) and a text (a block: locals, then the value)".into()) } }
+        "reads" => { argn(1)?; match &a[0] { V::Str(id) | V::Ent(id) => Ok(w.reads(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("reads(eid): eid is an entity id".into()) } }
         "meta" => { argn(1)?; match &a[0] { V::Str(id) => Ok(w.meta(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("meta(eid): eid is an entity id".into()) } }
         "structure" => { argn(1)?; match &a[0] { V::Str(c) => Ok(w.structure(c)), V::None | V::Nil(_) => Ok(w.structure("")), _ => Err("structure(cls): cls is a class name ('' for every class)".into()) } }
         "changes" => { argn(1)?; let since = match &a[0] { V::Int(n) => *n, V::Float(f) => *f as i64, _ => 0 }; Ok(w.changes(since)) }
