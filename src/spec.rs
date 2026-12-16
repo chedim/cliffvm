@@ -73,7 +73,7 @@ pub fn run(spec: &J) -> Vec<String> {
     // as the previous round left it, to check that a getter reading a prop the entity ALSO holds reads the LIVE cell, not this one-round-stale copy.
     for p in spec.get("ports").and_then(|p| p.as_array()).cloned().unwrap_or_default() {
         let (eid, prop) = (p["eid"].as_str().unwrap_or("").to_string(), p["prop"].as_str().unwrap_or("").to_string());
-        c.engine_values.insert((eid, prop), p.get("value").cloned().unwrap_or(J::Null));
+        c.engine_values.entry(eid).or_default().insert(prop, p.get("value").cloned().unwrap_or(J::Null));
     }
     for g in spec.get("given").and_then(|g| g.as_array()).cloned().unwrap_or_default() {
         let (eid, cls) = (g["eid"].as_str().unwrap_or("").to_string(), g["class"].as_str().unwrap_or("").to_string());
