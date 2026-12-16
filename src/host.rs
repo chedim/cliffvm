@@ -1373,7 +1373,7 @@ impl Host {
             // derivation: a non-Pack OUTSIDE/derived value does not persist — it goes to the PORT store (the entity holds no graph cell)
             let mut g = self.eng();
             let (core, f, _) = &mut *g;
-            core.engine_values.insert((eid.to_string(), prop.to_string()), new.clone());
+            core.engine_values.entry(eid.to_string()).or_default().insert(prop.to_string(), new.clone());
             f.register_engine_prop(prop);
             return;
         }
@@ -1469,7 +1469,7 @@ impl Host {
     pub fn get(&self, eid: &str, prop: &str) -> J {
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
         if let Some(v) = self.eng().0.docs.get(eid).and_then(|e| e.props.get(prop).cloned()) { return v; }
-        if let Some(v) = self.eng().0.engine_values.get(&(eid.to_string(), prop.to_string())).cloned() { return v; }   // an engine-provided port value (docs/field-as-derivation.md)
+        if let Some(v) = self.eng().0.engine_values.get(eid).and_then(|m| m.get(prop)).cloned() { return v; }   // an engine-provided port value (docs/field-as-derivation.md)
         self.eng().0.lazy_get(eid, prop).unwrap_or(J::Null)   // a lazy getter is not held: it is evaluated by the read
     }
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
@@ -1478,7 +1478,7 @@ impl Host {
         let g = self.eng();
         let mut p = g.0.docs.get(eid).map(|e| e.props.clone());
         // the engine-provided PORT values of this entity are its cells too (docs/field-as-derivation.md): the LINK publishes them, so a peer sees them
-        for ((e, k), v) in g.0.engine_values.iter() { if e == eid { p.get_or_insert_with(Map::new).insert(k.clone(), v.clone()); } }
+        if let Some(m) = g.0.engine_values.get(eid) { for (k, v) in m.iter() { p.get_or_insert_with(Map::new).insert(k.clone(), v.clone()); } }
         p
     }
     /// Whether an entity exists: loaded, or stored and not loaded yet.
@@ -1515,7 +1515,7 @@ impl Host {
     pub fn provide(&self, eid: &str, prop: &str, value: J) {
         let mut g = self.eng();
         let (core, f, _) = &mut *g;
-        core.engine_values.insert((eid.to_string(), prop.to_string()), value);
+        core.engine_values.entry(eid.to_string()).or_default().insert(prop.to_string(), value);
         f.register_engine_prop(prop);
     }
     /// Whether the DERIVATION MODE is on (docs/field-as-derivation.md, the full rewrite).
@@ -1523,7 +1523,7 @@ impl Host {
     /// Drop an engine-provided port value (its driver's output is gone).
     pub fn unprovide(&self, eid: &str, prop: &str) {
         let mut g = self.eng();
-        g.0.engine_values.remove(&(eid.to_string(), prop.to_string()));
+        if let Some(m) = g.0.engine_values.get_mut(eid) { m.remove(prop); if m.is_empty() { g.0.engine_values.remove(eid); } }
     }
     /// The cap on the slow drivers' workers (Command, File, Fetch), the boot fact `effect_workers`.
     pub fn set_command_timeout(&self, s: f64) { if let Some(st) = &self.eng().0.store { st.set_command_timeout(s); } }
