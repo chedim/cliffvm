@@ -1568,6 +1568,7 @@ impl Fields {
         let mut ins: Vec<(String, String)> = reads.into_iter().filter(|(e, p)| !(e == eid && *p == g.prop)).collect();
         if reads_clock { ins.push((CLOCK.into(), String::new())); }
         ins.sort(); ins.dedup();
+        if ins.iter().all(|(e, _)| e.starts_with('\u{0}') || e.is_empty()) { core.getter_reads.remove(&key2); } else { core.getter_reads.insert(key2.clone(), ins.iter().filter(|(e, _)| !e.starts_with('\u{0}') && !e.is_empty()).cloned().collect()); }
         for k in &ins { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } self.deps.entry(k.clone()).or_default().insert(key.clone()); }
         if ins.is_empty() {
             if let Some(m) = self.reads.get_mut(eid) { if m.is_empty() { self.reads.remove(eid); } }
