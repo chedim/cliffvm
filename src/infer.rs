@@ -482,6 +482,7 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "startswith" | "endswith" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::bool() }
         "keys" => { ar(1, 1); Ty::list(Ty::text()) }
         "eval" => { ar(2, 2); Ty::any() }   // the value of a block of text: Any
+        "reads" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::dict() }   // {getter: [cells it read]}
         "meta" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::dict() }   // the names of an entity (#1143)
         "lines" | "words" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::list(Ty::text()) }
         "spans" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::list(Ty::dict()) }   // [{start, end, text}] (#1143)

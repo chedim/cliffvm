@@ -333,6 +333,8 @@ pub struct Core {
     pub nested_last: Vec<(String, Reason)>,
     /// the locals a getter's block bound in its last evaluation: (eid, prop) -> name -> value (a null shows its reason). `Why` prints them.
     pub locals: std::collections::BTreeMap<(String, String), serde_json::Map<String, J>>,
+    /// what each getter read in its last evaluation: (eid, prop) -> the (eid, prop) cells it read, sorted (`reads(eid)` shows them)
+    pub getter_reads: std::collections::BTreeMap<(String, String), Vec<(String, String)>>,
     order: Vec<Option<String>>,
     at: HashMap<String, usize>,
     pub triggers: Vec<Trig>,
@@ -422,6 +424,12 @@ thread_local! { pub static PAR: std::cell::Cell<bool> = const { std::cell::Cell:
 struct View<'a> { core: &'a Core }
 
 impl<'a> expr::World for View<'a> {
+    /// `reads(eid)`: per getter of the entity, the cells it read in its last evaluation, `{getter: [{eid, prop}, ...]}` (only getters that read something). Not tracked: it is a picture of the graph, read when asked.
+    fn reads(&self, eid: &str) -> V {
+        let eid = &*self.core.resolved(eid);
+        let lo = (eid.to_string(), String::new());
+        V::Dict(self.core.getter_reads.range(lo..).take_while(|(k, _)| k.0 == eid).map(|(k, rs)| (k.1.clone(), V::List(rs.iter().map(|(e, p)| V::Dict(vec![("eid".into(), V::Str(e.clone())), ("prop".into(), V::Str(p.clone()))])).collect()))).collect())
+    }
     fn changes(&self, since: i64) -> V {
         let head = self.core.changes.back().and_then(|c| c.get("seq").and_then(|s| s.as_i64())).unwrap_or(0);
         let rows: Vec<V> = self.core.changes.iter().filter(|c| c.get("seq").and_then(|s| s.as_i64()).unwrap_or(0) > since).map(|c| crate::expr::from_json(c)).collect();
@@ -545,6 +553,7 @@ pub const VECTOR_PROP: &str = "v";
 pub const CLASS_READ: &str = "\u{0}class";
 
 impl<'a> expr::World for Traced<'a> {
+    fn reads(&self, eid: &str) -> V { self.inner.reads(eid) }
     fn changes(&self, since: i64) -> V { self.inner.changes(since) }
     fn attr(&self, eid: &str, attr: &str) -> V {
         self.reads.borrow_mut().push((eid.to_string(), attr.to_string()));
@@ -656,7 +665,7 @@ pub enum Step {
 impl Core {
     pub fn new() -> Self {
         Core {
-            why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(),
+            why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
             inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
@@ -984,6 +993,9 @@ impl Core {
         for k in keys { self.nulled.remove(&k); }
         let keys: Vec<(String, String)> = self.locals.range(lo..).take_while(|(k, _)| k.0 == eid).map(|(k, _)| k.clone()).collect();
         for k in keys { self.locals.remove(&k); }
+        let lo = (eid.to_string(), String::new());
+        let keys: Vec<(String, String)> = self.getter_reads.range(lo..).take_while(|(k, _)| k.0 == eid).map(|(k, _)| k.clone()).collect();
+        for k in keys { self.getter_reads.remove(&k); }
         self.unloaded.insert(eid.to_string(), cls);
         true
     }
