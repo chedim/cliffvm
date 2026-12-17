@@ -63,7 +63,7 @@ pub type LazyMap = std::sync::Arc<Lazy>;
 pub struct Lazy { pub table: std::sync::RwLock<HashMap<(String, String), (String, bool)>>, pub cache: std::sync::Mutex<LazyCache> }
 /// A kept value of a cached lazy getter, (entity, property) -> (value, the cells it read), and for each cell the entries that read it. A change of a cell drops them (`invalidate`): nothing is recomputed.
 #[derive(Default)]
-pub struct LazyCache { entries: HashMap<(String, String), (V, Vec<(String, String)>)>, subs: HashMap<(String, String), Vec<(String, String)>> }
+pub struct LazyCache { entries: HashMap<(String, String), (V, Vec<(String, String)>)>, subs: HashMap<(String, String), std::collections::HashSet<(String, String)>> }
 impl LazyCache {
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn len(&self) -> usize { self.entries.len() }
@@ -71,16 +71,16 @@ impl LazyCache {
     fn put(&mut self, k: (String, String), v: V, mut reads: Vec<(String, String)>) {
         self.drop_key(&k);
         reads.sort(); reads.dedup();
-        for r in &reads { self.subs.entry(r.clone()).or_default().push(k.clone()); }
+        for r in &reads { self.subs.entry(r.clone()).or_default().insert(k.clone()); }
         self.entries.insert(k, (v, reads));
     }
     fn drop_key(&mut self, k: &(String, String)) {
-        if let Some((_, reads)) = self.entries.remove(k) { for r in reads { if let Some(l) = self.subs.get_mut(&r) { l.retain(|x| x != k); if l.is_empty() { self.subs.remove(&r); } } } }
+        if let Some((_, reads)) = self.entries.remove(k) { for r in reads { if let Some(l) = self.subs.get_mut(&r) { l.remove(k); if l.is_empty() { self.subs.remove(&r); } } } }
     }
     /// The cell `r` changed: the entries that read it are dropped.
     pub fn invalidate(&mut self, r: &(String, String)) {
         if self.entries.is_empty() { return; }
-        if let Some(ks) = self.subs.get(r).cloned() { for k in ks { self.drop_key(&k); } }
+        if let Some(ks) = self.subs.remove(r) { for k in ks { self.drop_key(&k); } }
     }
     /// The entity left the engine: what it kept goes with it.
     pub fn forget_entity(&mut self, eid: &str) {

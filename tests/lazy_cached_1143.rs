@@ -93,3 +93,25 @@ fn a_cached_getter_is_not_in_the_entitys_properties_and_cached_needs_lazy() {
     let e = f.set_pack("bad", "PACK bad 1\nBox.x cached getter: 1\n").unwrap_err();
     assert!(e.contains("lazy"), "{e}");
 }
+
+#[test]
+fn a_change_of_a_cell_that_thousands_of_kept_values_read_drops_them_all_in_linear_time() {
+    // Memo's seat sat at 99% CPU (2026-12-17): every peer write to a hot cell dropped its readers one by one, and each drop scanned the whole list of the readers of every cell it had read, so N readers cost N squared
+    const N: usize = 30_000;
+    let mut f = Fields::goalgraph();
+    f.set_pack("sc", "PACK sc 1\nBox.sees lazy cached getter: ${'Box:hot'}['n'] + this.n\n").unwrap();
+    let mut c = Core::new();
+    c.set_lazy(f.lazy_handle());
+    c.load("Box:hot".into(), "Box".into(), json!({"n": 1}).as_object().unwrap().clone(), None, 0.0);
+    for i in 0..N { c.load(format!("Box:r{i}"), "Box".into(), json!({"n": i}).as_object().unwrap().clone(), None, 0.0); }
+    let mut seq = 0;
+    f.rebuild(&mut c, 1.0, &mut seq);
+    for i in 0..N { assert_eq!(read(&mut c, &format!("${{'Box:r{i}'}}['sees']")), json!(1 + i as i64)); }
+    let kept = c.lazy_evals();
+    let t = std::time::Instant::now();
+    write(&mut c, &mut f, &mut seq, "Box:hot", "n", json!(2), json!(1));
+    let took = t.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "dropping {N} kept values took {took:?} (the bound is mine, tried, not decided)");
+    assert_eq!(read(&mut c, "${'Box:r7'}['sees']"), json!(9), "a dropped value is computed again, from the new cell");
+    assert_eq!(c.lazy_evals() - kept, 1, "and only that one");
+}
