@@ -2351,6 +2351,8 @@ impl Fields {
         self.compute_dirty_of(core, host, work, &w.eid, now, seq);
         self.driver_effect(core, work, &w, now, seq);
         self.mark(&w.eid, &w.prop);
+        // a property the entity did not hold is a change of its names: what read `meta` of it (tracked as a read of `parents`) runs again
+        if w.old.is_null() && !w.new.is_null() { self.mark(&w.eid, "parents"); }
         if w.prop == crate::vm::VECTOR_PROP { if let Some(c) = core.docs.get(&w.eid).map(|e| e.cls.clone()).filter(|c| core.is_mapped(c)) { self.mark_key(&(crate::vm::VECTORS_READ.to_string(), c)); } }
         // a `parents` write names kinds the entity did not have at its birth: the getters of those kinds are computed in this round (a getter
         // that gets a value then is an ordinary change: its setters fire)
