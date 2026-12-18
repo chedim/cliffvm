@@ -349,6 +349,9 @@ const FAULT_RETRIES_GETTER: usize = 8;
 #[derive(Clone, Debug)]
 pub struct GetterRecord { pub order: u64, pub round: u64, pub phase: u64, pub level: usize, pub same_level: usize, pub eid: String, pub cls: String, pub prop: String, pub us: u64, pub changed: bool }
 
+/// A setter run's undo log: the values it replaced (and whether the write took a place in `visited`), the entities it made, and where the queue and the output stood when it began.
+struct Undo { writes: Vec<(String, String, J, bool)>, births: Vec<String>, receipts: Vec<J>, work: usize, out: usize, seq: i64 }
+
 #[derive(Clone, Debug)]
 pub struct SetterRecord { pub order: u64, pub eid: String, pub trigger: String, pub name: String, pub pack: String, pub seq: i64, pub round: u64, pub phase: u64, pub depth: u32, pub ran: bool, pub reads: Vec<(String, String)>, pub writes: Vec<(String, String)> }
 
@@ -417,6 +420,8 @@ pub struct Fields {
     pub accepted: std::collections::HashMap<String, J>,
     /// (entity, prop) pairs written by the field in the current round (one outside write's react)
     pub visited: std::collections::HashSet<(String, String)>,
+    /// What the setter run in progress wrote and made, so an error can undo it (docs/waves.md, 5f).
+    undo: Option<Undo>,
     /// loop refusals: the write that was refused at a revisit, and why
     pub refusals: Vec<J>,
     /// every write the field made (getters, setters, receipts), in order, until the host drains it:
@@ -550,7 +555,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -1916,7 +1921,9 @@ impl Fields {
         self.refused_by.insert(eid.to_string(), (writer.to_string(), reason.clone()));
         *seq += 1;
         let r = Write { eid: eid.into(), prop: "refused".into(), new: json!(reason), old: J::Null, writer: "field:setter-error".into(), chain: json!({}), seq: *seq };
-        self.out.push(json!({"eid": r.eid, "prop": r.prop, "new": r.new, "writer": r.writer}));
+        let o = json!({"eid": r.eid, "prop": r.prop, "new": r.new, "writer": r.writer});
+        if let Some(u) = self.undo.as_mut() { u.receipts.push(o.clone()); }
+        self.out.push(o);
         core.hear(r, None, now);
     }
 
@@ -1968,6 +1975,7 @@ impl Fields {
             while core.changes.len() > 4096 { core.changes.pop_front(); }
         }
         core.hear(w.clone(), None, now);
+        if let Some(u) = self.undo.as_mut() { u.writes.push((w.eid.clone(), w.prop.clone(), w.old.clone(), check)); }
         if let Some(r) = self.rec_writes.as_mut() { r.push((w.eid.clone(), w.prop.clone())); }
         if self.getter_threads > 1 { self.commit_log.push((w.eid.clone(), w.prop.clone())); }
         if self.record_setters { self.depth_of.insert(w.seq, self.cur_depth + 1); }
@@ -2008,6 +2016,11 @@ impl Fields {
     /// recalculates once, after all have left (a getter reads the end state, as it did after the last of the separate rounds).
     pub fn remove_many(&mut self, core: &mut Core, host: &dyn Host, eids: &[String], now: f64, seq: &mut i64) {
         crate::span!("remove");
+        if self.forget(core, eids, now, seq) { self.new_round(); self.run(core, host, VecDeque::new(), now, seq); }
+    }
+
+    /// The entities leave the mirror and everything the field remembers of them; what read them is marked to recompute. False when none of them was there.
+    fn forget(&mut self, core: &mut Core, eids: &[String], now: f64, seq: &mut i64) -> bool {
         crate::gauge!("deps", self.deps.len());
         crate::gauge!("reads", self.reads.len());
         crate::gauge!("dirty", self.dirty.len());
@@ -2023,7 +2036,7 @@ impl Fields {
             self.known.remove(eid.as_str());
             gone.push((eid.as_str(), old));
         }
-        if gone.is_empty() { return; }
+        if gone.is_empty() { return false; }
         let names: std::collections::HashSet<&str> = gone.iter().map(|(e, _)| *e).collect();
         self.dirty.retain(|(_, e, _)| !names.contains(e.as_str()));
         // what its getters read is forgotten with it: a reload under another class must not run the old class's getters
@@ -2042,8 +2055,7 @@ impl Fields {
         }
         for (eid, old) in &gone { for (p, v) in old { self.mark(eid, p); self.mark_refs(p, v, &J::Null); } }
         self.dirty.retain(|(_, e, _)| !names.contains(e.as_str()));
-        self.new_round();
-        self.run(core, host, VecDeque::new(), now, seq);
+        true
     }
 
     /// Take a loaded entity out of the engine (`Core::unload`) and forget what the field remembers of it: its place among the known, its dirty getters, what its own getters
@@ -2368,13 +2380,18 @@ impl Fields {
                 // in written order; a FOR's list is read when the FOR is reached (it sees what the writes above made)
                 let (writes0, receipts0) = (self.writes, self.receipt_n);
                 let outer = std::mem::replace(&mut self.below, st_now.below.clone());
+                self.undo = Some(Undo { writes: vec![], births: vec![], receipts: vec![], work: work.len(), out: self.out.len(), seq: *seq });
                 let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &[], now, seq);
                 self.below = outer;
+                let undo = self.undo.take();
                 self.finish_record(core, &w, &name, i, true);
+                // a setter run that failed or was refused anywhere leaves nothing but its receipt
+                let failed = ran.is_err() || self.receipt_n != receipts0;
+                if failed { if let Some(u) = undo { self.rollback(core, work, u, now, seq); } }
                 if let Err(e) = ran {
-                    let reason = format!("error in setter {}: {}; the setter stopped there", name, e);
+                    let reason = format!("error in setter {}: {}; the setter made no change", name, e);
                     self.receipt(core, &w.eid, &name, reason, J::Null, seq, now);
-                } else if self.writes > writes0 && self.receipt_n == receipts0 {
+                } else if !failed && self.writes > writes0 {
                     // the setter's next GOOD run (it wrote, and was refused nowhere) clears the receipt it left earlier on this entity, if that is still what `refused` says
                     if let Some((by, reason)) = self.refused_by.get(&w.eid).cloned() {
                         if by == name {
@@ -2385,6 +2402,25 @@ impl Fields {
                 }
             }
             self.trigger_virtual = false;
+    }
+
+    /// A setter run that failed is undone (docs/waves.md, 5f): the values it replaced come back, the entities it made are gone, what it queued (the setters, getters and effects those writes
+    /// would have started) is dropped, and what read the cells it touched recomputes from the restored state.
+    fn rollback(&mut self, core: &mut Core, work: &mut VecDeque<Write>, u: Undo, now: f64, seq: &mut i64) {
+        work.truncate(u.work);
+        self.out.truncate(u.out);
+        self.out.extend(u.receipts.into_iter().filter(|o| o["eid"].as_str().map_or(false, |e| !u.births.iter().any(|b| b == e))));   // the receipts stand
+        core.changes.retain(|c| c["seq"].as_i64().map_or(true, |s| s <= u.seq));
+        for (eid, prop, old, checked) in u.writes.into_iter().rev() {
+            if u.births.contains(&eid) { continue; }
+            if checked { self.visited.remove(&(eid.clone(), prop.clone())); }
+            let cur = core.docs.get(&eid).and_then(|e| e.props.get(&prop).cloned()).unwrap_or(J::Null);
+            *seq += 1;
+            core.hear(Write { eid: eid.clone(), prop: prop.clone(), new: old.clone(), old: cur.clone(), writer: "field:undo".into(), chain: json!({}), seq: *seq }, None, now);
+            self.mark(&eid, &prop);
+            self.mark_refs(&prop, &cur, &old);
+        }
+        self.forget(core, &u.births, now, seq);
     }
 
     /// Close the window `step` opened for one setter run and keep its record.
@@ -2616,6 +2652,7 @@ impl Fields {
                 core.load(tgt.clone(), cls.to_string(), Default::default(), None, now);
                 let by = Self::cause_of(core, eid);
                 core.born_by.insert(tgt.clone(), by.clone());
+                if let Some(u) = self.undo.as_mut() { u.births.push(tgt.clone()); }
                 self.out.push(self.born_entry(core, &tgt, cls, &by));
                 self.birth(core, &tgt, now, seq);
             }
@@ -2706,6 +2743,7 @@ impl Fields {
             core.load(tgt.clone(), own.clone(), Default::default(), None, now);
             let by = Self::cause_of(core, eid);
             core.born_by.insert(tgt.clone(), by.clone());
+            if let Some(u) = self.undo.as_mut() { u.births.push(tgt.clone()); }
             if let Some(r) = self.rec_writes.as_mut() { r.push((tgt.clone(), "#born".to_string())); }
             self.out.push(self.born_entry(core, &tgt, &own, &by));
             self.birth(core, &tgt, now, seq);
