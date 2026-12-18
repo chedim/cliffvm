@@ -72,7 +72,7 @@ fn a_class_the_pack_does_not_own_or_import_is_refused_with_a_reason() {
     let (c, f) = run("    Thing:t1 = Nope(kind: 'in')\n    Thing:t2 = Goal(kind: 'in')\n    Thing:t3 = Thing(kind: 'ok')\n", json!({}));
     assert!(!c.docs.contains_key("Thing:t1"), "no pack owns Nope");
     assert!(!c.docs.contains_key("Thing:t2"), "goalgraph owns Goal and this pack does not import it");
-    assert_eq!(p(&c, "Thing:t3")["kind"], json!("ok"), "the line below still runs");
+    assert!(!c.docs.contains_key("Thing:t3"), "a refusal anywhere undoes the whole run (docs/waves.md, 5f): the good line below made nothing either");
     let why: Vec<String> = f.refusals.iter().map(|r| r["reason"].as_str().unwrap().to_string()).collect();
     assert!(why.iter().any(|w| w.starts_with("error:") && w.contains("Nope")), "{why:?}");
     assert!(why.iter().any(|w| w.contains("Goal") && w.contains("IMPORT")), "{why:?}");
