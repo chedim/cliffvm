@@ -916,6 +916,12 @@ impl Fields {
                 if let Some(why) = storage_conflict(n, p, &owner, &self.packs) { self.pack_errors.insert(n.clone(), why); continue; }
                 for c in p.virtuals.iter().chain(p.residents.iter()).chain(p.mapped.iter().map(|(c, _)| c)) { owner.entry(c.clone()).or_insert_with(|| n.clone()); }
                 for c in p.classes() { owner.entry(c).or_insert_with(|| n.clone()); }
+                // EXPORT (docs/c1f-layers.md, "A peer pack"): a class this pack defines or a pack it imports defines
+                if let Some(c) = p.exports.iter().find(|c| owner.get(*c).map_or(true, |o| o != n && !p.imports.iter().any(|(i, _)| i == o))) {
+                    let why = match owner.get(c) { Some(o) => format!("pack {n}: EXPORT {c}: pack {o} defines {c} and {n} does not import it: add IMPORT {o} {}", self.packs.get(o).map(|q| q.major()).unwrap_or(1)), None => format!("pack {n}: EXPORT {c}: no pack defines {c} (an export names a class this pack, or a pack it imports, defines)") };
+                    self.pack_errors.insert(n.clone(), why);
+                    continue;
+                }
                 active.push(n.clone());
             }
             if !moved { break; }

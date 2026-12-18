@@ -399,9 +399,6 @@ pub fn parse_full(src: &str) -> Result<Pack, String> {
     let (setters, getters) = parse_pack_as(&body, pack.name.as_deref() == Some(ROOT_PACK))?;
     pack.setters = setters;
     pack.getters = getters;
-    if let Some(c) = pack.exports.iter().find(|c| !pack.setters.iter().any(|s| s.cls == **c) && !pack.getters.iter().any(|g| g.cls == **c)) {
-        return Err(format!("EXPORT {c}: the pack declares nothing on {c} (an export names a class this pack defines: a getter or a setter)"));
-    }
     Ok(pack)
 }
 

@@ -31,13 +31,42 @@ fn ns_and_export_are_header_lines() {
 }
 
 #[test]
-fn an_export_names_a_class_the_pack_defines() {
-    let e = parse_full("PACK p 1\nEXPORT Thing\nOther.a getter: 1\n").unwrap_err();
-    assert!(e.contains("EXPORT Thing") && e.contains("declares nothing"), "{e}");
+fn an_export_is_one_class_per_line() {
     let e = parse_full("PACK p 1\nEXPORT\n").unwrap_err();
     assert!(e.contains("EXPORT needs a class name"), "{e}");
     let e = parse_full("PACK p 1\nEXPORT Thing Other\nThing.a getter: 1\n").unwrap_err();
     assert!(e.contains("one class per line"), "{e}");
+}
+
+fn open() -> Host {
+    let n = common::unique();
+    let mut o = Options::new(Some(std::env::temp_dir().join(format!("peerpack2-{}-{n}.sqlite3", std::process::id())).to_string_lossy().to_string()));
+    o.effects = false;
+    Host::open(o).unwrap()
+}
+
+#[test]
+fn an_export_names_a_class_the_pack_or_a_pack_it_imports_defines() {
+    let h = open();
+    h.load_pack("base", "PACK base 1\nThing.a getter: 1\nHidden.a getter: 1\n").unwrap();
+    h.load_pack("seat", "PACK seat 1\nIMPORT base 1\nNS seat\nEXPORT Thing\nOther.b getter: 2\nEXPORT Other\n").unwrap();
+    h.rebuild();
+    h.born("Thing:t", "Thing", props(json!({})), "person");
+    h.born("Hidden:h", "Hidden", props(json!({})), "person");
+    h.born("Other:o", "Other", props(json!({})), "person");
+    h.pump();
+    assert_eq!(h.exported_ids(), vec!["Other:o".to_string(), "Thing:t".to_string()], "an imported class exports; one the exporting pack does not name stays private");
+}
+
+#[test]
+fn an_export_of_a_class_nobody_it_imports_defines_refuses_the_pack() {
+    let h = open();
+    h.load_pack("base", "PACK base 1\nThing.a getter: 1\n").unwrap();
+    h.load_pack("lone", "PACK lone 1\nLoner.a getter: 1\n").unwrap();
+    let e = h.load_pack("seat", "PACK seat 1\nIMPORT base 1\nEXPORT Loner\nEXPORT Nothing\n").unwrap_err();
+    assert!(e.contains("EXPORT Loner") && e.contains("lone"), "a class of a pack it does not import: {e}");
+    let e = h.load_pack("seat2", "PACK seat2 1\nIMPORT base 1\nEXPORT Nothing\n").unwrap_err();
+    assert!(e.contains("EXPORT Nothing") && e.contains("defines"), "a class nobody defines: {e}");
 }
 
 #[test]
