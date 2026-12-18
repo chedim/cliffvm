@@ -104,8 +104,8 @@ write Box:a.go = 2
 absent Thing:t1
 -- goalgraph owns Goal and this pack does not import it
 absent Thing:t2
--- the line below still runs
-reads Thing:t3.kind = "ok"
+-- a refusal anywhere undoes the whole run: the good line below did not stay
+absent Thing:t3
 
 test a null or bad key creates nothing
 PACK t 1
