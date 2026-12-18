@@ -1484,6 +1484,18 @@ impl Host {
     /// Whether an entity exists: loaded, or stored and not loaded yet.
     pub fn exists(&self, eid: &str) -> bool { let e = self.eng(); e.0.docs.contains_key(eid) || e.0.unloaded.contains_key(eid) }
     /// The ids of the LOADED entities that start with `prefix`, sorted (a lazy class that was never referenced may list none: the rule of `instances`).
+    /// Is this entity shown to the peers that import the pack: is its OWN class (not a class in `parents`) one an active pack `EXPORT`s?
+    pub fn is_exported(&self, eid: &str) -> bool {
+        let e = self.eng();
+        e.0.docs.get(eid).map(|d| d.cls.as_str()).or_else(|| e.0.unloaded.get(eid).map(String::as_str)).map_or(false, |c| e.1.is_exported_class(c))
+    }
+    /// Every exported entity, loaded or stored, in order.
+    pub fn exported_ids(&self) -> Vec<String> {
+        let e = self.eng();
+        let mut v: Vec<String> = e.0.docs.iter().map(|(k, d)| (k, d.cls.as_str())).chain(e.0.unloaded.iter().map(|(k, c)| (k, c.as_str()))).filter(|(_, c)| e.1.is_exported_class(c)).map(|(k, _)| k.clone()).collect();
+        v.sort(); v.dedup();
+        v
+    }
     pub fn eids_with_prefix(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = self.eng().0.docs.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
         v.sort();

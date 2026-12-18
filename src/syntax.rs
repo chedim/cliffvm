@@ -299,6 +299,10 @@ pub struct Pack {
     pub name: Option<String>,
     pub version: String,
     pub imports: Vec<(String, u32)>,
+    /// `NS <namespace>`: the namespace a peer pack's peer owns (docs/c1f-layers.md, "A peer pack")
+    pub ns: Option<String>,
+    /// `EXPORT <Class>` header lines: the classes whose entities this pack shows to the peers that import it (docs/c1f-layers.md, "A peer pack")
+    pub exports: Vec<String>,
     /// `VIRTUAL <Class>` / `RESIDENT <Class>` header lines: the classes this pack declares RAM-only / always loaded (docs/cliffvm.md, "Storage modes")
     pub virtuals: Vec<String>,
     pub residents: Vec<String>,
@@ -340,6 +344,22 @@ pub fn parse_full(src: &str) -> Result<Pack, String> {
             let major = match it.next() { Some(m) => m.parse::<u32>().map_err(|_| format!("line {}: IMPORT {} needs a major version number", n + 1, name))?, None => 1 };
             pack.imports.push((name.to_string(), major));
             body.push('\n');
+        } else if line == "NS" || line.starts_with("NS ") {
+            let mut it = line.split_whitespace().skip(1);
+            let ns = it.next().ok_or(format!("line {}: NS needs a namespace (`NS os`)", n + 1))?;
+            if it.next().is_some() { return Err(format!("line {}: NS takes one namespace", n + 1)); }
+            if !ns.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return Err(format!("line {}: NS {}: a namespace is letters, digits and underscores", n + 1, ns)); }
+            if pack.ns.is_some() { return Err(format!("line {}: NS is given once", n + 1)); }
+            pack.ns = Some(ns.to_string());
+            body.push('\n');
+        } else if line == "EXPORT" || line.starts_with("EXPORT ") {
+            let mut it = line.split_whitespace().skip(1);
+            let class = it.next().ok_or(format!("line {}: EXPORT needs a class name (one class per line: `EXPORT Class`)", n + 1))?;
+            if it.next().is_some() { return Err(format!("line {}: EXPORT takes one class per line: `EXPORT {}`, then another line for the next class", n + 1, class)); }
+            if !class.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return Err(format!("line {}: EXPORT {}: a class name is letters, digits and underscores", n + 1, class)); }
+            reserved_class(class, n + 1, false)?;
+            if !pack.exports.iter().any(|c| c == class) { pack.exports.push(class.to_string()); }
+            body.push('\n');
         } else if line == "VIRTUAL" || line.starts_with("VIRTUAL ") || line == "RESIDENT" || line.starts_with("RESIDENT ") {
             // a STORAGE MODE of a class (docs/cliffvm.md, "Storage modes"): one class per line, declared by the pack that owns the class
             let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
@@ -379,6 +399,9 @@ pub fn parse_full(src: &str) -> Result<Pack, String> {
     let (setters, getters) = parse_pack_as(&body, pack.name.as_deref() == Some(ROOT_PACK))?;
     pack.setters = setters;
     pack.getters = getters;
+    if let Some(c) = pack.exports.iter().find(|c| !pack.setters.iter().any(|s| s.cls == **c) && !pack.getters.iter().any(|g| g.cls == **c)) {
+        return Err(format!("EXPORT {c}: the pack declares nothing on {c} (an export names a class this pack defines: a getter or a setter)"));
+    }
     Ok(pack)
 }
 

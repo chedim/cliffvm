@@ -491,6 +491,8 @@ pub struct Fields {
     skipped: std::collections::BTreeMap<(String, String, String, String), String>,
     /// class -> its storage mode, from the active owner packs' VIRTUAL / RESIDENT header lines (`compose`)
     storage: crate::vm::StorageMap,
+    /// the classes the active packs `EXPORT`: their entities are shown to the peers that import the pack
+    exported: std::collections::HashSet<String>,
     members: crate::vm::MembersMap,
     facets: crate::vm::FacetMap,
     lazy: crate::vm::LazyMap,
@@ -545,6 +547,8 @@ impl Fields {
     /// The classes declared with this storage mode.
     pub fn classes_with(&self, s: Storage) -> Vec<String> { let mut v: Vec<String> = self.storage.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, m)| **m == s).map(|(c, _)| c.clone()).collect(); v.sort(); v }
     /// The storage mode of a class (its own class, the eid's): what its OWNER pack declared; Lazy when none did.
+    /// Is `cls` a class an active pack `EXPORT`s?
+    pub fn is_exported_class(&self, cls: &str) -> bool { self.exported.contains(cls) }
     pub fn storage_of(&self, cls: &str) -> Storage { self.storage.read().unwrap_or_else(|e| e.into_inner()).get(cls).copied().unwrap_or(Storage::Lazy) }
     /// The class table the engine's core reads too (`Core::storage`): one shared map, written by `compose`.
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
@@ -558,7 +562,7 @@ impl Fields {
         let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            owner: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -995,6 +999,7 @@ impl Fields {
         *self.storage.write().unwrap_or_else(|e| e.into_inner()) = modes;
         *self.mapped.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].mapped.iter().cloned()).collect();
         self.owner = owner;
+        self.exported = active.iter().flat_map(|n| self.packs[n].exports.iter().cloned()).collect();
         {   // what `meta(eid)` names: the getters and the setters of each class
             let mut m: HashMap<String, (Vec<String>, Vec<(String, String)>)> = HashMap::new();
             for g in &getters { let e = m.entry(g.cls.clone()).or_default(); if !e.0.contains(&g.prop) { e.0.push(g.prop.clone()); } }
