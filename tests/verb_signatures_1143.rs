@@ -132,6 +132,21 @@ fn a_verb_with_no_declaration_is_written_as_before() {
 }
 
 #[test]
+fn meta_lists_the_getters_nothing_else_reads_as_uncovered() {
+    use cliffvm::host::{Host, Options};
+    let mut o = Options::new(None);
+    o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("unc", "PACK unc 1\nBox.raw getter: 1\nBox.rows getter: this.raw + 1\nBox.answer getter: this.rows + 1\nBox.other getter: 7\nBox.ul getter: meta(this.eid)['uncovered']\n").unwrap();
+    h.born("Box:a", "Box", Default::default(), "person");
+    h.rebuild();
+    let u = h.get("Box:a", "ul");
+    let mut names: Vec<String> = u.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, vec!["answer", "other", "ul"], "raw and rows are read by another getter, so they are covered: {u}");
+}
+
+#[test]
 fn meta_lists_the_declared_verbs_of_the_entitys_classes_with_their_arguments_and_doc() {
     use cliffvm::host::{Host, Options};
     let mut o = Options::new(None);

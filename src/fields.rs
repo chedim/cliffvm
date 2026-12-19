@@ -396,7 +396,7 @@ pub struct Fields {
     pub derivation: bool,
     /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the read-graph sinks (no getter, no setter reads them), recomputed at
     /// each `compose`. An uncovered getter that recomputes to a new value is a SIGNAL for the reactive loop.
-    uncovered: std::collections::HashSet<(String, String)>,
+    uncovered: crate::vm::UncoveredMap,
     /// THE SIGNAL LOG: the uncovered getters that reevaluated, batched as `{seq, eid, cls, prop, value}` (bounded, like the journal).
     /// The reactor reads it (via the host) instead of the authored change feed.
     pub sink_log: std::collections::VecDeque<J>,
@@ -555,6 +555,7 @@ impl Fields {
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
     pub fn members_handle(&self) -> crate::vm::MembersMap { self.members.clone() }
     pub fn verbs_handle(&self) -> crate::vm::VerbsMap { self.verbs.clone() }
+    pub fn uncovered_handle(&self) -> crate::vm::UncoveredMap { self.uncovered.clone() }
     /// E2: the class -> definitions+owner map the core reads at `structure(cls)`.
     pub fn facets_handle(&self) -> crate::vm::FacetMap { self.facets.clone() }
     /// The lazy getters of the loaded packs (the core reads them at a read: `Core::set_lazy`).
@@ -691,10 +692,10 @@ impl Fields {
     /// Recompute the uncovered set from the current getters/setters; remember the ones that BECAME uncovered (they lost their last
     /// reader: their current value is now unhandled and is to be signaled, docs/field-as-derivation.md).
     fn refresh_uncovered(&mut self) {
-        let old = std::mem::take(&mut self.uncovered);
         let new: std::collections::HashSet<(String, String)> = self.uncovered_getters().into_iter().collect();
-        for k in new.difference(&old) { self.pending_uncovered.push(k.clone()); }
-        self.uncovered = new;
+        let mut slot = self.uncovered.write().unwrap_or_else(|e| e.into_inner());
+        for k in new.difference(&slot) { self.pending_uncovered.push(k.clone()); }
+        *slot = new;
     }
 
     /// Emit a signal for each getter that BECAME uncovered (its current value is now unhandled). Called by the host after a drain.
@@ -1897,7 +1898,7 @@ impl Fields {
         // equal recompute does not.
         {
             let cls = core.docs.get(eid).map(|e| e.cls.clone()).unwrap_or_default();
-            if self.uncovered.contains(&(cls.clone(), prop.to_string())) {
+            if self.uncovered.read().unwrap_or_else(|e| e.into_inner()).contains(&(cls.clone(), prop.to_string())) {
                 let old = core.docs.get(eid).and_then(|d| d.props.get(prop));
                 if old != Some(&new) {
                     self.sink_seq += 1;
