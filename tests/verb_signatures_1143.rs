@@ -131,6 +131,57 @@ fn a_verb_with_no_declaration_is_written_as_before() {
     assert_eq!(std::fs::read_to_string(d.join("n.txt")).unwrap(), "hi\n");
 }
 
+const TYPED: &str = "PACK typed 1\nPROP Box.n: number\nPROP Box.on: bool\nPROP Box.tags: list of text\nPROP Box.owner: Person\nBox.kind getter: 'box'\nPerson.kind getter: 'person'\n";
+
+fn typed_host() -> cliffvm::host::Host {
+    use cliffvm::host::{Host, Options};
+    let mut o = Options::new(None);
+    o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("typed", TYPED).unwrap();
+    h.born("Box:a", "Box", Default::default(), "person");
+    h.born("Person:p", "Person", Default::default(), "person");
+    h.rebuild();
+    h
+}
+
+#[test]
+fn a_write_of_a_declared_property_with_the_wrong_type_is_refused_and_a_right_one_or_a_clear_is_applied() {
+    let h = typed_host();
+    h.write("Box:a", "n", json!("abc"), "person");
+    h.write("Box:a", "on", json!("yes"), "person");
+    h.write("Box:a", "tags", json!(["a", 2]), "person");
+    h.write("Box:a", "owner", json!("Person:nobody"), "person");
+    for p in ["n", "on", "tags", "owner"] { assert_eq!(h.get("Box:a", p), J::Null, "{p} was refused"); }
+    let r = h.get("Box:a", "refused").to_string();
+    assert!(r.contains("owner") && r.contains("Person"), "the receipt names the property and the type: {r}");
+    h.write("Box:a", "n", json!(3), "person");
+    h.write("Box:a", "on", json!(true), "person");
+    h.write("Box:a", "tags", json!(["a", "b"]), "person");
+    h.write("Box:a", "owner", json!("Person:p"), "person");
+    assert_eq!(h.get("Box:a", "n"), json!(3));
+    assert_eq!(h.get("Box:a", "on"), json!(true));
+    assert_eq!(h.get("Box:a", "tags"), json!(["a", "b"]));
+    assert_eq!(h.get("Box:a", "owner"), json!("Person:p"));
+    h.write("Box:a", "n", J::Null, "person");
+    assert_eq!(h.get("Box:a", "n"), J::Null, "a clear is allowed");
+    h.write("Box:a", "other", json!("anything"), "person");
+    assert_eq!(h.get("Box:a", "other"), json!("anything"), "an undeclared property takes any value");
+}
+
+#[test]
+fn meta_lists_the_declared_property_types_and_a_bad_declaration_is_refused_by_the_loader() {
+    let h = typed_host();
+    h.load_pack("tl", "PACK tl 1\nIMPORT typed 1\nBox.tl getter: meta(this.eid)['types']\n").unwrap();
+    h.rebuild();
+    let t = h.get("Box:a", "tl");
+    assert!(t.as_array().unwrap().contains(&json!({"prop": "n", "type": "number"})) && t.as_array().unwrap().contains(&json!({"prop": "tags", "type": "list of text"})), "{t}");
+    let e = h.load_pack("bad", "PACK bad 1\nPROP Box.z: wat\n").err().unwrap();
+    assert!(e.contains("unknown type"), "{e}");
+    let e = h.load_pack("bad2", "PACK bad2 1\nPROP Box.n: text\nPROP Box.n: number\n").err().unwrap();
+    assert!(e.contains("declared twice"), "{e}");
+}
+
 #[test]
 fn meta_lists_the_getters_nothing_else_reads_as_uncovered() {
     use cliffvm::host::{Host, Options};

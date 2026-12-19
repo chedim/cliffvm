@@ -453,7 +453,7 @@ impl Host {
         }
         let mut fields = Fields::goalgraph();
         core.mapped = fields.mapped_handle();
-        core.members = fields.members_handle(); core.verbs = fields.verbs_handle(); core.uncovered = fields.uncovered_handle(); core.facets = fields.facets_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
+        core.members = fields.members_handle(); core.verbs = fields.verbs_handle(); core.uncovered = fields.uncovered_handle(); core.props = fields.props_handle(); core.facets = fields.facets_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
         fields.inbound_by_host = true;
         fields.recall = true;   // the guard of `recall:dials`: a write that fails its guard is put back (fields.rs `recall_on`)
         fields.calls_refused = true;
@@ -560,8 +560,16 @@ impl Host {
     /// An outside write of `v` to an entity of a MAPPED class, in its compact form; any other write passes as it is. A refusal (not a list of numbers, the wrong dimension) is
     /// told by a receipt on the entity (`refused`) and returns Err; the very same stored values are a no-op (Err too: nothing to do, nothing to journal).
     fn vector_form(&self, eid: &str, prop: &str, new: J, ts: f64) -> Result<J, ()> {
-        if prop != crate::vm::VECTOR_PROP || self.mapped_class(eid).is_none() { return Ok(new); }
         self.ensure_loaded(eid, ts);
+        let typed = { let g = self.eng(); g.1.prop_type_error(&g.0, eid, prop, &new) };
+        if let Some(why) = typed {
+            let _t = self.txn();
+            let _r = self.round_at(ts);
+            { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, eid, why, ts, &mut s); *seq = s; }
+            self.drain_apply();
+            return Err(());
+        }
+        if prop != crate::vm::VECTOR_PROP || self.mapped_class(eid).is_none() { return Ok(new); }
         let r = self.eng().0.vector_in(eid, &new);
         match r {
             Ok(Some(c)) => Ok(c),

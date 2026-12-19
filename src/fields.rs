@@ -397,6 +397,7 @@ pub struct Fields {
     /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the read-graph sinks (no getter, no setter reads them), recomputed at
     /// each `compose`. An uncovered getter that recomputes to a new value is a SIGNAL for the reactive loop.
     uncovered: crate::vm::UncoveredMap,
+    props: crate::vm::PropsMap,
     /// THE SIGNAL LOG: the uncovered getters that reevaluated, batched as `{seq, eid, cls, prop, value}` (bounded, like the journal).
     /// The reactor reads it (via the host) instead of the authored change feed.
     pub sink_log: std::collections::VecDeque<J>,
@@ -554,6 +555,7 @@ impl Fields {
     /// The class table the engine's core reads too (`Core::storage`): one shared map, written by `compose`.
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
     pub fn members_handle(&self) -> crate::vm::MembersMap { self.members.clone() }
+    pub fn props_handle(&self) -> crate::vm::PropsMap { self.props.clone() }
     pub fn verbs_handle(&self) -> crate::vm::VerbsMap { self.verbs.clone() }
     pub fn uncovered_handle(&self) -> crate::vm::UncoveredMap { self.uncovered.clone() }
     /// E2: the class -> definitions+owner map the core reads at `structure(cls)`.
@@ -562,7 +564,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { verbs: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -1015,6 +1017,7 @@ impl Fields {
             for s in &setters { m.entry(s.cls.clone()).or_default().1.push((s.prop.clone(), s.name.clone())); }
             *self.members.write().unwrap_or_else(|e| e.into_inner()) = m;
             *self.verbs.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].verbs.iter().cloned()).collect();
+            *self.props.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].props.iter().cloned()).collect();
         }
         {   // E2 (`structure(cls)`): the same classes with the PACK that OWNS each definition, so a model that may only author packs sees the graph's shape and who owns it
             let mut fac: HashMap<String, crate::vm::Facet> = HashMap::new();
@@ -1929,6 +1932,14 @@ impl Fields {
 
     /// A receipt that a setter wrote nothing (an error in a condition): recorded, and written as `refused` on the
     /// entity. Not queued: it triggers nothing.
+    /// the refusal of a write whose value is not of the property's declared type (`PROP Class.name: type`), None when it fits, is a clear, or the property has no declaration
+    pub fn prop_type_error(&self, core: &Core, eid: &str, prop: &str, new: &J) -> Option<String> {
+        if new.is_null() { return None; }
+        let ps = self.props.read().unwrap_or_else(|e| e.into_inner());
+        let cl = core.docs.get(eid)?.class_names();
+        let p = ps.iter().find(|p| p.prop == prop && cl.iter().any(|c| c.eq_ignore_ascii_case(&p.cls)) && !value_fits(&p.ty, new, core))?;
+        Some(format!("{eid}.{prop} is {} {}: {} was refused", if matches!(p.ty, crate::syntax::VerbType::Class(_)) { "an existing" } else { "a" }, p.ty.name(), new))
+    }
     fn receipt(&mut self, core: &mut Core, eid: &str, writer: &str, reason: String, refused: J, seq: &mut i64, now: f64) {
         self.last = Some(Err(reason.clone()));
         self.refusals.push(json!({"eid": eid, "prop": "", "refused": refused, "writer": writer, "reason": reason}));
@@ -1965,6 +1976,8 @@ impl Fields {
             }
         } else { new };
         if core.docs.get(eid).map(|e| e.props.get(prop) == Some(&new)).unwrap_or(false) { return; }   // idempotent
+        // a declared property type (`PROP Class.name: type`, docs/cliffvm.md in membrane): a value of another type is refused with a receipt; a clear is always allowed
+        if let Some(why) = self.prop_type_error(core, eid, prop, &new) { self.receipt(core, eid, writer, why, new, seq, now); return; }
         // a driver verb (`Request.send`, `Command.run`, ...) is a COMMAND, not a state: each write of it is one effect, run in write order, and the slot is consumed
         // at once. The loop check guards state that could cycle inside a cascade; two commands in one cascade (two producers sending to one stream) are both run.
         let check = check && !Self::is_driver_verb(core, eid, prop);
@@ -2903,6 +2916,21 @@ impl Fields {
 }
 
 /// Does the object written on a declared verb match its signature? (`VERB` lines, docs/cliffvm.md in membrane.) `id` is the receipt's and is never declared.
+/// whether a value has the declared type (a verb argument's or a property's)
+fn value_fits(t: &crate::syntax::VerbType, v: &J, core: &Core) -> bool {
+    use crate::syntax::VerbType;
+    match t {
+        VerbType::Text => v.is_string(),
+        VerbType::Number => v.is_number(),
+        VerbType::Bool => v.is_boolean(),
+        VerbType::Object => v.is_object(),
+        VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| value_fits(i, x, core))),
+        VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {
+            c == "Entity" || e.cls == *c || e.props.get("parents").and_then(|p| p.as_array()).map_or(false, |p| p.iter().any(|x| x.as_str() == Some(&format!("cls:{c}"))))
+        }),
+    }
+}
+
 fn check_verb(sig: &crate::syntax::VerbSig, new: &J, core: &Core) -> Result<(), String> {
     use crate::syntax::VerbType;
     let o = new.as_object().ok_or_else(|| "the value is not an object".to_string())?;
@@ -2910,18 +2938,7 @@ fn check_verb(sig: &crate::syntax::VerbSig, new: &J, core: &Core) -> Result<(), 
         // `id` is the receipt's; `why` and `context` are the reasoning every model tool carries: the drivers ignore them
         if !matches!(k.as_str(), "id" | "why" | "context") && !sig.args.iter().any(|a| &a.name == k) { return Err(format!("unknown argument `{k}`")); }
     }
-    fn fits(t: &VerbType, v: &J, core: &Core) -> bool {
-        match t {
-            VerbType::Text => v.is_string(),
-            VerbType::Number => v.is_number(),
-            VerbType::Bool => v.is_boolean(),
-            VerbType::Object => v.is_object(),
-            VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| fits(i, x, core))),
-            VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {
-                c == "Entity" || e.cls == *c || e.props.get("parents").and_then(|p| p.as_array()).map_or(false, |p| p.iter().any(|x| x.as_str() == Some(&format!("cls:{c}"))))
-            }),
-        }
-    }
+    let fits = value_fits;
     for a in &sig.args {
         match o.get(&a.name).filter(|v| !v.is_null()) {
             None if a.required => return Err(format!("missing the argument `{}`", a.name)),

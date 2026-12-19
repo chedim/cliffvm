@@ -311,6 +311,8 @@ pub struct Pack {
     pub mapped: Vec<(String, String)>,
     /// `VERB <Class>.<verb>(args)` header lines: the signatures of driver verbs (docs/cliffvm.md in membrane, "Verb signatures")
     pub verbs: Vec<VerbSig>,
+    /// `PROP <Class>.<name>: <type>` header lines: the declared types of properties (docs/cliffvm.md in membrane, "Property types")
+    pub props: Vec<PropSig>,
     pub setters: Vec<OnSet>,
     pub getters: Vec<Getter>,
 }
@@ -337,6 +339,9 @@ impl VerbType {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerbArg { pub name: String, pub ty: VerbType, pub required: bool, pub default: Option<serde_json::Value> }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropSig { pub cls: String, pub prop: String, pub ty: VerbType }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerbSig { pub cls: String, pub verb: String, pub args: Vec<VerbArg>, pub doc: String }
@@ -394,6 +399,13 @@ pub fn parse_full(src: &str) -> Result<Pack, String> {
             let sig = parse_verb(rest, was_doc.join(" ")).map_err(|e| format!("line {}: {}", n + 1, e))?;
             if pack.verbs.iter().any(|v| v.cls == sig.cls && v.verb == sig.verb) { return Err(format!("line {}: VERB {}.{} is declared twice", n + 1, sig.cls, sig.verb)); }
             pack.verbs.push(sig);
+            body.push('\n');
+        } else if let Some(rest) = line.strip_prefix("PROP ") {
+            let (head, ty) = rest.split_once(':').ok_or(format!("line {}: PROP needs `Class.name: type`", n + 1))?;
+            let (cls, prop) = head.trim().split_once('.').ok_or(format!("line {}: PROP needs `Class.name: type`", n + 1))?;
+            let ty = VerbType::parse(ty).map_err(|e| format!("line {}: PROP {cls}.{prop}: {e}", n + 1))?;
+            if pack.props.iter().any(|p| p.cls == cls && p.prop == prop) { return Err(format!("line {}: PROP {cls}.{prop} is declared twice", n + 1)); }
+            pack.props.push(PropSig { cls: cls.into(), prop: prop.into(), ty });
             body.push('\n');
         } else if let Some(rest) = line.strip_prefix("PACK ") {
             let mut it = rest.split_whitespace();
