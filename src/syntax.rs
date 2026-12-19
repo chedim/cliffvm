@@ -849,3 +849,21 @@ pub fn parse_block(text: &str) -> Result<Vec<W>, String> {
     if !st.els.is_empty() { return Err("the block has more than one branch".into()); }
     Ok(st.writes)
 }
+
+/// A declared verb as a JSON-schema tool signature (what a model is offered): the arguments by type, and the `why` and `context` every model tool carries (the write check lets them through).
+pub fn verb_schema(v: &VerbSig) -> crate::expr::V {
+    use crate::expr::V;
+    let ty = |t: &VerbType| match t { VerbType::Text => "string", VerbType::Number => "number", VerbType::Bool => "boolean", VerbType::Object => "object", VerbType::List(_) => "array", VerbType::Class(_) => "string" };
+    let say = |a: &VerbArg| match (&a.ty, &a.default) {
+        (VerbType::Class(c), _) => format!("an existing {c}: its id"),
+        (t, Some(d)) if !d.is_null() => format!("{}, default {d}", t.name()),
+        (t, _) => t.name(),
+    };
+    let one = |t: &str, d: String| V::Dict(vec![("type".into(), V::Str(t.into())), ("description".into(), V::Str(d))]);
+    let mut props: Vec<(String, V)> = v.args.iter().map(|a| (a.name.clone(), one(ty(&a.ty), say(a)))).collect();
+    props.push(("why".into(), one("string", "why you call it".into())));
+    props.push(("context".into(), one("string", "what comes of it, for the entity you go back to".into())));
+    let mut req: Vec<V> = v.args.iter().filter(|a| a.required).map(|a| V::Str(a.name.clone())).collect();
+    req.push(V::Str("why".into()));
+    V::Dict(vec![("type".into(), V::Str("object".into())), ("properties".into(), V::Dict(props)), ("required".into(), V::List(req))])
+}

@@ -144,8 +144,16 @@ fn meta_lists_the_declared_verbs_of_the_entitys_classes_with_their_arguments_and
     assert_eq!(h.get("File:n", "vlist"), json!([
         {"verb": "write", "doc": "what it does: the file's text is written", "args": [
             {"name": "content", "type": "text", "required": true, "default": null},
-            {"name": "append", "type": "bool", "required": false, "default": false}]},
-        {"verb": "move", "doc": "", "args": [{"name": "to", "type": "File", "required": true, "default": null}]}]));
+            {"name": "append", "type": "bool", "required": false, "default": false}],
+         "schema": {"type": "object", "properties": {
+            "content": {"type": "string", "description": "text"}, "append": {"type": "boolean", "description": "bool, default false"},
+            "why": {"type": "string", "description": "why you call it"}, "context": {"type": "string", "description": "what comes of it, for the entity you go back to"}},
+            "required": ["content", "why"]}},
+        {"verb": "move", "doc": "", "args": [{"name": "to", "type": "File", "required": true, "default": null}],
+         "schema": {"type": "object", "properties": {
+            "to": {"type": "string", "description": "an existing File: its id"},
+            "why": {"type": "string", "description": "why you call it"}, "context": {"type": "string", "description": "what comes of it, for the entity you go back to"}},
+            "required": ["to", "why"]}}]));
     assert_eq!(h.get("Dir:d", "vlist"), json!([]), "a class with no declaration has none");
 }
 

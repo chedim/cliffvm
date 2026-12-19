@@ -527,6 +527,7 @@ impl<'a> expr::World for View<'a> {
                     ("name".into(), V::Str(a.name.clone())), ("type".into(), V::Str(a.ty.name())), ("required".into(), V::Bool(a.required)),
                     ("default".into(), match &a.default { None | Some(serde_json::Value::Null) => V::None, Some(serde_json::Value::Bool(b)) => V::Bool(*b), Some(serde_json::Value::Number(n)) => V::Float(n.as_f64().unwrap_or(0.0)), Some(serde_json::Value::String(t)) => V::Str(t.clone()), Some(_) => V::None }),
                 ])).collect())),
+                ("schema".into(), crate::syntax::verb_schema(v)),
             ])).collect()
         };
         V::Dict(vec![
