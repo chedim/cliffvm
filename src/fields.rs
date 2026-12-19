@@ -2162,6 +2162,11 @@ impl Fields {
     pub fn link_forget(&mut self, core: &mut Core, prefix: &str) { core.forget_replicas(prefix); self.link.forget_prefix(prefix); }
 
     /// Apply what the owner sent about `eid` (docs/graph-link.md, section 15b) as outside writes in ONE round. `Props` is a delta; the readers recompute.
+    /// A read of another namespace's entity that stayed pending past its time reads differently now (`Core::timed_out`): the getters that read it run again.
+    pub fn wake_read(&mut self, core: &mut Core, host: &dyn Host, eid: &str, prop: &str, now: f64, seq: &mut i64) {
+        self.mark(eid, prop);
+        self.settle(core, host, now, seq);
+    }
     pub fn apply_val(&mut self, core: &mut Core, host: &dyn Host, eid: &str, rev: f64, val: LinkVal, now: f64, seq: &mut i64) {
         use crate::link::{Replica, ReplicaState};
         let waking = self.link.props_of(eid);   // what is waiting on this entity (pending, absent, refused) wakes on any change of its state
