@@ -1933,6 +1933,8 @@ impl Fields {
     /// A receipt that a setter wrote nothing (an error in a condition): recorded, and written as `refused` on the
     /// entity. Not queued: it triggers nothing.
     /// the refusal of a write whose value is not of the property's declared type (`PROP Class.name: type`), None when it fits, is a clear, or the property has no declaration
+    /// whether any class declares a type for a property of this name (a cheap test before an entity is looked up)
+    pub fn declares_prop(&self, prop: &str) -> bool { self.props.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.prop == prop) }
     pub fn prop_type_error(&self, core: &Core, eid: &str, prop: &str, new: &J) -> Option<String> {
         if new.is_null() { return None; }
         let ps = self.props.read().unwrap_or_else(|e| e.into_inner());

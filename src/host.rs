@@ -560,8 +560,9 @@ impl Host {
     /// An outside write of `v` to an entity of a MAPPED class, in its compact form; any other write passes as it is. A refusal (not a list of numbers, the wrong dimension) is
     /// told by a receipt on the entity (`refused`) and returns Err; the very same stored values are a no-op (Err too: nothing to do, nothing to journal).
     fn vector_form(&self, eid: &str, prop: &str, new: J, ts: f64) -> Result<J, ()> {
-        self.ensure_loaded(eid, ts);
-        let typed = { let g = self.eng(); g.1.prop_type_error(&g.0, eid, prop, &new) };
+        let declared = self.eng().1.declares_prop(prop);
+        if declared { self.ensure_loaded(eid, ts); }
+        let typed = if declared { let g = self.eng(); g.1.prop_type_error(&g.0, eid, prop, &new) } else { None };
         if let Some(why) = typed {
             let _t = self.txn();
             let _r = self.round_at(ts);
@@ -570,6 +571,7 @@ impl Host {
             return Err(());
         }
         if prop != crate::vm::VECTOR_PROP || self.mapped_class(eid).is_none() { return Ok(new); }
+        self.ensure_loaded(eid, ts);
         let r = self.eng().0.vector_in(eid, &new);
         match r {
             Ok(Some(c)) => Ok(c),
