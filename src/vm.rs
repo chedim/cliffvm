@@ -96,6 +96,8 @@ impl LazyCache {
     }
     pub fn clear(&mut self) { self.entries.clear(); self.subs.clear(); }
 }
+/// The declared verb signatures of the active packs (`VERB` lines), shared with the engine: what `meta(eid)` lists as `verbs`.
+pub type VerbsMap = std::sync::Arc<std::sync::RwLock<Vec<crate::syntax::VerbSig>>>;
 pub type MembersMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Vec<String>, Vec<(String, String)>)>>>;
 /// E2 (the read path, `structure(cls)`): a class's definitions and the PACK that owns each -- what a model that may only author packs needs to see the graph's shape and ownership.
 pub struct Facet { pub owner: String, pub getters: Vec<(String, String)>, pub setters: Vec<(String, String, String)> }
@@ -305,6 +307,7 @@ pub struct Core {
     pub clock: std::sync::atomic::AtomicU64,
     pub storage: StorageMap,
     pub members: MembersMap,
+    pub verbs: VerbsMap,
     pub facets: FacetMap,
     /// the lazy getters (shared with the field) and their parsed expressions: a read of a property the entity does not hold evaluates the one that applies, in the reader's own evaluation
     pub lazy: LazyMap,
@@ -513,12 +516,26 @@ impl<'a> expr::World for View<'a> {
         let mut props: Vec<String> = e.props.keys().filter(|k| !getters.contains(k) && !matches!(k.as_str(), "parents" | "failed")).cloned().collect();
         props.sort();
         let list = |v: Vec<String>| V::List(v.into_iter().map(V::Str).collect());
+        // the declared verbs (`VERB Class.verb(args)`) of the entity's classes, each with its arguments and doc
+        let verbs: Vec<V> = {
+            let vs = self.core.verbs.read().unwrap_or_else(|x| x.into_inner());
+            let cl = e.class_names();
+            vs.iter().filter(|v| cl.iter().any(|c| c.eq_ignore_ascii_case(&v.cls))).map(|v| V::Dict(vec![
+                ("verb".into(), V::Str(v.verb.clone())),
+                ("doc".into(), V::Str(v.doc.clone())),
+                ("args".into(), V::List(v.args.iter().map(|a| V::Dict(vec![
+                    ("name".into(), V::Str(a.name.clone())), ("type".into(), V::Str(a.ty.name())), ("required".into(), V::Bool(a.required)),
+                    ("default".into(), match &a.default { None | Some(serde_json::Value::Null) => V::None, Some(serde_json::Value::Bool(b)) => V::Bool(*b), Some(serde_json::Value::Number(n)) => V::Float(n.as_f64().unwrap_or(0.0)), Some(serde_json::Value::String(t)) => V::Str(t.clone()), Some(_) => V::None }),
+                ])).collect())),
+            ])).collect()
+        };
         V::Dict(vec![
             ("class".into(), self.attr(eid, "cls")),
             ("parents".into(), list(classes)),
             ("properties".into(), list(props)),
             ("getters".into(), list(getters)),
             ("setters".into(), V::List(setters.into_iter().map(|(p, n)| V::Dict(vec![("prop".into(), V::Str(p)), ("name".into(), V::Str(n))])).collect())),
+            ("verbs".into(), V::List(verbs)),
         ])
     }
 
@@ -685,6 +702,7 @@ pub enum Step {
 impl Core {
     pub fn new() -> Self {
         Core {
+            verbs: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
             inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: 30.0, timed_out: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),

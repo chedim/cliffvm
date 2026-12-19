@@ -494,6 +494,7 @@ pub struct Fields {
     /// the classes the active packs `EXPORT`: their entities are shown to the peers that import the pack
     exported: std::collections::HashSet<String>,
     members: crate::vm::MembersMap,
+    verbs: crate::vm::VerbsMap,
     facets: crate::vm::FacetMap,
     lazy: crate::vm::LazyMap,
     /// the lazy getters as written (their expressions are read by the eager ones that read them: the levels see through them)
@@ -553,13 +554,14 @@ impl Fields {
     /// The class table the engine's core reads too (`Core::storage`): one shared map, written by `compose`.
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
     pub fn members_handle(&self) -> crate::vm::MembersMap { self.members.clone() }
+    pub fn verbs_handle(&self) -> crate::vm::VerbsMap { self.verbs.clone() }
     /// E2: the class -> definitions+owner map the core reads at `structure(cls)`.
     pub fn facets_handle(&self) -> crate::vm::FacetMap { self.facets.clone() }
     /// The lazy getters of the loaded packs (the core reads them at a read: `Core::set_lazy`).
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { verbs: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -1011,6 +1013,7 @@ impl Fields {
             for g in &getters { let e = m.entry(g.cls.clone()).or_default(); if !e.0.contains(&g.prop) { e.0.push(g.prop.clone()); } }
             for s in &setters { m.entry(s.cls.clone()).or_default().1.push((s.prop.clone(), s.name.clone())); }
             *self.members.write().unwrap_or_else(|e| e.into_inner()) = m;
+            *self.verbs.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].verbs.iter().cloned()).collect();
         }
         {   // E2 (`structure(cls)`): the same classes with the PACK that OWNS each definition, so a model that may only author packs sees the graph's shape and who owns it
             let mut fac: HashMap<String, crate::vm::Facet> = HashMap::new();
@@ -2805,6 +2808,15 @@ impl Fields {
             if !crate::drivers::VERBS.iter().any(|(c, v)| *c == cls && *v == w.prop) { return; }
             let mut props = core.docs.get(&w.eid).map(|e| e.props.clone()).unwrap_or_default();
             self.emit_unchecked(core, work, &w.eid, &w.prop.clone(), json!(""), "direct:consumed", seq, now);
+            // a declared signature (`VERB Class.verb(args)`, docs/cliffvm.md in membrane): a write that does not match is refused with a receipt that names the argument
+            if let Some(sig) = self.packs.values().flat_map(|p| p.verbs.iter()).find(|v| v.cls == cls && v.verb == w.prop) {
+                if let Err(why) = check_verb(sig, &w.new, core) {
+                    let id = w.new.get("id").cloned().unwrap_or(J::Null);
+                    let rec = json!({"id": id, "status": "error", "rc": 2, "head": format!("refused: {why}")});
+                    self.emit_unchecked(core, work, &w.eid, &format!("{}_result", w.prop), rec, "driver:refused", seq, now);
+                    return;
+                }
+            }
             if cls == "SqlQuery" {
                 // the Sql driver (sqldrv.rs): the same id as the run noted last is the same run (no second one); a new id runs
                 let id = w.new.get("id").cloned().unwrap_or(J::Null);
@@ -2881,4 +2893,37 @@ impl Fields {
         v.push(("fields.refusals".into(), self.refusals.len() as u64, self.refusals.iter().map(jsize).sum()));
         v
     }
+}
+
+/// Does the object written on a declared verb match its signature? (`VERB` lines, docs/cliffvm.md in membrane.) `id` is the receipt's and is never declared.
+fn check_verb(sig: &crate::syntax::VerbSig, new: &J, core: &Core) -> Result<(), String> {
+    use crate::syntax::VerbType;
+    let o = new.as_object().ok_or_else(|| "the value is not an object".to_string())?;
+    for k in o.keys() {
+        if k != "id" && !sig.args.iter().any(|a| &a.name == k) { return Err(format!("unknown argument `{k}`")); }
+    }
+    fn fits(t: &VerbType, v: &J, core: &Core) -> bool {
+        match t {
+            VerbType::Text => v.is_string(),
+            VerbType::Number => v.is_number(),
+            VerbType::Bool => v.is_boolean(),
+            VerbType::Object => v.is_object(),
+            VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| fits(i, x, core))),
+            VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {
+                c == "Entity" || e.cls == *c || e.props.get("parents").and_then(|p| p.as_array()).map_or(false, |p| p.iter().any(|x| x.as_str() == Some(&format!("cls:{c}"))))
+            }),
+        }
+    }
+    for a in &sig.args {
+        match o.get(&a.name).filter(|v| !v.is_null()) {
+            None if a.required => return Err(format!("missing the argument `{}`", a.name)),
+            None => {}
+            Some(v) if fits(&a.ty, v, core) => {}
+            Some(_) => return Err(match &a.ty {
+                VerbType::Class(c) => format!("`{}` is not an existing {c}", a.name),
+                t => format!("`{}` is not {}{}", a.name, if matches!(t, VerbType::Text) { "" } else if matches!(t, VerbType::Object) { "an " } else { "a " }, t.name()),
+            }),
+        }
+    }
+    Ok(())
 }

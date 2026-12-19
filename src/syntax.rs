@@ -309,8 +309,66 @@ pub struct Pack {
     /// `MAPPED <Class> <dtype> [derived]` header lines: the classes this pack declares MAPPED, their `v` kept in the native vector store as that dtype (`f16` only; vecstore.rs);
     /// the second item is the dtype, then ` derived` when what a rule writes to the class stays derived (stored, not journalled)
     pub mapped: Vec<(String, String)>,
+    /// `VERB <Class>.<verb>(args)` header lines: the signatures of driver verbs (docs/cliffvm.md in membrane, "Verb signatures")
+    pub verbs: Vec<VerbSig>,
     pub setters: Vec<OnSet>,
     pub getters: Vec<Getter>,
+}
+
+/// The type of a verb argument: a scalar, a list of a type, or a class (an existing entity of that class, given by its id; `Entity` is any).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerbType { Text, Number, Bool, Object, List(Box<VerbType>), Class(String) }
+
+impl VerbType {
+    fn parse(s: &str) -> Result<VerbType, String> {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("list of ") { return Ok(VerbType::List(Box::new(VerbType::parse(rest)?))); }
+        match s {
+            "text" => Ok(VerbType::Text), "number" => Ok(VerbType::Number), "bool" => Ok(VerbType::Bool), "object" => Ok(VerbType::Object),
+            c if c.chars().next().map_or(false, |x| x.is_ascii_uppercase()) && c.chars().all(|x| x.is_ascii_alphanumeric() || x == '_') => Ok(VerbType::Class(c.to_string())),
+            other => Err(format!("unknown type `{other}` (text, number, bool, object, list of <type>, or a class name)")),
+        }
+    }
+    /// The words of the type as a pack writes it.
+    pub fn name(&self) -> String {
+        match self { VerbType::Text => "text".into(), VerbType::Number => "number".into(), VerbType::Bool => "bool".into(), VerbType::Object => "object".into(), VerbType::List(t) => format!("list of {}", t.name()), VerbType::Class(c) => c.clone() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerbArg { pub name: String, pub ty: VerbType, pub required: bool, pub default: Option<serde_json::Value> }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerbSig { pub cls: String, pub verb: String, pub args: Vec<VerbArg>, pub doc: String }
+
+/// `File.write(content: text, append: bool = false)` (the text after `VERB `).
+fn parse_verb(rest: &str, doc: String) -> Result<VerbSig, String> {
+    let (head, tail) = rest.split_once('(').ok_or("VERB needs `Class.verb(arguments)`".to_string())?;
+    let inner = tail.trim_end().strip_suffix(')').ok_or("VERB needs a closing bracket `)` at the end of the line".to_string())?;
+    let (cls, verb) = head.trim().split_once('.').ok_or("VERB needs `Class.verb(arguments)`".to_string())?;
+    #[cfg(feature = "store")]   // the browser engine has no drivers: it takes the declaration as it is
+    if !crate::drivers::VERBS.iter().any(|(c, v)| *c == cls && *v == verb) { return Err(format!("VERB {cls}.{verb}: there is no driver verb `{cls}.{verb}` (the drivers run: {})", crate::drivers::VERBS.iter().map(|(c, v)| format!("{c}.{v}")).collect::<Vec<_>>().join(", "))); }
+    let mut args: Vec<VerbArg> = vec![];
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, spec) = part.split_once(':').ok_or(format!("VERB {cls}.{verb}: `{part}` needs `name: type`"))?;
+        let name = name.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return Err(format!("VERB {cls}.{verb}: `{name}` is not an argument name")); }
+        if args.iter().any(|a| a.name == name) { return Err(format!("VERB {cls}.{verb}: the argument `{name}` is given twice")); }
+        let (ty, default) = match spec.split_once('=') { Some((t, d)) => (t, Some(d.trim())), None => (spec, None) };
+        let ty = VerbType::parse(ty).map_err(|e| format!("VERB {cls}.{verb}: argument `{name}`: {e}"))?;
+        let default = match default {
+            None => None,
+            Some("none") => Some(serde_json::Value::Null),
+            Some("true") => Some(serde_json::json!(true)),
+            Some("false") => Some(serde_json::json!(false)),
+            Some(d) if d.len() >= 2 && d.starts_with('\'') && d.ends_with('\'') => Some(serde_json::json!(d[1..d.len() - 1])),
+            Some(d) => Some(d.parse::<f64>().map(|n| serde_json::json!(n)).map_err(|_| format!("VERB {cls}.{verb}: argument `{name}`: the default `{d}` is not none, true, false, a number or a 'text'"))?),
+        };
+        let required = default.is_none();
+        if required && args.iter().any(|a| !a.required) { return Err(format!("VERB {cls}.{verb}: the required argument `{name}` is after an optional one: put the required arguments first")); }
+        args.push(VerbArg { name: name.to_string(), ty, required, default });
+    }
+    Ok(VerbSig { cls: cls.to_string(), verb: verb.to_string(), args, doc })
 }
 
 impl Pack {
@@ -327,9 +385,17 @@ impl Pack {
 pub fn parse_full(src: &str) -> Result<Pack, String> {
     let mut pack = Pack { version: "1".into(), ..Default::default() };
     let mut body = String::new();
+    let mut doc: Vec<String> = vec![];       // the `--` lines directly above a VERB line are its doc
     for (n, raw) in src.lines().enumerate() {
         let line = strip_comment(raw).trim_end();
-        if let Some(rest) = line.strip_prefix("PACK ") {
+        if raw.trim_start().starts_with("--") { doc.push(raw.trim_start().trim_start_matches('-').trim().to_string()); body.push_str(raw); body.push('\n'); continue; }
+        let was_doc = std::mem::take(&mut doc);
+        if let Some(rest) = line.strip_prefix("VERB ") {
+            let sig = parse_verb(rest, was_doc.join(" ")).map_err(|e| format!("line {}: {}", n + 1, e))?;
+            if pack.verbs.iter().any(|v| v.cls == sig.cls && v.verb == sig.verb) { return Err(format!("line {}: VERB {}.{} is declared twice", n + 1, sig.cls, sig.verb)); }
+            pack.verbs.push(sig);
+            body.push('\n');
+        } else if let Some(rest) = line.strip_prefix("PACK ") {
             let mut it = rest.split_whitespace();
             let name = it.next().ok_or(format!("line {}: PACK needs a name", n + 1))?;
             pack.name = Some(name.to_string());
