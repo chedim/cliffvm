@@ -172,3 +172,22 @@ fn a_declared_verb_without_an_id_gets_one_and_why_and_context_pass_the_check() {
     put(&mut c, &mut f, "File:n", "write", json!({"content": 5, "why": "x"}));
     assert!(c.docs["File:n"].props["write_result"]["head"].as_str().unwrap().contains("`content` is not text"));
 }
+
+#[test]
+fn a_file_effect_takes_its_path_from_the_key_when_none_is_written() {
+    let d = dir();
+    let (mut c, mut f) = world(&d, PACK).unwrap();
+    let p = d.join("k.txt").to_string_lossy().to_string();
+    let eid = format!("File:{p}");
+    c.load(eid.clone(), "File".into(), Default::default(), None, 0.0);
+    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
+    put(&mut c, &mut f, &eid, "write", json!({"content": "by key\n", "why": "w"}));
+    land(&mut c, &mut f);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "by key\n", "{}", c.docs[&eid].props["write_result"]);
+    // a written `path` still wins
+    let q = d.join("w.txt").to_string_lossy().to_string();
+    put(&mut c, &mut f, &eid, "path", json!(q));
+    put(&mut c, &mut f, &eid, "write", json!({"content": "by path\n", "why": "w"}));
+    land(&mut c, &mut f);
+    assert_eq!(std::fs::read_to_string(&q).unwrap(), "by path\n");
+}

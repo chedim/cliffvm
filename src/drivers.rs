@@ -131,7 +131,9 @@ pub const VERBS: [(&str, &str); 20] = [("Channel", "open"), ("Channel", "send"),
 pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map<String, J>) {
     let id = req.get("id").cloned().unwrap_or(J::Null);
     let dir = st.dir.clone();
-    let path = props.get("path").and_then(|v| v.as_str()).map(|p| resolve(&dir, p));
+    // the written `path`, else (a File) the key: `File:<path>` is the path, as the reads take it (the same rule as `File.at` in fs.c1f)
+    let key = if cls == "File" { eid.split_once("File:").map(|x| x.1).filter(|k| !k.is_empty()) } else { None };
+    let path = props.get("path").and_then(|v| v.as_str()).or(key).map(|p| resolve(&dir, p));
     match (cls, verb) {
         ("Http", "listen") | ("Request", "respond") => {   // the HTTP door (http.rs): a listener, and the answer to a held request
             let (req2, verb2) = (req.clone(), verb.to_string());
