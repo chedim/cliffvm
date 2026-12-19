@@ -2809,9 +2809,15 @@ impl Fields {
             let mut props = core.docs.get(&w.eid).map(|e| e.props.clone()).unwrap_or_default();
             self.emit_unchecked(core, work, &w.eid, &w.prop.clone(), json!(""), "direct:consumed", seq, now);
             // a declared signature (`VERB Class.verb(args)`, docs/cliffvm.md in membrane): a write that does not match is refused with a receipt that names the argument
+            let mut given = None;   // a declared verb's write with no `id` is given one (`<verb>-<n>`): the receipt echoes it
             if let Some(sig) = self.packs.values().flat_map(|p| p.verbs.iter()).find(|v| v.cls == cls && v.verb == w.prop) {
-                if let Err(why) = check_verb(sig, &w.new, core) {
-                    let id = w.new.get("id").cloned().unwrap_or(J::Null);
+                if w.new.is_object() && w.new.get("id").map_or(true, |i| i.is_null()) {
+                    let mut n = w.new.clone();
+                    n["id"] = json!(format!("{}-{}", w.prop, *seq));
+                    given = Some(n);
+                }
+                if let Err(why) = check_verb(sig, given.as_ref().unwrap_or(&w.new), core) {
+                    let id = given.as_ref().unwrap_or(&w.new).get("id").cloned().unwrap_or(J::Null);
                     let rec = json!({"id": id, "status": "error", "rc": 2, "head": format!("refused: {why}")});
                     self.emit_unchecked(core, work, &w.eid, &format!("{}_result", w.prop), rec, "driver:refused", seq, now);
                     return;
@@ -2844,7 +2850,7 @@ impl Fields {
                 self.emit_unchecked(core, work, &w.eid, &format!("{}_result", w.prop), rec, "driver:refused", seq, now);
                 return;
             }
-            if let Some(st) = &core.store { crate::drivers::effect(st, &w.eid, &cls, &w.prop, &w.new, &props); }
+            if let Some(st) = &core.store { crate::drivers::effect(st, &w.eid, &cls, &w.prop, given.as_ref().unwrap_or(&w.new), &props); }
         }
         #[cfg(not(feature = "store"))]
         { let _ = (core, work, w, now, seq); }
@@ -2900,7 +2906,8 @@ fn check_verb(sig: &crate::syntax::VerbSig, new: &J, core: &Core) -> Result<(), 
     use crate::syntax::VerbType;
     let o = new.as_object().ok_or_else(|| "the value is not an object".to_string())?;
     for k in o.keys() {
-        if k != "id" && !sig.args.iter().any(|a| &a.name == k) { return Err(format!("unknown argument `{k}`")); }
+        // `id` is the receipt's; `why` and `context` are the reasoning every model tool carries: the drivers ignore them
+        if !matches!(k.as_str(), "id" | "why" | "context") && !sig.args.iter().any(|a| &a.name == k) { return Err(format!("unknown argument `{k}`")); }
     }
     fn fits(t: &VerbType, v: &J, core: &Core) -> bool {
         match t {

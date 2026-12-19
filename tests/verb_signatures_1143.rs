@@ -148,3 +148,19 @@ fn meta_lists_the_declared_verbs_of_the_entitys_classes_with_their_arguments_and
         {"verb": "move", "doc": "", "args": [{"name": "to", "type": "File", "required": true, "default": null}]}]));
     assert_eq!(h.get("Dir:d", "vlist"), json!([]), "a class with no declaration has none");
 }
+
+#[test]
+fn a_declared_verb_without_an_id_gets_one_and_why_and_context_pass_the_check() {
+    let d = dir();
+    let (mut c, mut f) = world(&d, PACK).unwrap();
+    file(&mut c, &mut f, "File:n", "n.txt");
+    put(&mut c, &mut f, "File:n", "write", json!({"content": "hi\n", "why": "to note it", "context": "next: read it"}));
+    land(&mut c, &mut f);
+    assert_eq!(std::fs::read_to_string(d.join("n.txt")).unwrap(), "hi\n");
+    let r = &c.docs["File:n"].props["write_result"];
+    assert!(r["id"].as_str().map_or(false, |i| i.starts_with("write-")), "the receipt carries the id the engine gave: {r}");
+    assert_eq!(c.docs["File:n"].props["write_rc"], json!(0));
+    // a value that is still wrong is refused as before, with why and context beside it
+    put(&mut c, &mut f, "File:n", "write", json!({"content": 5, "why": "x"}));
+    assert!(c.docs["File:n"].props["write_result"]["head"].as_str().unwrap().contains("`content` is not text"));
+}
