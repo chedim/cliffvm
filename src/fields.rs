@@ -143,6 +143,11 @@ impl Host for NoHost {
 }
 
 /// writer prefix of an own-name store (rule 6): it fires getters but not setters
+/// The classes of an entity, or, when it is not there yet (a write is about to make it), the class its id names.
+fn classes_of(core: &Core, eid: &str) -> Vec<String> {
+    core.docs.get(eid).map(|d| d.class_names()).unwrap_or_else(|| vec![crate::vm::class_of_eid(eid).to_string()])
+}
+
 const DIRECT: &str = "field:direct:";
 
 pub fn on_setters() -> Vec<OnSet> { crate::translate::goalgraph_setters() }
@@ -2527,7 +2532,7 @@ impl Fields {
             _ => match target.rsplit_once('.') { Some((b, m)) => (b, m, Ok(prop)), None => return false },
         };
         let Some(t) = (if is_me(base) { Some(eid.to_string()) } else { core.eval_ref(base, vars, extra) }) else { return false };
-        let classes = core.docs.get(&t).map(|d| d.class_names()).unwrap_or_default();
+        let classes = classes_of(core, &t);
         if !self.setters.iter().any(|s| !s.key.is_empty() && s.prop == map && classes.iter().any(|c| c.eq_ignore_ascii_case(&s.cls))) { return false; }
         let key = match key {
             Ok(k) => k.to_string(),
@@ -2712,7 +2717,7 @@ impl Fields {
             };
             // an `on-append` takes the addition itself: nothing is joined here, but the additions of one run are one
             let handed = append && { let t = if is_me(target) { Some(eid.to_string()) } else { core.eval_ref(target, &vars, &extra) };
-                t.and_then(|t| core.docs.get(&t).map(|d| d.class_names())).map_or(false, |cl| self.setters.iter().any(|s| s.on_append && s.prop == *prop && cl.iter().any(|c| c.eq_ignore_ascii_case(&s.cls)))) };
+                t.map(|t| classes_of(core, &t)).map_or(false, |cl| self.setters.iter().any(|s| s.on_append && s.prop == *prop && cl.iter().any(|c| c.eq_ignore_ascii_case(&s.cls)))) };
             let v = if !append { v } else {
                 let Some(t) = (if is_me(target) { Some(eid.to_string()) } else { core.eval_ref(target, &vars, &extra) }) else { continue };
                 if v.is_null() { continue; }

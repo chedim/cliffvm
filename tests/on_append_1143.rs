@@ -40,3 +40,13 @@ fn an_addition_equal_to_what_the_property_holds_still_runs_and_so_does_the_next_
     go(&h, false);
     assert_eq!((h.get("Thing:x", "v"), h.get("Thing:x", "got")), (json!("aaa"), json!(["a", "a"])));
 }
+
+#[test]
+fn an_entity_that_the_append_makes_is_handed_the_addition_too() {
+    let h = host("", json!(["a"]));
+    h.load_pack("q", "PACK q 1\nIMPORT p 1\nThing.make on-setter run:\n  (Thing:new).v += 'z'\n").unwrap();
+    h.rebuild();
+    h.write("Thing:x", "make", json!(true), "person");
+    h.pump();
+    assert_eq!(h.get("Thing:new", "got"), json!(["z"]), "{}", h.get("Thing:x", "refused"));
+}

@@ -86,28 +86,53 @@ fn mtime(m: &std::fs::Metadata) -> J {
 fn kind(m: &std::fs::Metadata) -> &'static str { if m.is_dir() { "dir" } else if m.is_file() { "file" } else { "other" } }
 
 /// A getter's `read` / `listdir` / `stat`.
+/// The paths the File driver is writing: (how many writes of it have started or ended, how many run now). A read that overlaps one is made again.
+static WRITES: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (u64, u32)>>> = std::sync::Mutex::new(None);
+
+fn writes_of(p: &std::path::Path) -> (u64, u32) {
+    WRITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(p).copied().unwrap_or((0, 0))
+}
+
+fn mark_writes(paths: &[std::path::PathBuf], starting: bool) {
+    let mut g = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    for p in paths { let e = m.entry(p.clone()).or_insert((0, 0)); e.0 += 1; e.1 = if starting { e.1 + 1 } else { e.1.saturating_sub(1) }; }
+}
+
+/// `read`, made again for as long as a write of `p` runs or ran while it was reading.
+fn settled<T>(p: &std::path::Path, mut read: impl FnMut() -> T) -> T {
+    loop {
+        let before = writes_of(p);
+        let r = read();
+        if before.1 == 0 && writes_of(p) == before { return r; }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 pub fn request(st: &Store, asker: &str, f: &str, path: &str) -> Poll {
     let p = resolve(&st.dir, path);
     let key = format!("\u{2}{}\u{0}{}", f, p.display());
     let f = f.to_string();
     st.request_job(asker, key, false, Box::new(move || -> Result<Vec<J>, String> {
-        match f.as_str() {
-            "read" => std::fs::read_to_string(&p).map(|t| vec![J::String(t)]).map_err(|e| format!("read {}: {}", p.display(), e)),
-            "listdir" => {
-                let mut out = vec![];
-                for e in std::fs::read_dir(&p).map_err(|e| format!("listdir {}: {}", p.display(), e))? {
-                    let e = e.map_err(|e| e.to_string())?;
-                    let m = e.metadata().map_err(|e| e.to_string())?;
-                    out.push(json!({"name": e.file_name().to_string_lossy(), "kind": kind(&m), "size": m.len(), "mtime": mtime(&m)}));
+        settled(&p, || -> Result<Vec<J>, String> {
+            match f.as_str() {
+                "read" => std::fs::read_to_string(&p).map(|t| vec![J::String(t)]).map_err(|e| format!("read {}: {}", p.display(), e)),
+                "listdir" => {
+                    let mut out = vec![];
+                    for e in std::fs::read_dir(&p).map_err(|e| format!("listdir {}: {}", p.display(), e))? {
+                        let e = e.map_err(|e| e.to_string())?;
+                        let m = e.metadata().map_err(|e| e.to_string())?;
+                        out.push(json!({"name": e.file_name().to_string_lossy(), "kind": kind(&m), "size": m.len(), "mtime": mtime(&m)}));
+                    }
+                    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                    Ok(vec![J::Array(out)])
                 }
-                out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-                Ok(vec![J::Array(out)])
+                _ => Ok(vec![match std::fs::metadata(&p) {
+                    Ok(m) => json!({"exists": true, "kind": kind(&m), "size": m.len(), "mtime": mtime(&m)}),
+                    Err(_) => json!({"exists": false}),
+                }]),
             }
-            _ => Ok(vec![match std::fs::metadata(&p) {
-                Ok(m) => json!({"exists": true, "kind": kind(&m), "size": m.len(), "mtime": mtime(&m)}),
-                Err(_) => json!({"exists": false}),
-            }]),
-        }
+        })
     }))
 }
 pub fn key(st: &Store, f: &str, path: &str) -> String { format!("\u{2}{}\u{0}{}", f, resolve(&st.dir, path).display()) }
@@ -326,7 +351,11 @@ pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map
             };
             let req = req.clone();
             let v = v.to_string();
-            st.effect_limited(eid, verb, Box::new(move |_, _| {
+            st.effect_limited(eid, verb, Box::new(move |sh, _| {
+                // what this changes: the file and its folder, and for a move the place it goes to and that folder
+                let to = req.get("to").and_then(|t| t.as_str()).map(|t| resolve(&dir, t));
+                let touched: Vec<std::path::PathBuf> = std::iter::once(path.clone()).chain(to).flat_map(|p| [p.parent().map(|d| d.to_path_buf()), Some(p)]).flatten().collect();
+                mark_writes(&touched, true);
                 let r: Result<String, String> = match v.as_str() {
                     "write" => {
                         let content = req.get("content").map(|c| c.as_str().map(|s| s.to_string()).unwrap_or_else(|| c.to_string())).unwrap_or_default();
@@ -348,9 +377,28 @@ pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map
                             .map(|_| format!("deleted {}", path.display())).map_err(|e| format!("{}: {}", path.display(), e))
                     }
                 };
+                mark_writes(&touched, false);
+                sh.0.lock().unwrap_or_else(|e| e.into_inner()).drop_reads(&touched);
                 match r { Ok(h) => receipt(&id, 0, h, Map::new()), Err(e) => receipt(&id, 1, e, Map::new()) }
             }));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod settled_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_overlaps_a_write_is_made_again() {
+        let p = std::path::PathBuf::from("/settled-test/x");
+        let mut calls = 0;
+        let got = settled(&p, || {
+            calls += 1;
+            if calls == 1 { mark_writes(&[p.clone()], true); mark_writes(&[p.clone()], false); }
+            calls
+        });
+        assert_eq!(got, 2);
     }
 }
