@@ -659,7 +659,7 @@ pub fn infer_packs(texts: &[&str]) -> Result<Vec<(String, PackReport)>, String> 
                     if tgt == crate::fields::LLM_CALL { continue; }
                     if field == crate::syntax::CTOR || field == crate::syntax::KILL { continue; }   // a constructor writes no property: its arguments are typed above
                     let c = target_class(tgt, &st.cls, &env);
-                    let e = writes.entry(format!("{}.{}", c, field)).or_insert_with(Ty::never);
+                    let e = writes.entry(format!("{}.{}", c, crate::syntax::written(field))).or_insert_with(Ty::never);
                     *e = e.join(&t);
                 }
             }

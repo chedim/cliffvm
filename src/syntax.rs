@@ -135,6 +135,11 @@ fn assign_eq(s: &str) -> Option<usize> {
     })
 }
 
+/// The mark on a write's field for `+=`.
+pub const APPEND: &str = "+=";
+/// The property a write's field names (without the mark of `+=`).
+pub fn written(field: &str) -> &str { field.strip_prefix(APPEND).unwrap_or(field) }
+
 /// The markers of a FOR block in a setter's writes: `(FOR, var, iterable)` ... `(END, "", "")`.
 pub const FOR: &str = "FOR";
 pub const END: &str = "END";
@@ -253,7 +258,16 @@ fn statement(s: &str, at: usize) -> Result<W, String> {
         return Ok((APPLY.into(), String::new(), e.into()));
     }
     let eq = assign_eq(s).ok_or(format!("line {}: expected `<target>.<field> = <expr>`, got `{}`", at, s))?;
-    let (lhs, rhs) = (s[..eq].trim(), s[eq + 1..].trim());
+    let (mut lhs, rhs) = (s[..eq].trim(), s[eq + 1..].trim());
+    // `<target>.<field> += <expr>` appends to what the property holds: the field carries the mark (`written` takes it off)
+    if let Some(l) = lhs.strip_suffix('+') {
+        lhs = l.trim_end();
+        if is_name(lhs) || lhs == LLM_CALL { return Err(format!("line {}: `+=` appends to a property (`this.{} += ...`), not to a local", at, lhs)); }
+        if rhs.is_empty() { return Err(format!("line {}: `{}` has no value", at, lhs)); }
+        let (tgt, field, value) = statement(&format!("{lhs} = {rhs}"), at)?;
+        if field.is_empty() || field == CTOR || field == KILL || tgt == APPLY { return Err(format!("line {}: `+=` appends to a property: `<target>.<field> += <expr>`", at)); }
+        return Ok((tgt, format!("{APPEND}{field}"), value));
+    }
     if rhs.is_empty() { return Err(format!("line {}: `{}` has no value", at, lhs)); }
     // `<target> = eval(<text>)` (ONE argument; the two-argument `eval(entity, text)` is the pure getter-side form): the text runs as this setter's statements and the target gets the value of its last line, null when it ends in a statement
     if let Some(inner) = one_arg_call(rhs, "eval") { return Ok((APPLY.into(), lhs.into(), inner.into())); }
@@ -743,7 +757,7 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
         else if t == SUPER { out.push_str(&format!("{}super\n", ind)); }
         else if t == LLM_CALL { out.push_str(&format!("{}{} = {}\n", ind, LLM_CALL, v)); }
         else if p == CTOR || p == KILL { out.push_str(&format!("{}{} = {}\n", ind, t, v)); }
-        else { out.push_str(&format!("{}{}.{} = {}\n", ind, t, p, v)); }
+        else { out.push_str(&format!("{}{}.{} {}= {}\n", ind, t, written(p), if p.starts_with(APPEND) { "+" } else { "" }, v)); }
     }
 }
 

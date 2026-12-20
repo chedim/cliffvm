@@ -487,6 +487,9 @@ pub struct Fields {
     /// LAYERS: eid -> prop -> the pack whose arm supplied a layered getter's value
     layer_of: crate::fastmap::Map<String, crate::fastmap::Map<String, String>>,
     /// the target (eid, prop) -> the (pack, setter) that wrote it FIRST this round: a stacked setter of another pack skips its write to it
+    /// `+=`: the setter run that appended to (target, prop) this round, so that the run's further appends are one write and not a loop
+    appended: std::collections::HashMap<(String, String), u64>,
+    run_no: u64,
     claimed: std::collections::HashMap<(String, String), (String, String, String, String)>,   // (target, prop) -> (pack, setter, the trigger's entity, the trigger's property): who wrote it first, and for which write
     /// skipped writes (eid, prop, pack, setter) -> the pack that overrode it, as `why_layer` tells
     skipped: std::collections::BTreeMap<(String, String, String, String), String>,
@@ -567,7 +570,7 @@ impl Fields {
         let mut f = Fields { verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            appended: Default::default(), run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -751,7 +754,7 @@ impl Fields {
         let Some(p) = self.packs.get(name) else { return vec![] };
         let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
             .chain(p.setters.iter().map(|s| (s.cls.clone(), s.prop.clone())))
-            .chain(p.setters.iter().flat_map(|s| s.writes.iter().filter(|(_, pr, _)| !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_')).map(move |(_, pr, _)| (s.cls.clone(), pr.clone()))).collect::<Vec<_>>())
+            .chain(p.setters.iter().flat_map(|s| s.writes.iter().map(|w| crate::syntax::written(&w.1)).filter(|pr| !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_')).map(move |pr| (s.cls.clone(), pr.to_string()))).collect::<Vec<_>>())
             .collect();
         let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
         let reads = crate::infer::getter_reads(&triples);
@@ -785,7 +788,8 @@ impl Fields {
         for s in &p.setters {
             let bodies = std::iter::once(&s.writes).chain(s.els.iter().map(|(_, w)| w));
             for ws in bodies {
-                for (tgt, prop, _) in ws {
+                for (tgt, field, _) in ws {
+                    let prop = &crate::syntax::written(field).to_string();
                     if tgt != "this" || prop.is_empty() { continue; }                                            // only a class-known write (`this.<prop>`)
                     if !prop.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { continue; }                 // a computed/dynamic name: not a definite property
                     if crate::vm::vm_provided(prop).is_some() || prop == "parents" || self.engine_props.contains(prop) { continue; }
@@ -873,7 +877,7 @@ impl Fields {
         let mut homes: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         for p in self.packs.values() {
             for g in &p.getters { defined.insert((g.cls.clone(), g.prop.clone())); homes.insert((g.cls.clone(), g.prop.clone())); }
-            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); homes.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }
+            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); homes.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { let pr = crate::syntax::written(pr); if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.to_string())); } } }
         }
         loop {
             let mut moved = false;
@@ -1196,7 +1200,7 @@ impl Fields {
     }
 
     /// A new round: what the field wrote so far is forgotten (the loop guard, the first-write claims of the layers).
-    fn new_round(&mut self) { self.visited.clear(); self.claimed.clear(); self.flips.clear(); }
+    fn new_round(&mut self) { self.visited.clear(); self.claimed.clear(); self.appended.clear(); self.flips.clear(); }
 
 
     // ---- the class `Error` (docs/c1f-error.md) ----------------------------------------------------------------------------------------
@@ -2418,6 +2422,7 @@ impl Fields {
                 let (writes0, receipts0) = (self.writes, self.receipt_n);
                 let outer = std::mem::replace(&mut self.below, st_now.below.clone());
                 self.undo = Some(Undo { writes: vec![], births: vec![], receipts: vec![], work: work.len(), out: self.out.len(), seq: *seq });
+                self.run_no += 1;
                 let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &[], now, seq);
                 self.below = outer;
                 let undo = self.undo.take();
@@ -2586,6 +2591,10 @@ impl Fields {
                 continue;
             }
             let (vars, extra) = scope(eid, &binds, now);
+            // `+=`: the mark comes off the field; the value is joined to what the property holds, below
+            let append = prop.starts_with(crate::syntax::APPEND);
+            let plain: String = crate::syntax::written(prop).to_string();
+            let prop = &plain;
             // `<target>.[<expr>] = v`: the property's name is computed (non-empty text; anything else writes nothing)
             let dynamic: String;
             let prop: &String = if let Some(inner) = prop.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
@@ -2643,6 +2652,26 @@ impl Fields {
                 }
                 Ok(v) => { if let crate::expr::V::Nil(r) = &v { nil = Some(r.clone()); } nested = crate::expr::nested_nulls(&v); match crate::expr::to_json(&v) { Ok(j) => j, Err(_) => continue } }
                 Err(e) => { self.receipt(core, eid, name, format!("error: {target}.{prop} = {value}: {}", e.strip_prefix("error: ").unwrap_or(&e)), J::Null, seq, now); continue }   // a write whose value cannot be computed says so
+            };
+            let v = if !append { v } else {
+                let Some(t) = (if is_me(target) { Some(eid.to_string()) } else { core.eval_ref(target, &vars, &extra) }) else { continue };
+                if v.is_null() { continue; }
+                // what the property holds as this setter sees it: a write of it still on the way counts
+                let old = work.iter().rev().find(|w| w.eid == t && w.prop == *prop).map(|w| w.new.clone())
+                    .or_else(|| core.docs.get(&t).and_then(|d| d.props.get(prop.as_str())).cloned()).unwrap_or(J::Null);
+                match (old, v) {
+                    (J::Null, v) => v,
+                    (J::String(a), J::String(b)) => J::String(a + &b),
+                    (J::Array(mut a), J::Array(b)) => { a.extend(b); J::Array(a) }
+                    (J::Number(a), J::Number(b)) => match (a.as_i64(), b.as_i64()) {
+                        (Some(x), Some(y)) if x.checked_add(y).is_some() => json!(x + y),
+                        _ => json!(a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)),
+                    },
+                    (old, v) => {
+                        self.receipt(core, eid, name, format!("refused: {target}.{prop} += {value}: {v} cannot be appended to {old} (text to text, a list to a list, a number to a number)"), J::Null, seq, now);
+                        continue;
+                    }
+                }
             };
             if let Some(k) = claim { self.claimed.insert(k, (pack.to_string(), name.to_string(), eid.to_string(), wprop.to_string())); }   // a write that was made: it is the first of its trigger's siblings
             if target == LLM_CALL {
@@ -2704,7 +2733,13 @@ impl Fields {
             } else {
                 self.last = Some(Ok((tgt.clone(), prop.clone())));
                 { let note = nil.clone().map(crate::vm::Note::Null); core.note_why(&(tgt.clone(), prop.clone()), note.as_ref()); core.set_nested(&tgt, prop, nested.clone()); }
-                self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
+                if append && self.appended.get(&(tgt.clone(), prop.clone())) == Some(&self.run_no) {
+                    self.emit_unchecked(core, work, &tgt, prop, v.clone(), name, seq, now);
+                } else {
+                    let refused = self.refusals.len();
+                    self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
+                    if append && self.refusals.len() == refused { self.appended.insert((tgt.clone(), prop.clone()), self.run_no); }
+                }
             }
             if let Some(n) = grant {
                 if core.docs.get(&tgt).and_then(|e| e.props.get("privileged")) == Some(&v) { self.note_grant(&n, v == json!(true), &format!("pack:{}:{}", pack, name)); }
