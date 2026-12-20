@@ -2427,6 +2427,8 @@ impl Fields {
             let key = self.keyed.remove(&w.seq);
             // an addition or a key: the property holds just that while its handler runs
             if addition || key.is_some() { if let Some(d) = core.docs.get_mut(&w.eid) { d.props.insert(w.prop.clone(), w.new.clone()); } }
+            // a value WRITTEN to a property is what it holds now: the failure its getter left goes, so the handlers read the value, not the error
+            if !w.new.is_null() && !w.writer.starts_with("field:getter:") && w.writer != "field:rebuild" { self.set_failure(core, &w.eid, &w.prop, None, seq, now); }
             if w.writer.starts_with(DIRECT) { return; }   // rule 6: an own-name store bypasses the setters (getters above still ran)
             // A DICT WRITTEN WHOLE to a property with a keyed handler writes those keys, one write each; the keys it does not name are untouched
             if !addition && key.is_none() && !w.writer.starts_with("field:getter:") && w.writer != "field:rebuild" {
