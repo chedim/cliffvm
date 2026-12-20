@@ -31,6 +31,8 @@ pub struct OnSet {
     pub pack: String,
     /// the setter of the same class, property and name in the layer BELOW, which a line `super` runs (its own `below` is the next one down)
     pub below: Option<Box<OnSet>>,
+    /// `on-write`: it runs for writes, not for the getter's own values, and the getter is computed again after it
+    pub on_write: bool,
 }
 
 /// The names a setter's expressions use for the entity written: `this`, and `x` for scripts written before the rename.
@@ -2408,7 +2410,8 @@ impl Fields {
             if self.recall { self.recall_on(core, work, &w, seq, now); }
             if w.writer.starts_with(DIRECT) { return; }   // rule 6: an own-name store bypasses the setters (getters above still ran)
             let hits: Vec<usize> = (0..self.setters.len())
-                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls)).collect();
+                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild"))).collect();
+            let recompute = hits.iter().any(|&i| self.setters[i].on_write);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
                 let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &self.setters[i].prop, &self.setters[i].pack);   // eval accounting (stats.rs)
@@ -2443,6 +2446,8 @@ impl Fields {
                     }
                 }
             }
+            // a property written through an `on-write` is its getter's again: it is computed from its sources now
+            if recompute { for gi in self.getters_of(core, &w.eid) { if self.getters[gi].prop == w.prop { self.dirty.insert((self.glevel[gi], w.eid.clone(), gi)); } } }
             self.trigger_virtual = false;
     }
 
