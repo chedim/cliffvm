@@ -130,7 +130,7 @@ impl PageLinks {
                 if r["ok"] != J::Bool(true) {
                     let why = r["refused"].as_str().unwrap_or("refused").to_string();
                     h.refuse(&w.by, if why.starts_with("refused") { why } else { format!("refused: {why}") });
-                }
+                } else { h.answered(&w.by); }
             }
         }
         let mut order: Vec<String> = vec![];

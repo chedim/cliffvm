@@ -583,7 +583,7 @@ impl Peer {
             Event::Op(Op::Resync { have }) => { if let Some(r) = self.run2.as_mut() { r.owner.resync(&have, &SeatState { h, revs: &r.revs }); } }
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
-            Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { if let Some(why) = refused { h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }); } } }
+            Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { match refused { Some(why) => h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }), None => h.answered(&by) } } }
             // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` of the rows the peer SUBSCRIBED to (its interest), BOUNDED (the newest 128, each `new` clipped): the feed is the whole graph and a mind does not want the seat's churn, and a page of the whole ring cannot cross the link
             Event::Op(Op::Changes { qid, since }) => {
                 let mut rows: Vec<J> = h.feed(since as i64).into_iter().filter(|r| {

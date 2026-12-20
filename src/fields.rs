@@ -392,6 +392,8 @@ pub struct Fields {
     pub calls: Vec<J>,
     /// the writes setters made to an entity ANOTHER namespace owns (`(id, prop, value, the writer's entity)`): not made here, handed over by the host to the owner (docs/graph-link.md, "Writes are forwarded to the owner")
     pub fwd: Vec<(String, String, J, String)>,
+    /// per writer: its forwarded writes the owner has not answered yet (the derived property `outbox` of the writer, docs/graph-link.md)
+    outbox: std::collections::HashMap<String, i64>,
     pub writes: u64,
     /// how many entities a pack's install or removal looked a `failed` key up for (`reconcile_failed`): the cost a scratch pack must not pay per entity of the store
     pub reconcile_checks: u64,
@@ -584,7 +586,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
@@ -1976,6 +1978,17 @@ impl Fields {
         core.hear(r, None, now);
     }
 
+    /// `outbox` of the writer `eid` moves by `by` (a write sent: +1; the owner's answer, or its leaving: -1): a derived write, as `refused` is, that wakes what reads it.
+    pub fn outbox_move(&mut self, core: &mut Core, eid: &str, by: i64, seq: &mut i64, now: f64) {
+        if !core.docs.contains_key(eid) { return }
+        let n = { let n = self.outbox.entry(eid.to_string()).or_insert(0); *n = (*n + by).max(0); *n };
+        *seq += 1;
+        let r = Write { eid: eid.into(), prop: "outbox".into(), new: json!(n), old: J::Null, writer: "field:setter-error".into(), chain: json!({}), seq: *seq };
+        self.out.push(json!({"eid": r.eid, "prop": r.prop, "new": r.new, "writer": r.writer}));
+        core.hear(r, None, now);
+        self.mark(eid, "outbox");
+    }
+
     /// A write from outside the engine that the host refuses (a `v` that is not a list of numbers, the wrong dimension): the receipt on the entity, as a setter's refusal.
     pub fn refuse_outside(&mut self, core: &mut Core, eid: &str, reason: String, now: f64, seq: &mut i64) {
         if core.docs.contains_key(eid) { self.receipt(core, eid, "door", reason, J::Null, seq, now); self.mark(eid, "refused"); }   // what reads `refused` is computed again
@@ -2865,6 +2878,7 @@ impl Fields {
         let ns = tgt.split_once("::").map_or("", |x| x.0).to_string();
         if !core.linked.contains(&ns) { self.receipt(core, eid, name, format!("refused: {ns} is not connected: nothing owns {tgt}, the write was not made"), J::Null, seq, now); return true }
         self.fwd.push((tgt.to_string(), prop.to_string(), value, eid.to_string()));
+        self.outbox_move(core, eid, 1, seq, now);
         true
     }
 

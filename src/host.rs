@@ -781,7 +781,13 @@ impl Host {
     /// Tell the WRITER of a write that its owner refused it (or left before answering): the `refused` receipt on it, as for any refused write.
     pub fn refuse(&self, writer: &str, reason: String) {
         let now = self.now();
-        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, writer, reason, now, &mut s); *seq = s; }
+        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, writer, reason, now, &mut s); f.outbox_move(core, writer, -1, &mut s, now); *seq = s; }
+        self.drain_apply();
+    }
+    /// The owner took a write of `writer`'s (the peer's `res` was `ok`): one less on its way (`outbox`).
+    pub fn answered(&self, writer: &str) {
+        let now = self.now();
+        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.outbox_move(core, writer, -1, &mut s, now); *seq = s; }
         self.drain_apply();
     }
     /// A read of an entity of a namespace no link is up to would be `pending` for ever (nobody can answer): it is refused instead, once per entity, in the words of a refused write. When the link comes up the owner's
