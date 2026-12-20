@@ -1978,7 +1978,7 @@ impl Fields {
 
     /// A write from outside the engine that the host refuses (a `v` that is not a list of numbers, the wrong dimension): the receipt on the entity, as a setter's refusal.
     pub fn refuse_outside(&mut self, core: &mut Core, eid: &str, reason: String, now: f64, seq: &mut i64) {
-        if core.docs.contains_key(eid) { self.receipt(core, eid, "door", reason, J::Null, seq, now); }
+        if core.docs.contains_key(eid) { self.receipt(core, eid, "door", reason, J::Null, seq, now); self.mark(eid, "refused"); }   // what reads `refused` is computed again
     }
 
     /// Is `prop` one of the verbs the drivers run (drivers::VERBS) on this entity's class?
