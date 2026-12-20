@@ -42,3 +42,13 @@ fn a_write_through_a_property_that_names_an_entity_still_writes_that_entity() {
     h.pump();
     assert_eq!(h.get("Thing:o", "colour"), json!("red"));
 }
+
+#[test]
+fn a_dict_written_to_a_keyed_property_writes_those_keys_and_leaves_the_others() {
+    let h = host();
+    h.write("Box:x", "log", json!(""), "person");
+    h.write("Box:x", "items", json!({"new": 5, "d": null}), "person");
+    h.pump();
+    assert_eq!(h.get("Box:x", "log"), json!("new=5;gone d;"), "{}", h.get("Box:x", "refused"));
+    assert_eq!(h.get("Box:x", "items"), json!({"d": 9}), "the property is still what its getter says");
+}

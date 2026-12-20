@@ -2428,6 +2428,23 @@ impl Fields {
             // an addition or a key: the property holds just that while its handler runs
             if addition || key.is_some() { if let Some(d) = core.docs.get_mut(&w.eid) { d.props.insert(w.prop.clone(), w.new.clone()); } }
             if w.writer.starts_with(DIRECT) { return; }   // rule 6: an own-name store bypasses the setters (getters above still ran)
+            // A DICT WRITTEN WHOLE to a property with a keyed handler writes those keys, one write each; the keys it does not name are untouched
+            if !addition && key.is_none() && !w.writer.starts_with("field:getter:") && w.writer != "field:rebuild" {
+                if let J::Object(m) = &w.new {
+                    if self.setters.iter().any(|s| !s.key.is_empty() && s.prop == w.prop && core.is_a(host, &w.eid, &s.cls)) {
+                        if let Some(d) = core.docs.get_mut(&w.eid) { d.props.remove(&w.prop); }
+                        for (k, v) in m {
+                            if !self.visited.insert((w.eid.clone(), format!("{}[{k}]", w.prop))) { continue; }
+                            let mut one = serde_json::Map::new();
+                            one.insert(k.clone(), v.clone());
+                            self.emit_unchecked(core, work, &w.eid, &w.prop, J::Object(one), &w.writer, seq, now);
+                            self.keyed.insert(*seq, k.clone());
+                        }
+                        for gi in self.getters_of(core, &w.eid) { if self.getters[gi].prop == w.prop { self.dirty.insert((self.glevel[gi], w.eid.clone(), gi)); } }
+                        return;
+                    }
+                }
+            }
             let hits: Vec<usize> = (0..self.setters.len())
                 .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && self.setters[i].on_append == addition && self.setters[i].key.is_empty() == key.is_none()).collect();
             let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
