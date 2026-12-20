@@ -592,14 +592,16 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
             if in_getter { in_getter = false; } else { close(&mut out, &mut branches)?; }
             let head = line.strip_suffix(':').ok_or(format!("line {}: a setter header ends with `:`", at))?;
             // `on-write`: a setter of writes only, over a getter (the getter's own values are not writes, and it is computed again after the run)
-            let (path, name, on_write) = head.split_once(" on-setter ").map(|(p, n)| (p, n, false))
-                .or_else(|| head.split_once(" on-write ").map(|(p, n)| (p, n, true)))
+            // `on-append`: the same, of `+=`: it is handed only what is added
+            let (path, name, on_write, on_append) = head.split_once(" on-setter ").map(|(p, n)| (p, n, false, false))
+                .or_else(|| head.split_once(" on-write ").map(|(p, n)| (p, n, true, false)))
+                .or_else(|| head.split_once(" on-append ").map(|(p, n)| (p, n, false, true)))
                 .ok_or(format!("line {}: expected `<Class>.<field> on-setter <name>:` or `<Class>.<field> on-write <name>:`", at))?;
             let (cls, prop) = path.trim().split_once('.').ok_or(format!("line {}: expected `<Class>.<field>`", at))?;
             reserved_class(cls, at, root)?;
             let name = name.trim();
             if name.is_empty() || name.contains(char::is_whitespace) { return Err(format!("line {}: the setter needs a one-word name", at)); }
-            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, ..Default::default() });
+            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, ..Default::default() });
             state = 0;
             continue;
         }
@@ -768,7 +770,7 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
 pub fn print(sets: &[OnSet]) -> String {
     let mut out = String::new();
     for s in sets {
-        out.push_str(&format!("{}.{} {} {}:\n", s.cls, s.prop, if s.on_write { "on-write" } else { "on-setter" }, s.name));
+        out.push_str(&format!("{}.{} {} {}:\n", s.cls, s.prop, if s.on_write { "on-write" } else if s.on_append { "on-append" } else { "on-setter" }, s.name));
         if s.when == "True" && s.els.is_empty() {
             out.push_str("  ALWAYS:\n");
         } else {
