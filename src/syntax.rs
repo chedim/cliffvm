@@ -599,9 +599,15 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
                 .ok_or(format!("line {}: expected `<Class>.<field> on-setter <name>:` or `<Class>.<field> on-write <name>:`", at))?;
             let (cls, prop) = path.trim().split_once('.').ok_or(format!("line {}: expected `<Class>.<field>`", at))?;
             reserved_class(cls, at, root)?;
+            // `Class.prop[name] on-write n:`: the handler of a write of one key; `name` is what it calls the key
+            let (prop, key) = match prop.strip_suffix(']').and_then(|p| p.split_once('[')) {
+                Some((p, k)) if on_write && is_name(k.trim()) => (p, k.trim()),
+                Some(_) => return Err(format!("line {}: `<Class>.<prop>[<name>]` is a header of `on-write` only, and `<name>` is a name", at)),
+                None => (prop, ""),
+            };
             let name = name.trim();
             if name.is_empty() || name.contains(char::is_whitespace) { return Err(format!("line {}: the setter needs a one-word name", at)); }
-            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, ..Default::default() });
+            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, key: key.into(), ..Default::default() });
             state = 0;
             continue;
         }
@@ -770,7 +776,7 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
 pub fn print(sets: &[OnSet]) -> String {
     let mut out = String::new();
     for s in sets {
-        out.push_str(&format!("{}.{} {} {}:\n", s.cls, s.prop, if s.on_write { "on-write" } else if s.on_append { "on-append" } else { "on-setter" }, s.name));
+        out.push_str(&format!("{}.{}{} {} {}:\n", s.cls, s.prop, if s.key.is_empty() { String::new() } else { format!("[{}]", s.key) }, if s.on_write { "on-write" } else if s.on_append { "on-append" } else { "on-setter" }, s.name));
         if s.when == "True" && s.els.is_empty() {
             out.push_str("  ALWAYS:\n");
         } else {

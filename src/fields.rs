@@ -35,6 +35,8 @@ pub struct OnSet {
     pub on_write: bool,
     /// `on-append`: it runs for `+=` only and `this.<prop>` is what is added; the getter is computed again after it
     pub on_append: bool,
+    /// `Class.prop[name] on-write`: the name the handler calls the written key ("" for a setter of the whole property)
+    pub key: String,
 }
 
 /// The names a setter's expressions use for the entity written: `this`, and `x` for scripts written before the rename.
@@ -492,9 +494,13 @@ pub struct Fields {
     layer_of: crate::fastmap::Map<String, crate::fastmap::Map<String, String>>,
     /// the target (eid, prop) -> the (pack, setter) that wrote it FIRST this round: a stacked setter of another pack skips its write to it
     /// `+=`: the setter run that appended to (target, prop) this round, so that the run's further appends are one write and not a loop
-    appended: std::collections::HashMap<(String, String), u64>,
+    appended: std::collections::HashMap<(String, String), (u64, std::collections::HashSet<(String, String)>)>,
     /// the queued writes (their seq) that carry an addition for an `on-append`, not a value
     additions: std::collections::HashSet<i64>,
+    /// the queued writes (their seq) of one key of a map property: the key
+    keyed: std::collections::HashMap<i64, String>,
+    /// the key binding of the keyed handler that is running
+    key_bind: Option<(String, String)>,
     run_no: u64,
     claimed: std::collections::HashMap<(String, String), (String, String, String, String)>,   // (target, prop) -> (pack, setter, the trigger's entity, the trigger's property): who wrote it first, and for which write
     /// skipped writes (eid, prop, pack, setter) -> the pack that overrode it, as `why_layer` tells
@@ -576,7 +582,7 @@ impl Fields {
         let mut f = Fields { verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            appended: Default::default(), additions: Default::default(), run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -2413,9 +2419,12 @@ impl Fields {
             if self.adapters { self.adapters_on(core, work, &w, seq, now); }
             if self.recall { self.recall_on(core, work, &w, seq, now); }
             let addition = self.additions.remove(&w.seq);
+            let key = self.keyed.remove(&w.seq);
+            // an addition or a key: the property holds just that while its handler runs
+            if addition || key.is_some() { if let Some(d) = core.docs.get_mut(&w.eid) { d.props.insert(w.prop.clone(), w.new.clone()); } }
             if w.writer.starts_with(DIRECT) { return; }   // rule 6: an own-name store bypasses the setters (getters above still ran)
             let hits: Vec<usize> = (0..self.setters.len())
-                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && self.setters[i].on_append == addition).collect();
+                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && self.setters[i].on_append == addition && self.setters[i].key.is_empty() == key.is_none()).collect();
             let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
@@ -2423,6 +2432,7 @@ impl Fields {
                 let name = self.setters[i].name.clone();
                 let st_now = self.setters[i].clone();
                 if self.record_setters { core.rec_begin(); self.rec_writes = Some(vec![]); }   // the read and write sets of THIS run (docs/waves.md, 5c)
+                self.key_bind = key.as_ref().map(|k| (st_now.key.clone(), k.clone()));
                 let chosen = self.choose_branch(core, &w.eid, &st_now, now, seq);
                 let Some(writes) = chosen else { self.finish_record(core, &w, &name, i, false); continue };
                 let pack = self.setters[i].pack.clone();
@@ -2431,7 +2441,8 @@ impl Fields {
                 let outer = std::mem::replace(&mut self.below, st_now.below.clone());
                 self.undo = Some(Undo { writes: vec![], births: vec![], receipts: vec![], work: work.len(), out: self.out.len(), seq: *seq });
                 self.run_no += 1;
-                let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &[], now, seq);
+                let bound: Vec<(String, crate::vm::Item)> = self.key_bind.iter().map(|(n, k)| (n.clone(), crate::vm::Item::Val(json!(k)))).collect();
+                let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &bound, now, seq);
                 self.below = outer;
                 let undo = self.undo.take();
                 self.finish_record(core, &w, &name, i, true);
@@ -2491,7 +2502,9 @@ impl Fields {
             J::Bool(b) => *b, J::String(s) => !s.is_empty(), J::Number(n) => n.as_f64().map_or(false, |f| f != 0.0), _ => false };
         let branches: Vec<(String, Vec<(String, String, String)>)> = std::iter::once((st.when.clone(), st.writes.clone())).chain(st.els.clone()).collect();
         for (c, wr) in branches {
-            match core.eval_json(&c, &me(eid), &[("clock", json!(now))]) {
+            let mut extra = vec![("clock", json!(now))];
+            if let Some((n, k)) = &self.key_bind { extra.push((n.as_str(), json!(k))); }
+            match core.eval_json(&c, &me(eid), &extra) {
                 Ok(v) if truthy(&v) => return Some(wr),
                 Ok(_) => {}
                 Err(e) => {
@@ -2502,6 +2515,39 @@ impl Fields {
             }
         }
         None
+    }
+
+    /// `a.p[key] = value` where `p` of `a` has a keyed handler: one write of one key, queued for that handler. -> whether it was one (else the statement is what it was: `a.p` names an entity).
+    #[allow(clippy::too_many_arguments)]
+    fn write_key(&mut self, core: &mut Core, work: &mut VecDeque<Write>, eid: &str, name: &str, target: &str, prop: &str, value: &str,
+                 vars: &[(&str, &str)], extra: &[(&str, J)], now: f64, seq: &mut i64) -> bool {
+        // the two ways it is written: `a.p['lit'] = v` parses as (a.p, lit); `a.p[expr] = v` as (a, p[expr])
+        let (base, map, key) = match prop.strip_suffix(']').and_then(|p| p.split_once('[')) {
+            Some((m, k)) if !m.is_empty() => (target, m, Err(k)),
+            _ => match target.rsplit_once('.') { Some((b, m)) => (b, m, Ok(prop)), None => return false },
+        };
+        let Some(t) = (if is_me(base) { Some(eid.to_string()) } else { core.eval_ref(base, vars, extra) }) else { return false };
+        let classes = core.docs.get(&t).map(|d| d.class_names()).unwrap_or_default();
+        if !self.setters.iter().any(|s| !s.key.is_empty() && s.prop == map && classes.iter().any(|c| c.eq_ignore_ascii_case(&s.cls))) { return false; }
+        let key = match key {
+            Ok(k) => k.to_string(),
+            Err(e) => match core.eval_json(e, vars, extra) { Ok(J::String(s)) if !s.is_empty() => s, _ => { self.receipt(core, eid, name, format!("refused: {target}.{prop}: the key is not a text"), J::Null, seq, now); return true; } },
+        };
+        let v = match core.eval_value(value, vars, extra) {
+            Ok(v) if !matches!(v, crate::expr::V::Error(_)) => match crate::expr::to_json(&v) { Ok(j) => j, Err(_) => return true },
+            _ => { self.receipt(core, eid, name, format!("refused: {target}.{prop} = {value}: the value could not be computed"), J::Null, seq, now); return true; }
+        };
+        // one write per key in a round, as for a property: two handlers writing each other's keys stop
+        if !self.visited.insert((t.clone(), format!("{map}[{key}]"))) {
+            self.receipt(core, eid, name, format!("loop: {t}.{map}[{key}] was already written this round; refused {v}"), J::Null, seq, now);
+            return true;
+        }
+        let mut one = serde_json::Map::new();
+        one.insert(key.clone(), v);
+        if let Some(d) = core.docs.get_mut(&t) { d.props.remove(map); }
+        self.emit_unchecked(core, work, &t, map, J::Object(one), name, seq, now);
+        self.keyed.insert(*seq, key);
+        true
     }
 
     /// A chosen branch's writes, in order: FOR blocks run their body once per item of their list, read when the
@@ -2601,6 +2647,7 @@ impl Fields {
                 continue;
             }
             let (vars, extra) = scope(eid, &binds, now);
+            if self.write_key(core, work, eid, name, target, prop, value, &vars, &extra, now, seq) { continue; }
             // `+=`: the mark comes off the field; the value is joined to what the property holds, below
             let append = prop.starts_with(crate::syntax::APPEND);
             let plain: String = crate::syntax::written(prop).to_string();
@@ -2760,12 +2807,24 @@ impl Fields {
                         self.emit_unchecked(core, work, &tgt, prop, v.clone(), name, seq, now);
                         self.additions.insert(*seq);
                     }
-                } else if append && self.appended.get(&(tgt.clone(), prop.clone())) == Some(&self.run_no) {
-                    self.emit_unchecked(core, work, &tgt, prop, v.clone(), name, seq, now);
+                } else if append {
+                    // appends accumulate: one setter run's are one write, and another TRIGGER's join them (a cycle repeats its trigger, and is refused as a loop)
+                    let trigger = (eid.to_string(), match &self.key_bind { Some((_, k)) => format!("{wprop}[{k}]"), None => wprop.to_string() });
+                    let at = (tgt.clone(), prop.clone());
+                    let joins = self.appended.get(&at).map_or(false, |(run, seen)| *run == self.run_no || !seen.contains(&trigger));
+                    if joins {
+                        self.emit_unchecked(core, work, &tgt, prop, v.clone(), name, seq, now);
+                    } else {
+                        let refused = self.refusals.len();
+                        self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
+                        if self.refusals.len() != refused { return Ok(()); }
+                    }
+                    let run = self.run_no;
+                    let e = self.appended.entry(at).or_default();
+                    e.0 = run;
+                    e.1.insert(trigger);
                 } else {
-                    let refused = self.refusals.len();
                     self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
-                    if append && self.refusals.len() == refused { self.appended.insert((tgt.clone(), prop.clone()), self.run_no); }
                 }
             }
             if let Some(n) = grant {
