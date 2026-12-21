@@ -147,6 +147,14 @@ impl State for SeatState<'_> {
 }
 fn foreign(eid: &str) -> bool { eid.split_once("::").map_or(false, |(ns, _)| ns != "membrane") }
 
+/// The PATH of the programs the seat starts: the seat's own folder first (where `cargo install` or the dist folder puts the graphlink peers), then the PATH it was started with.
+fn path_with_own_dir() -> Option<std::ffi::OsString> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let mut paths = vec![dir];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    std::env::join_paths(paths).ok()
+}
+
 /// The process of a declared peer (`run` in the fact `peers`): started by the seat, started again after the owner's wait when it exits, given up on after the owner's number of restarts. The
 /// count starts again from zero when a process had stayed up the owner's time. Every number is the owner's; there are no defaults.
 struct Supervisor { argv: Vec<String>, wait: Duration, max: u64, reset: Duration, child: Option<std::process::Child>, started: Instant, restarts: u64, restart_at: Option<Instant>, gave_up: bool }
@@ -170,6 +178,7 @@ impl Supervisor {
     /// Start the process; it learns who started it (`GRAPHLINK_PARENT`), so a program such as the bridge can end with the seat. A start that fails counts like a process that exits.
     fn start(&mut self, name: &str) {
         let mut cmd = std::process::Command::new(&self.argv[0]);
+        if let Some(path) = path_with_own_dir() { cmd.env("PATH", path); }   // a peer installed next to the seat is named by its bare name
         cmd.args(&self.argv[1..]).env("GRAPHLINK_PARENT", std::process::id().to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
         match cmd.spawn() {
             Ok(c) => { self.child = Some(c); self.started = Instant::now(); }

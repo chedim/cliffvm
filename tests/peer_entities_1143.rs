@@ -83,3 +83,26 @@ fn an_entry_whose_name_is_not_the_entitys_is_refused_and_a_peer_of_the_fact_is_n
     assert_eq!(peers.names(), vec![f.clone()], "retiring the entity does not stop a peer of the fact");
     cleanup(&[&f, &e]);
 }
+
+#[test]
+fn a_program_next_to_the_seat_is_found_by_its_bare_name() {
+    // the seat's own folder (here the test program's) is first on the PATH of the programs the supervisor starts
+    let dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    let tag = name("f");
+    let (prog, mark) = (format!("glpeer-{tag}"), std::env::temp_dir().join(format!("glmark-{tag}")));
+    let script = dir.join(&prog);
+    std::fs::write(&script, format!("#!/bin/sh\necho started > {}\nsleep 30\n", mark.display())).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let n = name("g");
+    let mut e = entry(&n, 65536);
+    e["run"] = json!({"argv": [prog], "restart_wait_s": 1, "max_restarts": 0, "reset_after_s": 1});
+    let (h, mut peers) = seat(json!([]));
+    h.born(&format!("Peer:{n}"), "Peer", props(e), "t");
+    peers.pump(&h);
+    for _ in 0..100 { if mark.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    assert!(mark.exists(), "the program named by its bare name was started from the seat's folder");
+    h.write(&format!("Peer:{n}"), "", J::Null, "t");
+    peers.pump(&h);
+    let _ = std::fs::remove_file(&script); let _ = std::fs::remove_file(&mark);
+    cleanup(&[&n]);
+}
