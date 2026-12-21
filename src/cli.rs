@@ -215,13 +215,12 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     let mut last_mem = std::time::Instant::now();
     // the local peers over shared memory (docs/graph-link.md, section 18): declared by the fact `peers`, driven from this loop's turns
     #[cfg(all(unix, feature = "store"))]
-    let mut peers = match fact("peers") {
-        Some(v) => {
-            h.set_ns("membrane");
-            let auth = match crate::admin::peer_auth(&r.facts) { Ok(a) => a, Err(e) => { eprintln!("cliffvm: peers: {e}"); return 2; } };
-            match crate::peers::Peers::from_fact("membrane", v, auth, fact("routes"), now) { Ok(p) => Some(p), Err(e) => { eprintln!("cliffvm: {e}"); return 2; } }
-        }
-        None => None,
+    // always there, with no peers when the fact is absent: a peer can be made later by a `Peer:<name>` entity (section 18, "a peer is an entity")
+    let no_peers = json!([]);
+    let mut peers = {
+        h.set_ns("membrane");
+        let auth = match crate::admin::peer_auth(&r.facts) { Ok(a) => a, Err(e) => { eprintln!("cliffvm: peers: {e}"); return 2; } };
+        match crate::peers::Peers::from_fact("membrane", fact("peers").unwrap_or(&no_peers), auth, fact("routes"), now) { Ok(p) => Some(p), Err(e) => { eprintln!("cliffvm: {e}"); return 2; } }
     };
     // the page's link (`POST /ui/link`, docs/graph-link.md): a peer like the others, driven from this loop's turns
     #[cfg(feature = "store")]
