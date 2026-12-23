@@ -336,7 +336,43 @@ fn entity_votes(w: &dyn World, ask: &str, q: &[f64]) -> Vec<Ballot> {
     rows.into_iter().take(ENT_DEPTH).map(|(key, of, text, _)| Ballot { key, of, text, rank: None, sim: 0.0, ov: 0.0 }).collect()
 }
 
-/// `recall(ask)`: the hits for the text `ask` (an eid), best first, as `{semtext, start, text, score, sim, overlap}`. The move-log voter is not in it yet.
+// ---- the move-log voter (packs/movelog.c1f): the texts that held the moves of the things the ask mentions, rarer things weighing more ----
+pub const ML_DEPTH: usize = 20;
+
+/// The ballots of the move log for the ask. Each thing the ask mentions weighs log(N / the events holding it) (N = `MoveLog:all.n`, at least 1; a thing held by none or by all weighs nothing);
+/// an event scores the sum of (that weight x the move it holds) over those things; the scores are divided by the top one; a top of 0 or less: no vote.
+fn movelog_votes(w: &dyn World, ask: &str) -> Vec<Ballot> {
+    let n = f_of(&w.attr("MoveLog:all", "n")).unwrap_or(0.0).max(1.0);
+    let mut cues: Vec<(String, f64)> = vec![];   // (thing, weight)
+    let mut hits: Vec<(String, f64)> = vec![];    // (event, weight x held move), in order
+    for m in list_of(w.attr(ask, "mentions")).iter().filter_map(|m| s_of(m)) {
+        let held = list_of(w.attr(&m, "ml_held_by"));
+        let k = held.len() as f64;
+        if k > 0.0 && k < n {
+            let r = (n / k).ln();
+            cues.push((m.clone(), r));
+            for x in held { if let (Some(t), Some(h)) = (dget(&x, "t").and_then(|v| s_of(&v)), dget(&x, "h").and_then(|v| f_of(&v))) { hits.push((t, r * h)); } }
+        }
+    }
+    let mut scores: Vec<(String, f64)> = vec![];
+    for (t, p) in hits { if t == ask { continue; } match scores.iter_mut().find(|x| x.0 == t) { Some(x) => x.1 += p, None => scores.push((t, p)) } }
+    scores.sort_by(|a, b| a.0.cmp(&b.0));
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    if !scores.first().map_or(false, |x| x.1 > 0.0) { return vec![]; }
+    scores.into_iter().take(ML_DEPTH).filter_map(|(t, _)| {
+        let ss = sentences(w, &t);
+        // the sentence that moved a cue the most (the first of equal moves), the first sentence when the text only holds its previous turn's move
+        let mut best: Option<(f64, usize)> = None;
+        for r in list_of(w.attr(&t, "field_moves")) {
+            let (Some(e), Some(sn), Some(m)) = (dget(&r, "e").and_then(|v| s_of(&v)), dget(&r, "s").and_then(|v| f_of(&v)), dget(&r, "m").and_then(|v| f_of(&v))) else { continue };
+            if cues.iter().any(|c| c.0 == e) && best.map_or(true, |b| m > b.0) { best = Some((m, sn as usize)); }
+        }
+        let (start, text) = ss.get(best.map_or(0, |b| b.1)).cloned()?;
+        Some(Ballot { key: format!("{t}#{start}"), of: t, text, rank: None, sim: 0.0, ov: 0.0 })
+    }).collect()
+}
+
+/// `recall(ask)`: the hits for the text `ask` (an eid), best first, as `{semtext, start, text, score, sim, overlap}`. The voters of the field (move log, entity recall) are in it.
 pub fn run(a: &[V], w: &dyn World) -> Result<V, String> {
     let Some(ask) = a.first().and_then(s_of).filter(|_| a.len() == 1) else { return Err("recall(ask): the eid of a text".into()) };
     if crate::expr::nullish(&w.attr(&ask, "text")) { return Err(format!("recall: {ask} has no text")); }
@@ -347,7 +383,8 @@ pub fn run(a: &[V], w: &dyn World) -> Result<V, String> {
     let edg = edge(w, &ask, &win, epool);
     let ent = match query(w, &win) { Some(q) => entity_votes(w, &ask, &q), None => vec![] };
     let d = Dials { depth: VOTE_DEPTH, edge_w: W_EDGE, cos_w: W_COSINE, ml_w: W_MOVELOG, ent_w: W_ENTITY, dup_share: f_of(&dial(w, "dup_share")).unwrap_or(0.8), rerank_top: 0 };
-    let voted = vote(&ask, &edg, &cos, &[], &ent, &d);
+    let ml = movelog_votes(w, &ask);
+    let voted = vote(&ask, &edg, &cos, &ml, &ent, &d);
     let rn = if matches!(dial(w, "rerank"), V::Bool(false)) { 0 } else { f_of(&dial(w, "rerank_top")).unwrap_or(20.0) as usize };
     let legacy = match dial(w, "weights") { V::Dict(ws) => ws.into_iter().find(|(k, _)| k == "legacy").map(|(_, v)| v), _ => None };
     let num = |k: &str| match &legacy { Some(V::Dict(l)) => l.iter().find(|(n, _)| n == k).and_then(|(_, v)| f_of(v)), _ => None };
