@@ -36,7 +36,7 @@ impl State for PeerGraph {
 struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, old_table: bool, support: Vec<u32> }
 impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, old_table: false, support: vec![VERSION, V2] } } }
 
-struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, round: u64, joined: bool, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J> }
+struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, round: u64, joined: bool, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J>, writes: Vec<(String, String, J)>, answer: bool }
 
 fn entry(name: &str, c: &Cfg) -> J {
     let mut e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
@@ -56,7 +56,7 @@ impl World {
         let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: c.support.clone(), initiator: false });
-        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], round: 1, joined: false, got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![] };
+        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], round: 1, joined: false, got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![], writes: vec![], answer: true };
         let limits = OwnerLimits { queue_bytes: c.queue as usize, window: c.window, stall_s: c.stall, frame_limit: w.ctl.frame_limit() };
         w.owner = Some(Owner::new(limits, V2, 0.0));
         for _ in 0..50 { w.turn(); if w.link.is_open() { break; } }
@@ -65,6 +65,7 @@ impl World {
     }
     /// one turn of the seat and of the peer
     fn turn(&mut self) {
+        self.h.pump();
         self.peers.pump(&self.h);
         let mut sent_hello = false;
         let mut received = false;
@@ -76,6 +77,7 @@ impl World {
                 match ev {
                     Event::Opened { .. } => sent_hello = true,
                     Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. } | Op::End { .. })) => { let ch = self.replica.apply(&op); self.changes.extend(ch); }
+                    Event::Op(Op::Wr { wid, id, prop, value }) => { self.writes.push((id, prop, value)); if self.answer { let f = self.link.send(vec![Op::Res { wid, refused: None }]).unwrap(); self.ctl.send(&f).unwrap(); } }
                     Event::Op(Op::Signal { seq, eid, cls, prop, value, by }) => self.sig.push(json!({"seq": seq, "eid": eid, "cls": cls, "prop": prop, "value": value, "by": by})),
                     Event::Op(Op::Bye { why }) => self.got_bye = Some(why),
                     Event::Closed { .. } | Event::Failed { .. } => { if self.got_bye.is_none() { self.got_bye = Some("closed".into()); } }
@@ -322,4 +324,85 @@ fn a_node_the_engine_reads_that_the_peer_does_not_have_is_gone_once_the_peers_st
     w.peer_changes("tester::Thing:t", { let mut m = Map::new(); m.insert("n".into(), json!(5)); m });   // the peer exports something, so its first round ends
     w.h.born("Light:a", "Light", Map::new(), "t");
     w.wait("the read of an entity the peer does not have never ended", |w| w.h.get("Light:a", "title").as_str().map_or(false, |t| t.contains("absent")));
+}
+
+/// What the door's `entity_write` does first: it reads the `eid` of the target (`${spec}['eid']`, a bare id may name a twin), and of an entity another graph owns that read is answered by the owner too:
+/// the entity's id when it has it, absent when it has not. Nothing waits on it for ever (the live bug of 0.7.0: the write was never made, the door held).
+#[test]
+fn a_read_of_the_eid_of_a_peers_entity_is_answered_whether_it_exists_or_not() {
+    let pack = "PACK ei 1\nLight.has getter: ${'tester::Thing:t'}['eid']\nLight.none getter: ${'tester::Thing:none'}['eid']\nLight.none_why getter: str(why(${'tester::Thing:none'}['eid']))\n";
+    let mut w = World::start_with(Cfg::new(), Some(("ei", pack)));
+    w.peer_changes("tester::Thing:t", { let mut m = Map::new(); m.insert("n".into(), json!(5)); m });
+    w.h.born("Light:a", "Light", Map::new(), "t");
+    w.wait("the eid of an entity the peer has was never answered", |w| w.h.get("Light:a", "has") == json!("tester::Thing:t"));
+    w.wait("the eid of an entity the peer has not was never answered", |w| w.h.get("Light:a", "none_why").as_str().map_or(false, |t| t.contains("absent")));
+}
+
+#[test]
+fn a_write_to_an_entity_the_peer_owns_is_carried_and_the_writers_outbox_returns_to_zero_on_a_v2_link() {
+    // a setter writes a prop of an entity that does not exist yet on the peer's side, then a prop of one it has: the peer answers each (`res`), and the writer's `outbox` is back to 0
+    let pack = "PACK wr 1\nBox.go on-setter go:\n  WHEN this.go == True:\n    ('tester::Process:x').argv = ['/usr/bin/uname', '-a']\n    ('tester::Process:y').cwd = '/tmp'\n";
+    let mut w = World::start_with(Cfg::new(), Some(("wr", pack)));
+    w.turns(10);
+    w.h.born("Box:a", "Box", Map::new(), "t");
+    w.h.write("Box:a", "go", json!(true), "person");
+    w.turns(30); eprintln!("outbox={} refused={} writes={:?}", w.h.get("Box:a", "outbox"), w.h.get("Box:a", "refused"), w.writes);
+    w.wait("the writes never reached the peer", |w| w.writes.len() == 2);
+    assert_eq!(w.writes[0], ("tester::Process:x".to_string(), "argv".to_string(), json!(["/usr/bin/uname", "-a"])));
+    w.wait("the writer's outbox never came back to 0: the peer's answer is not taken on a v2 link", |w| w.h.get("Box:a", "outbox") == json!(0));
+}
+
+/// The real `graphlink-os` program (its path in `GRAPHLINK_OS`; no path, no test) takes a write to a `Process` that does not exist yet, and the writer's `outbox` returns to 0.
+#[test]
+fn the_os_peer_answers_a_forwarded_write_on_a_v2_link() {
+    let Ok(bin) = std::env::var("GRAPHLINK_OS") else { return };
+    let name = fresh_name();
+    let mut o = Options::new(None); o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("wr", "PACK wr 1\nEXPORT Msg\nMsg.k getter: 1\nBox.go on-setter go:\n  WHEN this.go == True:\n    (this.spec).[this.p] = this.v\n").unwrap();
+    let entry = json!({"name": name, "ns": "os", "ring_bytes": 262144, "v2": {"queue_bytes": 1048576, "window": 64, "reassembly_bytes": 4194304, "stall_s": 600},
+        "run": {"argv": [bin, "serve", "--peer", name, "--ns", "os", "--slots", "64", "--key-cap", "128", "--val-cap", "4096", "--epoch", "1", "--spins", "1000", "--depth", "8", "--nap-ms", "500",
+                         "--max-procs", "8", "--max-jobs", "8", "--out-cap", "1500", "--run-timeout-s", "120", "--die-with-parent", "--queue-bytes", "1048576", "--window", "64", "--stall-s", "600", "--reassembly-bytes", "4194304"],
+                "restart_wait_s": 5, "max_restarts": 0, "reset_after_s": 60}});
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut peers = Peers::from_fact("membrane", &json!([entry]), None, None, now).unwrap();
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < 20 && h.get("Vm:os", "link") != json!("up") { h.pump(); peers.pump(&h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert_eq!(h.get("Vm:os", "link"), json!("up"));
+    let n: usize = std::env::var("GRAPHLINK_OS_MSGS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for i in 0..n { let mut m = Map::new(); m.insert("text".into(), json!("x".repeat(500))); h.born(&format!("Msg:{i:06}"), "Msg", m, "t"); }
+    h.born("Box:a", "Box", props_of(json!({"spec": "os::Process:x", "p": "argv", "v": ["/usr/bin/uname", "-a"]})), "t");
+    h.write("Box:a", "go", json!(true), "person");
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < 30 && h.get("Box:a", "outbox") != json!(0) { h.pump(); peers.pump(&h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let tt = std::time::Instant::now(); for _ in 0..20 { h.pump(); peers.pump(&h); } eprintln!("per turn: {:?}", tt.elapsed() / 20);
+    assert_eq!(h.get("Box:a", "outbox"), json!(0), "refused: {}", h.get("Box:a", "refused"));
+    for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
+}
+
+fn props_of(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
+
+/// A getter that reads a property of an entity the real `graphlink-os` owns has its value once the peer's state is in (the first read, not only a later one).
+#[test]
+fn a_first_read_of_an_os_entity_is_answered_on_a_v2_link() {
+    let Ok(bin) = std::env::var("GRAPHLINK_OS") else { return };
+    let name = fresh_name();
+    let mut o = Options::new(None); o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("rd", "PACK rd 1\nBox.cpus getter: ${'os::Cpu:main'}['ncpu']\nBox.nope getter: ${'os::Process:x'}['argv']\nBox.noprop getter: ${'os::Cpu:main'}['nothing']\n").unwrap();
+    let entry = json!({"name": name, "ns": "os", "ring_bytes": 262144, "v2": {"queue_bytes": 1048576, "window": 64, "reassembly_bytes": 4194304, "stall_s": 600},
+        "run": {"argv": [bin, "serve", "--peer", name, "--ns", "os", "--slots", "64", "--key-cap", "128", "--val-cap", "4096", "--epoch", "1", "--spins", "1000", "--depth", "8", "--nap-ms", "50",
+                         "--max-procs", "8", "--max-jobs", "8", "--out-cap", "1500", "--run-timeout-s", "120", "--die-with-parent", "--queue-bytes", "1048576", "--window", "64", "--stall-s", "600", "--reassembly-bytes", "4194304"],
+                "restart_wait_s": 5, "max_restarts": 0, "reset_after_s": 60}});
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut peers = Peers::from_fact("membrane", &json!([entry]), None, None, now).unwrap();
+    let t = std::time::Instant::now();
+    while t.elapsed().as_secs() < 20 && h.get("Vm:os", "link") != json!("up") { h.pump(); peers.pump(&h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    h.born("Box:a", "Box", Map::new(), "t");
+    let t = std::time::Instant::now();
+    let done = |h: &Host| h.get("Box:a", "cpus").is_number();
+    while t.elapsed().as_secs() < 15 && !done(&h) { h.pump(); peers.pump(&h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    eprintln!("cpus={} nope={} noprop={}", h.get("Box:a", "cpus"), h.get("Box:a", "nope"), h.get("Box:a", "noprop"));
+    assert!(done(&h), "the first read of os::Cpu:main.ncpu stayed {}", h.get("Box:a", "cpus"));
+    for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
 }

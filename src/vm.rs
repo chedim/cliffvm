@@ -898,7 +898,7 @@ impl Core {
         let rep = self.replicas.get(eid);
         if rep.is_none() && self.docs.contains_key(eid) { return None; }   // a local entity that has a foreign-looking id: not a replica, no subscription
         let special = crate::link::is_special(attr);
-        if !special { self.foreign_reads.borrow_mut().insert((eid.to_string(), attr.to_string())); }
+        self.foreign_reads.borrow_mut().insert((eid.to_string(), attr.to_string()));   // a special one too (`eid`, `cls`): the owner answers it, by the entity or by its absence
         match rep.map(|r| &r.state) {
             Some(crate::link::ReplicaState::Gone) => Some(V::Nil(Reason::Ent(format!("Absent:{eid} does not exist")))),
             Some(crate::link::ReplicaState::Refused(why)) => Some(V::refused(why)),

@@ -62,3 +62,8 @@ null with the reason `pending` instead (vm.rs `Traced::settle`). So `why(x)` of 
 - `door_tools.c1f` `mc_r_text` can drop its `'pending: ... ask again'` line: a named-props `entity_read` waits until the owner's values are in (tests/foreign_pending_1143.rs).
 - Any pack getter that tested `why(x)` for pending text, or used `foreign or 'fallback'`, now reads null until the owner answers. entity_reasons test: `why(foreign).cls` is null while pending.
 - docs/cliffvm.md "Dirty-marked getters": the line "a plain `lazy getter` ... gets `pending` every other time" is replaced by this rule; docs/entity-api.md "Not built yet / Reads" is built.
+
+## 5. 0.7.1: a read of `eid`/`cls` of a peer's entity is answered (the door's `entity_write` of a foreign entity)
+
+`${spec}['eid']` (and `cls`, `position`, `updated`, `touched`, `pinned`) of an entity another graph owns is now a read the owner answers, like any other: the entity there (live), or absent. Before, no read of a special prop was ever noticed, so on a v2 link `Request.mc_w_id` of `entity_write {spec:'os::Process:x'}` stayed `pending` for ever, the write was never made and the door held behind it. A prop the entity has not published still reads `pending` until the owner publishes it (or the owner's `pending_s`, if set).
+Not changed: `run_cliff`'s `eval` runs once in a setter (`cl_start`); a read in it of a foreign entity not yet held reads `pending` that one time (the second call answers). A pack that wants the owner's answer reads it in a getter, as `mc_write` does.
