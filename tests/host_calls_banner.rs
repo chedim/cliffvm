@@ -1,4 +1,4 @@
-//! A getter may call the host (`recall(...)` and the other banner built-ins run by the seat), on live rounds only:
+//! A getter may call the host (`rerank(...)` and the other built-ins the seat runs; `recall(...)` is native since 0.5.19), on live rounds only:
 //! a silent rebuild or birth never calls out (it would run every chat's recall at boot). A host error is the
 //! getter's error: a `refused` receipt on the entity, the field keeps its value.
 use std::sync::Mutex;
@@ -18,13 +18,13 @@ impl Host for H {
         self.calls.lock().unwrap().push((f.to_string(), args.to_string()));
         if self.fail { return Some(Err("the store is away".into())); }
         match f {
-            "recall" => Some(Ok(json!([{"n": 1, "fact": "cats chase mice"}, {"n": 2, "fact": "dogs bark"}]).to_string())),
+            "rerank" => Some(Ok(json!([{"n": 1, "fact": "cats chase mice"}, {"n": 2, "fact": "dogs bark"}]).to_string())),
             _ => None,
         }
     }
 }
 
-const PACK: &str = "PACK banner 1\nBanner.rows getter: recall(this.ask, this.k)\nBanner.lines getter: [r['fact'] for r in (this.rows or [])]\n";
+const PACK: &str = "PACK banner 1\nBanner.rows getter: rerank(this.ask, this.k)\nBanner.lines getter: [r['fact'] for r in (this.rows or [])]\n";
 
 fn world(fail: bool) -> (Core, Fields, H) {
     let mut f = Fields::goalgraph();
@@ -49,7 +49,7 @@ fn a_getter_calls_the_host_on_a_live_round_and_never_at_a_rebuild() {
     assert!(h.calls.lock().unwrap().is_empty(), "a silent rebuild never calls out");
     ask(&mut c, &mut f, &h, "what do cats do?", &mut seq);
     assert_eq!(h.calls.lock().unwrap().len(), 1);
-    assert_eq!(h.calls.lock().unwrap()[0], ("recall".to_string(), json!(["what do cats do?", 2]).to_string()));
+    assert_eq!(h.calls.lock().unwrap()[0], ("rerank".to_string(), json!(["what do cats do?", 2]).to_string()));
     assert_eq!(c.docs["Banner:admin:s1"].props["lines"], json!(["cats chase mice", "dogs bark"]));
 }
 

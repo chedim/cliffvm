@@ -1,7 +1,7 @@
 //! The recall policy's DIALS as fields (#994; consolidated 2026-12-10).
 //! The dials are one entity (class RecallDials, `recall:dials`) whose props are GUARDED: a write that fails its
-//! guard is put back to the last accepted value (the seeded one at first). The recall PIPELINE is c1f
-//! (`membrane/packs/mentions.c1f` `SemText.recall`), which READS these dials; the engine keeps only the seed and the
+//! guard is put back to the last accepted value (the seeded one at first). The recall PIPELINE is the builtin
+//! `recall(ask)` below (`SemText.recall` in membrane/packs/mentions.c1f is `recall(this.eid)`), which READS these dials; the engine keeps the seed and the
 //! guards. The old native `RecallAsk` getters and their `fuse`/`select`/`render` helpers (the #994 policy) were not
 //! used by the seat -- no pack made a `RecallAsk` -- and are removed. The dials entity is the one shared contract.
 use serde_json::{json, Map, Value as J};
@@ -54,7 +54,7 @@ pub fn guard(prop: &str, v: &J) -> bool {
     }
 }
 
-// ---- the pipeline's pure stages (docs/recall-tool.md in membrane): the same numbers as the c1f `SemText.r_ballots` / `r_voted` / `r_ranked` / `r_kept` ----
+// ---- the pipeline's pure stages (docs/recall-tool.md in membrane): the vote, the rerank and the merge ----
 
 /// One row of a ballot: a lane's row has its `rank` (from 1), a voter's row has none (its place is its index).
 #[derive(Clone, Debug)]
@@ -123,7 +123,7 @@ pub fn merge(rows: &[Row], dup_share: f64) -> Vec<Row> {
 }
 
 // ---- the builtin `recall(ask)`: the whole pipeline, read where it is needed (docs/recall-tool.md in membrane) ----
-// The numbers the c1f keeps as getters of SemText (packs/mentions.c1f), with the values they have there: the window's ratio and length, the vote's depth and the voters' weights.
+// The numbers of the pipeline (they were getters of SemText in the c1f it replaced): the window's ratio and length, the vote's depth and the voters' weights.
 pub const WINDOW: usize = 6;
 pub const RATIO: f64 = 0.5;
 pub const VOTE_DEPTH: usize = 20;
@@ -233,7 +233,7 @@ fn edge(w: &dyn World, ask: &str, win: &[(String, f64)], pool: usize) -> Vec<Bal
     out
 }
 
-// ---- the entity-recall voter (packs/entityrecall.c1f): the texts that moved the entities nearest the query, by the worldline of each entity ----
+// ---- the entity-recall voter: the texts that moved the entities nearest the query, by the worldline of each entity ----
 pub const ENT_K: usize = 8;
 pub const ENT_OVER: usize = 4;
 pub const ENT_DEPTH: usize = 20;
@@ -336,7 +336,7 @@ fn entity_votes(w: &dyn World, ask: &str, q: &[f64]) -> Vec<Ballot> {
     rows.into_iter().take(ENT_DEPTH).map(|(key, of, text, _)| Ballot { key, of, text, rank: None, sim: 0.0, ov: 0.0 }).collect()
 }
 
-// ---- the move-log voter (packs/movelog.c1f): the texts that held the moves of the things the ask mentions, rarer things weighing more ----
+// ---- the move-log voter (the posting lists are kept by membrane/packs/movelog.c1f): the texts that held the moves of the things the ask mentions, rarer things weighing more ----
 pub const ML_DEPTH: usize = 20;
 
 /// The ballots of the move log for the ask. Each thing the ask mentions weighs log(N / the events holding it) (N = `MoveLog:all.n`, at least 1; a thing held by none or by all weighs nothing);

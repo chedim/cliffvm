@@ -1859,7 +1859,7 @@ impl Fields {
     }
 
     /// Row 4: a dial was written -> its guard setter (a bad value goes back to the last accepted one). The recall
-    /// PIPELINE is c1f (membrane/packs/mentions.c1f `SemText.recall`); the engine keeps only these dials.
+    /// PIPELINE is the builtin `recall(ask)` (src/recall.rs); the engine keeps these dials.
     fn recall_on(&mut self, core: &mut Core, work: &mut VecDeque<Write>, w: &Write, seq: &mut i64, now: f64) {
         if w.eid != crate::recall::DIALS { return; }
         if !crate::recall::guard(&w.prop, &w.new) {
