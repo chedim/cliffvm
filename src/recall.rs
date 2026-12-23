@@ -233,7 +233,110 @@ fn edge(w: &dyn World, ask: &str, win: &[(String, f64)], pool: usize) -> Vec<Bal
     out
 }
 
-/// `recall(ask)`: the hits for the text `ask` (an eid), best first, as `{semtext, start, text, score, sim, overlap}`. The two voters of the field (move log, entity recall) are not in it yet.
+// ---- the entity-recall voter (packs/entityrecall.c1f): the texts that moved the entities nearest the query, by the worldline of each entity ----
+pub const ENT_K: usize = 8;
+pub const ENT_OVER: usize = 4;
+pub const ENT_DEPTH: usize = 20;
+pub const ENT_COVER: f64 = 0.9;
+pub const FIELD_MATURE: f64 = 40.0;
+
+fn dget(v: &V, k: &str) -> Option<V> { match v { V::Dict(d) => d.iter().find(|(n, _)| n == k).map(|(_, x)| x.clone()), _ => None } }
+fn vec_attr(w: &dyn World, eid: &str, prop: &str) -> Option<Vec<f64>> { match w.attr(eid, prop) { V::List(l) if !l.is_empty() => l.iter().map(f_of).collect(), _ => None } }
+fn unit(x: &[f64]) -> Vec<f64> { let n = x.iter().map(|v| v * v).sum::<f64>().sqrt(); if n > 1e-12 { x.iter().map(|v| v / n).collect() } else { x.to_vec() } }
+fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+
+/// `vmean(ids)`: the mean of the unit vectors `v` of the entities (the unit in f64, the sum in f32 in list order, the division in f64); an id with no vector is skipped.
+fn vmean(w: &dyn World, ids: &[String]) -> Option<Vec<f64>> {
+    let mut acc: Vec<f32> = vec![]; let mut n = 0usize;
+    for id in ids {
+        let Some(x) = vec_attr(w, id, "v") else { continue };
+        let u = unit(&x);
+        if n == 0 { acc = vec![0.0; u.len()]; }
+        if u.len() != acc.len() { return None; }
+        for (s, p) in acc.iter_mut().zip(&u) { *s += *p as f32; }
+        n += 1;
+    }
+    if n == 0 { None } else { Some(acc.iter().map(|x| *x as f64 / n as f64).collect()) }
+}
+
+fn near_of(w: &dyn World, q: &[f64], class: &str, k: usize) -> Vec<String> {
+    let args = [V::List(q.iter().map(|x| V::Float(*x)).collect()), V::Str(class.into()), V::Int(k as i64)];
+    let Some(Ok(V::List(hits))) = w.host("near", &args) else { return vec![] };
+    hits.iter().filter_map(|h| dget(h, "eid").and_then(|e| s_of(&e))).filter_map(|e| s_of(&w.attr(&e, "of"))).collect()
+}
+
+/// The ballots of entity recall for the ask: the `ENT_DEPTH` best sentences, best first (key, of, text); the ask is never one.
+fn entity_votes(w: &dyn World, ask: &str, q: &[f64]) -> Vec<Ballot> {
+    let bg = vec_attr(w, "FieldBg:all", "v").filter(|b| b.len() == q.len());
+    let qc = match &bg { Some(b) => unit(&q.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>()), None => unit(q) };
+    let mut cands: Vec<String> = vec![];
+    for e in near_of(w, q, "FieldState", ENT_OVER * ENT_K).into_iter().chain(near_of(w, q, "FieldEpisode", ENT_OVER * ENT_K)) {
+        if !cands.contains(&e) && matches!(w.attr(&format!("FieldState:{e}"), "v"), V::List(_)) { cands.push(e); }
+    }
+    let mut scored: Vec<(String, f64)> = vec![];
+    for e in &cands {
+        let st = format!("FieldState:{e}");
+        let n = f_of(&w.attr(&st, "n")).unwrap_or(0.0);
+        let eps = list_of(w.attr(&st, "eps"));
+        let rk = f_of(&w.attr(&st, "run_k")).unwrap_or(0.0);
+        let old = n >= FIELD_MATURE && !eps.is_empty();
+        let ep_n: f64 = eps.iter().filter_map(|x| dget(x, "n").and_then(|v| f_of(&v))).sum();
+        let mean = !old || ep_n + rk < ENT_COVER * n;
+        let own: Option<Vec<f64>> = if mean {
+            let mut ids: Vec<String> = vec![];
+            for m in list_of(w.attr(e, "mentioned_in")) {
+                let (Some(t), Some(si)) = (dget(&m, "text").and_then(|v| s_of(&v)), dget(&m, "sentence").and_then(|v| f_of(&v))) else { continue };
+                let applied = f_of(&w.attr(&t, "field_n")).unwrap_or(0.0) as usize;
+                if let Some((start, _)) = sentences(w, &t).into_iter().take(applied).nth(si as usize) { ids.push(format!("Vector:of:{}:s:{start}", t.replace("::", "/"))); }
+            }
+            vmean(w, &ids)
+        } else { None };
+        let mut pts: Vec<Vec<f64>> = vec![];
+        if old {
+            for x in &eps { if let Some(v) = dget(x, "e").and_then(|e| s_of(&e)).and_then(|e| vec_attr(w, &e, "v")) { pts.push(v); } }
+            if rk > 0.0 { if let Some(acc) = vec_attr(w, &st, "run_acc") { pts.push(acc.iter().map(|x| x / rk).collect()); } }
+            if let Some(o) = own { pts.push(o); }
+        } else if let Some(o) = own { pts.push(o); } else if let Some(v) = vec_attr(w, &st, "v") { pts.push(v); }
+        let best = pts.iter().filter(|p| p.len() == qc.len()).map(|p| dot(&match &bg { Some(b) => unit(&p.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>()), None => unit(p) }, &qc)).fold(f64::NEG_INFINITY, f64::max);
+        if best.is_finite() { scored.push((e.clone(), best)); }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(ENT_K);
+    // the evidence: each text that moved a hit entity (the ask left out) scores the sum over its sentences of (the entity's score x the move)
+    let mut parts: Vec<(String, i64, f64)> = vec![];   // (text, sentence number, part) in the order of the pairs
+    for (e, s) in &scored {
+        let mut texts: Vec<String> = vec![];
+        for m in list_of(w.attr(e, "mentioned_in")) { if let Some(t) = dget(&m, "text").and_then(|v| s_of(&v)) { if !texts.contains(&t) { texts.push(t); } } }
+        for t in texts.into_iter().filter(|t| t != ask) {
+            for r in list_of(w.attr(&t, "field_moves")) {
+                if dget(&r, "e").and_then(|v| s_of(&v)).as_deref() != Some(e.as_str()) { continue; }
+                let (Some(sn), Some(m)) = (dget(&r, "s").and_then(|v| f_of(&v)), dget(&r, "m").and_then(|v| f_of(&v))) else { continue };
+                parts.push((t.clone(), sn as i64, s * m));
+            }
+        }
+    }
+    // per (text, sentence) the sum; per text the sum over its sentences and the sentence of the largest part (ties: the smaller number)
+    let mut sents: Vec<((String, i64), f64)> = vec![];
+    for (t, n, p) in parts { match sents.iter_mut().find(|x| x.0 == (t.clone(), n)) { Some(x) => x.1 += p, None => sents.push(((t, n), p)) } }
+    let mut texts: Vec<(String, f64, i64, f64)> = vec![];   // (text, score, best sentence, its part)
+    for ((t, n), p) in sents {
+        match texts.iter_mut().find(|x| x.0 == t) {
+            Some(x) => { x.1 += p; if p > x.3 || (p == x.3 && n < x.2) { x.2 = n; x.3 = p; } }
+            None => texts.push((t, p, n, p)),
+        }
+    }
+    let mut rows: Vec<(String, String, String, f64)> = vec![];   // (key, of, text, score)
+    for (t, score, n, _) in texts {
+        let Some((start, text)) = sentences(w, &t).get(n as usize).cloned() else { continue };
+        rows.push((format!("{t}#{start}"), t, text, score));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    rows.into_iter().take(ENT_DEPTH).map(|(key, of, text, _)| Ballot { key, of, text, rank: None, sim: 0.0, ov: 0.0 }).collect()
+}
+
+/// `recall(ask)`: the hits for the text `ask` (an eid), best first, as `{semtext, start, text, score, sim, overlap}`. The move-log voter is not in it yet.
 pub fn run(a: &[V], w: &dyn World) -> Result<V, String> {
     let Some(ask) = a.first().and_then(s_of).filter(|_| a.len() == 1) else { return Err("recall(ask): the eid of a text".into()) };
     if crate::expr::nullish(&w.attr(&ask, "text")) { return Err(format!("recall: {ask} has no text")); }
@@ -242,8 +345,9 @@ pub fn run(a: &[V], w: &dyn World) -> Result<V, String> {
     let win = window(w, &ask);
     let cos = match query(w, &win) { Some(q) => cosine(w, &ask, &q, pool), None => vec![] };
     let edg = edge(w, &ask, &win, epool);
+    let ent = match query(w, &win) { Some(q) => entity_votes(w, &ask, &q), None => vec![] };
     let d = Dials { depth: VOTE_DEPTH, edge_w: W_EDGE, cos_w: W_COSINE, ml_w: W_MOVELOG, ent_w: W_ENTITY, dup_share: f_of(&dial(w, "dup_share")).unwrap_or(0.8), rerank_top: 0 };
-    let voted = vote(&ask, &edg, &cos, &[], &[], &d);
+    let voted = vote(&ask, &edg, &cos, &[], &ent, &d);
     let rn = if matches!(dial(w, "rerank"), V::Bool(false)) { 0 } else { f_of(&dial(w, "rerank_top")).unwrap_or(20.0) as usize };
     let legacy = match dial(w, "weights") { V::Dict(ws) => ws.into_iter().find(|(k, _)| k == "legacy").map(|(_, v)| v), _ => None };
     let num = |k: &str| match &legacy { Some(V::Dict(l)) => l.iter().find(|(n, _)| n == k).and_then(|(_, v)| f_of(v)), _ => None };
