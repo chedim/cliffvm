@@ -72,8 +72,8 @@ fn a_property_nothing_wrote_is_an_absent_reason_with_its_text() {
 fn a_foreign_read_is_pending_then_absent_then_refused_as_classes() {
     let mut v = Vm::new("PACK t 1\nLight.c getter: why(membrane::Setting:t.val).cls\nLight.t getter: why(membrane::Setting:t.val).text\n");
     v.born("Light:a", json!({"x": 1}));
-    assert_eq!(v.prop("Light:a", "c"), json!("Pending"));
-    assert_eq!(v.prop("Light:a", "t"), json!(format!("pending: {SET}.val")));
+    assert_eq!(v.prop("Light:a", "c"), J::Null, "pending is not text: a getter that reads a pending read of another graph is itself pending");
+    assert_eq!(v.prop("Light:a", "t"), J::Null);
     v.val(SET, LinkVal::Gone, 4.0);
     assert_eq!(v.prop("Light:a", "c"), json!("Absent"));
     v.val(SET, LinkVal::Refused("too large (70000 bytes)".into()), 5.0);

@@ -288,7 +288,7 @@ pub struct Core {
     pub linked: std::collections::BTreeSet<String>,
     pub foreign_reads: crate::fastmap::Locked<std::collections::BTreeSet<(String, String)>>,
     /// how long a read of another namespace may stay `pending` (seconds, `Host::set_pending_s`), and the reads that stayed past it: they read `refused: timeout: ...` until the owner's value comes (docs/graph-link.md, "A pending has a deadline")
-    pub pending_s: f64,
+    pub pending_s: Option<f64>,
     pub timed_out: std::collections::BTreeSet<(String, String)>,
     /// THE AUTHORED CHANGE FEED (#1143): the writes the seat DECIDED on - outside (person/host/driver/link) and a setter's - since the run began, as `{seq, eid, prop, new, by}`.
     /// RAM only (a ring, 4096), never journalled; a getter's recompute and a VIRTUAL entity are NOT changes. `changes(since)` reads it (the mind's window).
@@ -569,7 +569,9 @@ pub struct RoEval { pub r: Result<serde_json::Value, String>, pub reads: Vec<(St
 
 struct Traced<'a> { inner: View<'a>, reads: std::cell::RefCell<Vec<(String, String)>>, host: Option<&'a dyn Host>, asker: &'a str,
     /// how many off-engine reads (`sql`, `jsonl`, `read`, `listdir`, `stat`, a slow host function) answered PENDING during this evaluation: `eval(entity, text)` is not final while a read it made is still waiting
-    pending: std::cell::Cell<u32> }
+    pending: std::cell::Cell<u32>,
+    /// how many reads of ANOTHER namespace's entity answered pending during this evaluation: a value made from one is not final (#1143: a getter cannot hide a pending read behind text)
+    waiting: std::cell::Cell<u32> }
 
 /// The read key a getter's query is tracked under: when its rows arrive, the getter is dirty (fields.rs).
 pub const SQL: &str = "\u{0}sql";
@@ -579,6 +581,13 @@ pub const VECTORS_READ: &str = "\u{0}vectors";
 pub const VECTOR_PROP: &str = "v";
 /// The read key of `instances(cls)`: a birth or a retirement of that class makes the reader dirty (fields.rs).
 pub const CLASS_READ: &str = "\u{0}class";
+
+impl<'a> Traced<'a> {
+    /// A read of another namespace that answered pending: what this evaluation makes of it is not final.
+    fn note_waiting(&self, v: &V) { if matches!(v, V::Nil(Reason::Ent(t)) if t.starts_with("Pending:")) { self.waiting.set(self.waiting.get() + 1); } }
+    /// A value made from a read that is still waiting for its owner is itself waiting, whatever it built around it (a getter cannot hide a pending read behind text): null with the reason `pending`.
+    fn settle(&self, v: V) -> V { if self.waiting.get() > 0 && !matches!(v, V::None | V::Nil(_) | V::Error(_)) { V::pending("a read of another graph's entity has not been answered by its owner") } else { v } }
+}
 
 impl<'a> expr::World for Traced<'a> {
     fn reads(&self, eid: &str) -> V { self.inner.reads(eid) }
@@ -600,7 +609,9 @@ impl<'a> expr::World for Traced<'a> {
             }
             return v;
         }
-        self.inner.attr(eid, attr)
+        let v = self.inner.attr(eid, attr);
+        self.note_waiting(&v);
+        v
     }
     fn eval_text(&self, eid: &str, src: &str) -> V {
         // a text that asked an off-engine read still waiting is itself waiting, whatever it built around it (Memo, 2026-11-29: `{'ok': rows != None}` is a complete dict made from a pending read): a value that
@@ -645,7 +656,7 @@ impl<'a> expr::World for Traced<'a> {
             if let Some((ns, rest)) = eid.split_once("::") {
                 let key = format!("{ns}::#meta:{rest}");
                 self.reads.borrow_mut().push((key.clone(), "meta".to_string()));
-                if let Some(v) = self.inner.core.foreign_read(&key, "meta") { return v; }
+                if let Some(v) = self.inner.core.foreign_read(&key, "meta") { self.note_waiting(&v); return v; }
                 return match self.inner.core.docs.get(&key).and_then(|d| d.props.get("meta")) { Some(j) => expr::from_json(j), None => V::None };
             }
         }
@@ -666,7 +677,9 @@ impl<'a> expr::World for Traced<'a> {
                     None => self.reads.borrow_mut().push((CLASS_READ.to_string(), c.clone())),
                 }
             }
-            return self.inner.core.native_call(f, a);
+            let r = self.inner.core.native_call(f, a);
+            if let Some(Ok(v)) = &r { self.note_waiting(v); }
+            return r;
         }
         if f == "read" || f == "listdir" || f == "stat" {   // the fs driver: asked like a query (drivers.rs)
             let r = self.inner.core.fs_request(self.asker, f, a);
@@ -681,7 +694,7 @@ impl<'a> expr::World for Traced<'a> {
             return Some(r.0);
         }
         if f == "near" { if let Some(V::Str(c)) = a.get(1) { self.reads.borrow_mut().push((VECTORS_READ.to_string(), c.clone())); } }
-        if let Some(r) = self.inner.core.native_call(f, a) { return Some(r); }
+        if let Some(r) = self.inner.core.native_call(f, a) { if let Ok(v) = &r { self.note_waiting(v); } return Some(r); }
         let Some(h) = self.host else { return Some(Ok(V::None)) };
         let args = match a.iter().map(expr::to_json).collect::<Result<Vec<_>, _>>() { Ok(v) => v, Err(e) => return Some(Err(e)) };
         let args_s = serde_json::Value::Array(args).to_string();
@@ -715,7 +728,7 @@ impl Core {
             props: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: 30.0, timed_out: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
@@ -890,7 +903,7 @@ impl Core {
             Some(crate::link::ReplicaState::Gone) => Some(V::Nil(Reason::Ent(format!("Absent:{eid} does not exist")))),
             Some(crate::link::ReplicaState::Refused(why)) => Some(V::refused(why)),
             Some(crate::link::ReplicaState::Live) if special || rep.map_or(false, |r| r.have.contains(attr)) => None,
-            _ if self.timed_out.contains(&(eid.to_string(), attr.to_string())) => Some(V::refused(format!("timeout: {eid}.{attr} did not answer in {} s", self.pending_s))),
+            _ if self.timed_out.contains(&(eid.to_string(), attr.to_string())) => Some(V::refused(format!("timeout: {eid}.{attr} did not answer in {} s", self.pending_s.unwrap_or(0.0)))),
             _ => Some(V::Nil(Reason::Ent(format!("Pending:{eid}.{attr}")))),
         }
     }
@@ -904,7 +917,7 @@ impl Core {
         }
     }
     /// How long the owner of `eid` is given: the pending time, or the entity's own `wait_s` (a number its owner publishes) when that is larger.
-    pub fn pending_limit(&self, eid: &str) -> f64 { self.docs.get(eid).and_then(|e| e.props.get("wait_s")).and_then(|v| v.as_f64()).map_or(self.pending_s, |w| w.max(self.pending_s)) }
+    pub fn pending_limit(&self, eid: &str) -> Option<f64> { let own = self.docs.get(eid).and_then(|e| e.props.get("wait_s")).and_then(|v| v.as_f64()); match (self.pending_s, own) { (None, _) => None, (Some(p), None) => Some(p), (Some(p), Some(w)) => Some(w.max(p)) } }
     /// The revisions held: eid -> the last `rev` applied (what a client says in `hello.have`).
     pub fn replica_revs(&self) -> Vec<(String, f64)> { self.replicas.iter().filter(|(_, r)| r.state == crate::link::ReplicaState::Live).map(|(k, r)| (k.clone(), r.rev)).collect() }
     /// The entities a retired `Vm:<ns>` takes with it: every id starting with `<ns>::`.
@@ -1024,7 +1037,7 @@ impl Core {
     }
 
     /// Why this loaded entity cannot be unloaded, or None when it can: a VIRTUAL class (RAM only: no row to come back to), a RESIDENT class (always loaded: packs,
-    /// drivers, whatever a pack lists whole), a running effect (`running` is set while a Command is in flight). What a LIVE virtual entity holds by `$ref` is the host's
+    /// drivers, whatever a pack lists whole), a running effect (`running` is set while an effect is in flight). What a LIVE virtual entity holds by `$ref` is the host's
     /// check (`Host::unload_entity`): it reads the virtual entities, which the core's table does not index.
     pub fn pinned_reason(&self, eid: &str) -> Option<String> {
         let e = self.docs.get(eid)?;
@@ -1675,7 +1688,7 @@ impl Core {
         for (k, v) in extra { env.insert(k.to_string(), expr::from_json(v)); }
         LAZY_MEMO.with(|m| m.borrow_mut().clear());
         let parsed = self.cache.borrow_mut().get(src);
-        let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker, pending: std::cell::Cell::new(0) };
+        let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker, pending: std::cell::Cell::new(0), waiting: std::cell::Cell::new(0) };
         let mut nil: Option<Note> = None;
         let mut nested = vec![];
         let mut locals = vec![];
@@ -1683,6 +1696,7 @@ impl Core {
             Ok(node) => {
                 let n: &Node = node;
                 let (r, l) = expr::eval_locals(n, &env, &tv);
+                let r = r.map(|v| tv.settle(v));
                 locals = l;
                 r.and_then(|v| { match &v { V::Nil(why) => nil = Some(Note::Null(why.clone())), V::Error(why) => nil = Some(Note::Error(why.clone())), _ => {} } nested = expr::nested_nulls(&v); expr::to_json(&v) })
             }
@@ -1707,7 +1721,7 @@ impl Core {
             LAZY_MEMO.with(|m| m.borrow_mut().clear());   // each evaluation (and each retry after a load) starts with nothing remembered of the lazy getters
             let (r, reads, nil, locals) = {
                 let parsed = self.cache.borrow_mut().get(src);
-                let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker, pending: std::cell::Cell::new(0) };
+                let tv = Traced { inner: View { core: self }, reads: std::cell::RefCell::new(vec![]), host, asker, pending: std::cell::Cell::new(0), waiting: std::cell::Cell::new(0) };
                 let mut nil: Option<Note> = None;
                 let mut nested = vec![];
                 let mut locals = vec![];
@@ -1715,6 +1729,7 @@ impl Core {
                     Ok(node) => {
                         let n: &Node = node;
                         let (r, l) = expr::eval_locals(n, &env, &tv);
+                let r = r.map(|v| tv.settle(v));
                         locals = l;
                         r.and_then(|v| { match &v { V::Nil(why) => nil = Some(Note::Null(why.clone())), V::Error(why) => nil = Some(Note::Error(why.clone())), _ => {} } nested = expr::nested_nulls(&v); expr::to_json(&v) })
                     }

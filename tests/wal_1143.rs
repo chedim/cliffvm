@@ -17,6 +17,7 @@ fn a_wal_that_grew_behind_a_reader_is_truncated_by_the_next_tick() {
     let mut o = Options::new(Some(db.to_string_lossy().to_string()));
     o.effects = false;
     let h = Host::open(o).unwrap();
+    cliffvm::host::set_wal_limit_bytes(8 << 20);   // the limit is the owner's (the fact `wal_limit_bytes`): none unless set
     let reader = rusqlite::Connection::open(&db).unwrap();
     reader.execute_batch("BEGIN; SELECT count(*) FROM c_field;").unwrap();      // a read snapshot, held
     let big = "x".repeat(1 << 20);

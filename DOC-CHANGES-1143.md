@@ -1,0 +1,64 @@
+# Doc changes for the membrane agent (docs/cliffvm.md, docs/graph-link.md, docs/entity-api.md), #1143
+
+cliffvm cannot edit those; apply them with the cliffvm commits named here.
+
+## 1. The effect verbs leave the engine (cliffvm commit "drivers: Command, Channel, Cron, Fetch and SqlQuery verbs leave the engine")
+
+Gone from `cliffvm:src/drivers.rs` `VERBS` (17 -> 6): `Command.run/stop`, `Channel.open/send/read/close`, `Cron.arm`, `Fetch.request`, `SqlQuery.run`.
+Left: `Http.listen`, `Request.respond/verify/mint/stream/send/end` (inbound HTTP has no peer model) and `Store.run` (the seat's own store).
+Also gone: modules `channel.rs`, `fetch.rs`, `sqldrv.rs`; the Boot facts `effect_workers`, `command_timeout_s`, `channel_max_open`, `channel_buffer_kb`
+(plain default limits of removed code); `Store::effect_limited`, `arm_timer`/`fire_due`, `kill`, `sql_source`. The read builtins `read`, `listdir`, `stat`
+and `sql(...)` (reads, not verbs) stay.
+
+- docs/cliffvm.md: delete the "Verb signatures" example `VERB Command.run(...)` and use `VERB Store.run(...)`/`Request.send(...)`; the effect/receipt paragraph
+  (l.92-113: `Command.run/stop`, `Fetch.request`, `SqlQuery.run`, worker slots, `Command.stop`, `timeout_s`, `command_timeout_s`, the Boot-facts table row
+  `command_timeout_s`, `effect_workers`) keeps only `Store.run` and the HTTP verbs; delete the Channels paragraph (l.118); delete the `SqlSource` / `SqlQuery`
+  section (l.266-281) and the Cron driver paragraph (`arm`, `arm_result`, `fire_due`, l.293-295: the pack's `Cron.fired` reaction now comes from the cron peer's
+  graph); l.344-347 "An effect (`Command.run`, `SqlQuery.run`) is a native verb" names `Store.run`.
+- docs/graph-link.md l.63 cites `drivers.rs:138 VERBS`, `:178 SqlQuery arm`, `fetch.rs:125`: those lines are gone; the paged-list receipt now belongs to
+  the sql peer's `SqlQuery` entity (rows are read from it).
+- docs/entity-api.md: in the table, the rows for `Command`, `Channel`, `Cron`, `Fetch`, `SqlQuery` are DONE in cliffvm (no verb left); `Http`/`Request` stay in
+  cliffvm until a peer models inbound HTTP; `Store.run` stays (the seat's own store).
+- Packs that still write these verbs (`proc.c1f`, `cron.c1f`, `sql.c1f`, `llm.c1f`, `embed.c1f`, `edit.c1f`...) must move to the peers' graphs
+  (graphlink-os Process/Channel, graphlink-cron, graphlink-http Fetch, graphlink-sql SqlQuery) BEFORE the seat takes this cliffvm.
+
+## 2. Foreign reads (cliffvm commit "tests: a read of another graph's entity ends with the owner's answer", tests/foreign_pending_1143.rs)
+
+No engine change was needed for the FIRST read: a getter that returns null while a foreign value is `pending` is read again when the owner's answer arrives
+(`Host::feed_val` marks the readers), and what depends on it (a setter, a door's `Request.reply` -> `respond`) runs then; with no answer the host's pending time
+(`set_pending_s`, default 30 s) turns the read into `refused: timeout: ...`, and the same chain answers. The tests build the door's own `entity_read` chain
+(`mc_r_spec`..`mc_r_text`, `reply` -> `respond`) and show it.
+- membrane `door_tools.c1f` `mc_r_text`: the line `ELSE WHEN this.mc_r_meta == None and startswith(str(why(this.mc_r_meta)), 'pending'): 'pending: ... (ask again)'`
+  and its comment ("Holding here deadlocked every goals:: read") can be replaced by `: None` (hold); the cliffvm tests show no deadlock in the engine. If the live seat
+  still deadlocks with the hold, the cause is outside the engine's getter rules (the subscription notice, `peers.rs`), to be found with a peer test, not by a rule.
+- docs/entity-api.md "Not built yet / Reads": the first read of another graph's entity needs no new mechanism (a getter that holds is re-read on arrival).
+- What is NOT done (needs a design decision, see the report): the NAMED PROPS of `entity_read` print `name = null: pending: ...` at once when `wait` is 0 (a getter
+  that turns a pending read into text is not held by the engine: `why(x)` is how a pack asks for the pending).
+
+## 3. graphlink 0.3.1 (cliffvm commit "peers: graphlink 0.3.1; a version 2 link has no subscription")
+
+`graphlink-*` 0.1.30 -> 0.3.1 in Cargo.toml; only `src/peers.rs` and `tests/peers_v2_1143.rs` change.
+- docs/graph-link.md section 18 (the seat's peers): a v2 link has NO subscription. The seat as OWNER gives the peer everything its packs `EXPORT` when the peer joins
+  (`Owner::join`, round 0), then each turn the exported entities whose props changed are committed as one round (`Owner::commit(t)`, `val`s then `end {t}`).
+  The peer's `sub`/`unsub` are still read (kept for the `changes` feed and for v1 cells) but no longer drive what is sent. A peer's `Class` must therefore be `EXPORT`ed
+  by a seat pack to be seen (tests/peers_v2_1143.rs `EXPORTS`).
+- The seat as REPLICA keeps all the peer exports in the link's `Replica` (applied at each round's `end`) and gives the ENGINE only what it reads (`feed_val` on first read from
+  the replica, then on each change); a node the engine reads that the peer's whole first round lacks is fed `Gone` (reads `absent`), no longer pending until timeout.
+  A v1 link (cells, `sub`) is unchanged.
+- The changes of the seat's exported entities are found by comparing each exported entity's props with the last turn's (as the subscribed ones were); cost O(exported entities) per turn.
+  A cheaper detector (the host's change feed) is a follow-up, not done.
+
+## 4. No default limits (operator 2026-12-23: a limit exists only when its owner sets it; unset = unlimited) and pending is not hidden
+
+Default caps removed. Each is now an opt-in boot fact (`--fact`), unset = none:
+`http_max_head` (was 64 KB), `http_max_body` (was 16 MB), `http_read_timeout_s` (was 10 s), `pending_s` (was 30 s: unset, a read of another graph waits for its owner),
+`wal_limit_bytes` (was 8 MB: unset, the log is never folded by size), `journal_ram_max_bytes` (was 256 KB: unset, no elision), `warm_rows` (was 1000: unset, all rows).
+`peers.rs`: the `changes` page is no longer cut to 128 rows, `new` is no longer clipped to 240 chars, signals are no longer 64 per turn.
+Update docs/cliffvm.md "Boot facts" table (add these, remove the defaults, `command_timeout_s`, `effect_workers`, channel facts) and every sentence that names 30 s, 64 KB, 16 MB, 10 s.
+Kept (the owner approved it, or its removal crashes the process): eval step budget 100000 (`MEMBRANE_EVAL_BUDGET`), eval time 10 ms, nesting 64, eval depth 256, vector 8192, rebuild passes 16, fault retries 8.
+
+**A getter cannot hide a pending read.** An evaluation that read another graph's entity (a property, `meta(...)`, `instances('ns::Class')`) which is still pending, and returned a non-null value, reads
+null with the reason `pending` instead (vm.rs `Traced::settle`). So `why(x)` of a pending read no longer shows as text in a getter: it is pending. Consequences for membrane:
+- `door_tools.c1f` `mc_r_text` can drop its `'pending: ... ask again'` line: a named-props `entity_read` waits until the owner's values are in (tests/foreign_pending_1143.rs).
+- Any pack getter that tested `why(x)` for pending text, or used `foreign or 'fallback'`, now reads null until the owner answers. entity_reasons test: `why(foreign).cls` is null while pending.
+- docs/cliffvm.md "Dirty-marked getters": the line "a plain `lazy getter` ... gets `pending` every other time" is replaced by this rule; docs/entity-api.md "Not built yet / Reads" is built.

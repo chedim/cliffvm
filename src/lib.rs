@@ -44,9 +44,7 @@ pub mod store;
 pub mod sqlexec;
 #[cfg(feature = "store")]
 pub mod drivers;
-#[cfg(feature = "store")]
-pub mod channel;
-#[cfg(feature = "wasm")]
+#[cfg(all(feature = "store", feature = "wasm"))]
 pub mod web;
 #[cfg(feature = "store")]
 pub mod apps;
@@ -59,8 +57,6 @@ pub mod http;
 pub mod jwt;
 #[cfg(unix)]
 pub mod admin;
-#[cfg(feature = "store")]
-pub mod fetch;
 #[cfg(feature = "store")]
 pub mod spec;
 
@@ -77,5 +73,3 @@ pub fn evaluate_json(src: &str, env_json: &str) -> Result<String, String> {
     let v = expr::eval(&node, &env, &NoWorld)?;
     Ok(expr::to_json(&v)?.to_string())
 }
-#[cfg(feature = "store")]
-pub mod sqldrv;

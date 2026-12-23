@@ -1,5 +1,5 @@
-//! The stdlib drivers (#1044): fs reads as asynchronous getter built-ins; Command effects run by the engine
-//! off its lock, their receipts landing as `<verb>_result`; entity scripts never trigger one.
+//! The stdlib drivers (#1044): fs reads as asynchronous getter built-ins; `Store.run` is an effect run by the engine
+//! off its lock, its receipt landing as `<verb>_result`; entity scripts never trigger one.
 use cliffvm::fields::Fields;
 use cliffvm::store::Store;
 use cliffvm::vm::{Core, Host, Write};
@@ -67,69 +67,37 @@ fn files_are_read_listed_and_statted_by_getters() {
 }
 
 #[test]
-fn a_command_is_an_effect_with_a_receipt_and_scripts_are_refused() {
+fn a_store_write_is_an_effect_with_a_receipt_and_scripts_are_refused() {
+    let d = dir();
+    let (mut c, mut f) = world(&d);
+    c.load("Store:n".into(), "Store".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
+    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
+    put(&mut c, &mut f, "Store:n", "run", json!({"id": "w1", "sql": "select 1"}), "person");
+    assert_eq!(c.docs["Store:n"].props["run"], json!(""));                          // the slot is consumed at once
+    land(&mut c, &mut f);
+    assert_eq!(c.docs["Store:n"].props["run_result"]["id"], json!("w1"));           // no store attached here: the receipt says so (rc 2)
+    assert_eq!(c.docs["Store:n"].props["run_rc"], json!(2));
+    put(&mut c, &mut f, "Store:n", "run", json!({"id": "w2", "sql": "select 1"}), "script:Component:x");
+    assert_eq!(c.docs["Store:n"].props["run_result"]["id"], json!("w2"));
+    assert_eq!(c.docs["Store:n"].props["run_result"]["head"], json!("refused: entity scripts and peers don't run effects"));
+}
+
+#[test]
+fn the_effect_verbs_of_the_peers_are_not_driver_verbs() {
+    // Command, Channel, Cron, Fetch and SqlQuery are graphlink peers' graphs (#1143): a write of `run` on a Command entity is a plain property write
+    assert!(!cliffvm::drivers::VERBS.iter().any(|(c, _)| ["Command", "Channel", "Cron", "Fetch", "SqlQuery", "File"].contains(c)));
     let d = dir();
     let (mut c, mut f) = world(&d);
     c.load("Command:n".into(), "Command".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
     let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
     let out = d.join("n.txt");
-    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w1", "cmd": ["sh", "-c", format!("echo 'line one' > {}", out.display())]}), "person");
-    assert_eq!(c.docs["Command:n"].props["run"], json!(""));                          // the slot is consumed at once
+    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w1", "cmd": ["sh", "-c", format!("echo x > {}", out.display())]}), "person");
     land(&mut c, &mut f);
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "line one\n");
-    assert_eq!(c.docs["Command:n"].props["run_result"]["id"], json!("w1"));
-    assert_eq!(c.docs["Command:n"].props["run_rc"], json!(0));
-    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w2", "cmd": ["sh", "-c", format!("echo x > {}", out.display())]}), "script:Component:x");
-    assert_eq!(c.docs["Command:n"].props["run_result"]["rc"], json!(2));
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "line one\n");
-}
-
-#[test]
-fn a_command_runs_off_the_engine_and_can_be_stopped() {
-    let d = dir();
-    let (mut c, mut f) = world(&d);
-    c.load("Command:echo".into(), "Command".into(), json!({"cmd": ["sh", "-c", "echo hi $0 && echo oops >&2", "there"]}).as_object().unwrap().clone(), None, 0.0);
-    c.load("Command:sleep".into(), "Command".into(), json!({"cmd": "sleep 30"}).as_object().unwrap().clone(), None, 0.0);
-    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
-    put(&mut c, &mut f, "Command:echo", "run", json!({"id": "r1"}), "person");
-    land(&mut c, &mut f);
-    let r = &c.docs["Command:echo"].props["run_result"];
-    assert_eq!(r["rc"], json!(0));
-    assert_eq!(r["stdout"], json!("hi there\n"));
-    assert_eq!(r["stderr"], json!("oops\n"));
-    let t = std::time::Instant::now();
-    put(&mut c, &mut f, "Command:sleep", "run", json!({"id": "s1"}), "person");
-    assert!(t.elapsed().as_millis() < 500, "the engine waited for the command");
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    put(&mut c, &mut f, "Command:sleep", "stop", json!({"id": "x"}), "person");
-    land(&mut c, &mut f);
-    assert_eq!(c.docs["Command:sleep"].props["stop_result"]["head"], json!("stopped"));
-    assert_ne!(c.docs["Command:sleep"].props["run_rc"], json!(0));
-    assert!(t.elapsed().as_secs() < 10);
-}
-
-/// A translated method (packs/methods.c1f) is a string `cmd` with "$1", "$2" for its {{params}}: the run's args are those words,
-/// each ONE word whatever they hold (spaces, quotes, `;`), as the old shell-quoting made them.
-#[test]
-fn a_translated_methods_params_are_positional_words_and_stay_one_word() {
-    let d = dir();
-    let (mut c, mut f) = world(&d);
-    c.load("Command:say".into(), "Command".into(), json!({"cmd": "echo \"$2\" \"$1\" \"$1\""}).as_object().unwrap().clone(), None, 0.0);
-    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
-    put(&mut c, &mut f, "Command:say", "run", json!({"id": "r1", "args": ["a b; echo pwned", "it's"]}), "person");
-    land(&mut c, &mut f);
-    let r = &c.docs["Command:say"].props["run_result"];
-    assert_eq!(r["rc"], json!(0));
-    assert_eq!(r["stdout"], json!("it's a b; echo pwned a b; echo pwned\n"));
+    assert!(!out.exists(), "nothing ran");
+    assert!(c.docs["Command:n"].props.get("run_result").is_none());
 }
 
 // ---- a temporary folder is a folder like any other (the operator, 2026-12-15: the guard of 2026-11-12 is removed) ----
-
-fn temp_dir_of(tag: &str) -> std::path::PathBuf {
-    let p = std::path::PathBuf::from(format!("/tmp/cliffvm-noguard-{}-{}", std::process::id(), tag));
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
 
 #[test]
 fn the_seats_own_folder_may_be_a_temporary_one_and_reading_a_temporary_file_is_fine() {
@@ -140,112 +108,6 @@ fn the_seats_own_folder_may_be_a_temporary_one_and_reading_a_temporary_file_is_f
     let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
     land(&mut c, &mut f);
     assert_eq!(c.docs["File:ok"].props["text"], json!("fine"));
-}
-
-fn run_result(cwd: Option<&str>, args: J) -> J {
-    let d = dir();
-    let (mut c, mut f) = world(&d);
-    let mut p = json!({"cmd": ["echo"]}).as_object().unwrap().clone();
-    if let Some(w) = cwd { p.insert("cwd".into(), json!(w)); }
-    c.load("Command:c".into(), "Command".into(), p, None, 0.0);
-    put(&mut c, &mut f, "Command:c", "run", json!({"id": "r", "args": args}), "model");
-    land(&mut c, &mut f);
-    c.docs["Command:c"].props.get("run_result").cloned().unwrap_or(J::Null)
-}
-
-#[test]
-fn a_command_runs_in_and_on_a_temporary_folder() {
-    let r = run_result(Some("/tmp"), json!(["hi"]));
-    assert_eq!(r["rc"], json!(0), "{r}");
-    let r = run_result(None, json!(["clone", "/private/tmp/wt"]));
-    assert_eq!(r["rc"], json!(0), "{r}");
-    let r = run_result(None, json!(["hello", "world"]));
-    assert_eq!(r["rc"], json!(0), "{r}");
-}
-
-// ---- HANDED-OVER SECRETS (#1143, the key's secrecy): never in a chunk, a receipt or a row, split across reads or not ------------------------
-const SECRET: &str = "Zq7#kP9wXv2LmN4tRb8Yc";
-/// run a command that gets SECRET as $SK (env_from names the variable; the entity's `cmd` never holds the value); `partial` asks for chunks;
-/// returns (the receipt, every Chunk entity's props, the whole world's rows as text)
-fn run_secret(var: &str, value: &str, script: &str) -> (J, Vec<J>, String) {
-    let d = dir();
-    let (mut c, mut f) = world(&d);
-    std::env::set_var(var, value);
-    c.load("Command:sec".into(), "Command".into(), json!({"cmd": ["sh", "-c", script], "env_from": {"SK": var}}).as_object().unwrap().clone(), None, 0.0);
-    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
-    put(&mut c, &mut f, "Command:sec", "run", json!({"id": "r1", "partial": true}), "person");
-    land(&mut c, &mut f);
-    let r = c.docs["Command:sec"].props["run_result"].clone();
-    let chunks: Vec<J> = c.docs.iter().filter(|(k, _)| k.starts_with("Chunk:")).map(|(_, d)| J::Object(d.props.clone())).collect();
-    let rows = c.docs.iter().map(|(k, d)| format!("{k} {}", serde_json::to_string(&d.props).unwrap())).collect::<Vec<_>>().join("\n");
-    std::env::remove_var(var);
-    (r, chunks, rows)
-}
-/// the secret and every piece of it of 6+ characters (a prefix or a suffix, or any run inside)
-fn pieces(secret: &str) -> Vec<String> {
-    let b: Vec<char> = secret.chars().collect();
-    let mut v = vec![secret.to_string()];
-    for len in 6..b.len() { for i in 0..=(b.len() - len) { v.push(b[i..i + len].iter().collect()); } }
-    v
-}
-fn assert_no_piece(what: &str, text: &str) { for p in pieces(SECRET) { assert!(!text.contains(&p), "{what}: holds the piece {p:?} of the secret: {text}"); } }
-/// the shell that prints the first `cut` characters of $SK, waits, then the rest
-fn split_script(prefix: &str, suffix: &str, cut: usize, fd: &str, gap: &str) -> String {
-    format!("a=$(printf %s \"$SK\" | cut -c1-{cut}); b=$(printf %s \"$SK\" | cut -c{}-); {{ printf '{prefix}%s' \"$a\"; sleep 0.4; printf '%s{suffix}' \"$b\"; }}{fd}{gap}", cut + 1)
-}
-
-#[test]
-fn a_secret_split_across_two_reads_of_a_partial_run_is_in_no_chunk_and_no_receipt_on_stdout_or_stderr() {
-    for (name, fd) in [("stdout", ""), ("stderr", " >&2")] {
-        let (r, chunks, rows) = run_secret("W47_KEY_SPLIT", SECRET, &split_script("first line\\nkey=", "\\nlast line\\n", 9, fd, ""));
-        assert_eq!(r["rc"], json!(0), "{name}: {r}");
-        assert_no_piece(&format!("{name} receipt"), &r.to_string());
-        for ch in &chunks { assert_no_piece(&format!("{name} chunk"), &ch.to_string()); }
-        assert_no_piece(&format!("{name} rows"), &rows);
-        let all = if name == "stdout" { r["stdout"].as_str().unwrap() } else { r["stderr"].as_str().unwrap() };
-        assert!(all.contains("key=***") && all.contains("last line"), "{name}: the words around it stay: {all}");
-        if name == "stdout" { assert!(chunks.iter().any(|c| c["data"].as_str().unwrap().contains("***")), "chunks were pushed and masked: {chunks:?}"); }
-    }
-}
-
-#[test]
-fn a_secret_in_an_unterminated_final_tail_is_masked_in_the_last_chunk() {
-    let (r, chunks, rows) = run_secret("W47_KEY_TAIL", SECRET, "printf 'ok\\nkey=%s' \"$SK\"");
-    assert_no_piece("receipt", &r.to_string());
-    for ch in &chunks { assert_no_piece("chunk", &ch.to_string()); }
-    assert_no_piece("rows", &rows);
-    assert!(chunks.iter().any(|c| c["data"].as_str().unwrap().ends_with("key=***")), "{chunks:?}");
-}
-
-#[test]
-fn a_secret_that_straddles_the_end_of_one_16k_read_buffer_is_masked() {
-    // 16380 filler characters on the line, then the secret: it begins inside the first 16 KB and ends past it
-    let (r, chunks, rows) = run_secret("W47_KEY_BIG", SECRET, "head -c 16380 /dev/zero | tr '\\0' 'x'; printf '%s\\nend\\n' \"$SK\"");
-    assert_no_piece("receipt", &r.to_string());
-    for ch in &chunks { assert_no_piece("chunk", &ch.to_string()); }
-    assert_no_piece("rows", &rows);
-    assert!(r["stdout"].as_str().unwrap().contains("x***"), "{}", r["stdout"].as_str().unwrap().len());
-}
-
-#[test]
-fn a_secret_that_holds_a_newline_is_not_cut_in_two_by_the_chunk_boundary() {
-    // a value with a line break in it (a PEM-like secret): the chunk cut at the last newline must not fall inside it
-    let multi = "AAAA-first-line-0123\nBBBB-second-line-4567";
-    let (r, chunks, _) = run_secret("W47_KEY_NL", multi, "{ printf 'x\\n'; printf '%s' \"$SK\" | head -c 25; sleep 0.4; printf '%s' \"$SK\" | tail -c +26; printf '\\n'; }");
-    for ch in &chunks { let t = ch.to_string(); assert!(!t.contains("AAAA-first") && !t.contains("BBBB-second") && !t.contains("second-line"), "chunk: {t}"); }
-    assert!(!r.to_string().contains("BBBB-second"), "{r}");
-}
-
-#[test]
-fn a_handed_over_value_shorter_than_16_characters_is_not_masked_it_is_no_credential() {
-    for (value, masked) in [("abcdefghijklmno", false), ("abcdefghijklmnop", true)] {
-        let (r, chunks, _) = run_secret("W47_KEY_SHORT", value, "printf 'say %s and %s\\n' \"$SK\" \"$SK\"");
-        let out = r["stdout"].as_str().unwrap().to_string();
-        assert_eq!(out.contains("***"), masked, "{value}: {out}");
-        assert_eq!(out.contains(value), !masked, "{value}: {out}");
-        let cd = chunks.iter().map(|c| c["data"].as_str().unwrap().to_string()).collect::<String>();
-        assert_eq!(cd.contains("***"), masked, "{value} chunks: {cd}");
-    }
 }
 
 #[test]
