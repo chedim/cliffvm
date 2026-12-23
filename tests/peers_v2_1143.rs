@@ -436,3 +436,15 @@ fn the_fs_peer_answers_a_read_and_a_write_of_a_file_it_has_not_attached() {
     for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A reply built of several reads of a peer's entity, one of them a prop the owner has not published (a reply with no `tool_calls`), is still a reply: the missing part is a pending null INSIDE it,
+/// the rest is there (the model's answer was `null` for ever: `LlmRequest.answer` of llm_peer.c1f). A single value made of a pending read stays pending (it is not hidden behind text or `or 0`).
+#[test]
+fn a_structure_with_a_pending_part_is_made_with_the_part_pending_and_a_scalar_of_a_pending_read_stays_pending() {
+    let pack = "PACK pp 1\nLight.both getter: {'n': ${'tester::Thing:t'}['n'], 'm': ${'tester::Thing:t'}['missing']}\nLight.hidden getter: str(${'tester::Thing:t'}['missing'])\n";
+    let mut w = World::start_with(Cfg::new(), Some(("pp", pack)));
+    w.peer_changes("tester::Thing:t", { let mut m = Map::new(); m.insert("n".into(), json!(5)); m });
+    w.h.born("Light:a", "Light", Map::new(), "t");
+    w.wait("the structure was never made", |w| w.h.get("Light:a", "both").get("n") == Some(&json!(5)));
+    assert!(w.h.get("Light:a", "hidden").is_null(), "text made of a pending read is pending, not the text of it: {}", w.h.get("Light:a", "hidden"));
+}

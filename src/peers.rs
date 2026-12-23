@@ -698,7 +698,7 @@ impl Peer {
             return;
         }
         let mut ops = vec![];
-        for (eid, props) in wanted.iter().filter(|(e, p)| mine(e) && !p.iter().all(|k| graphlink_core::is_special(k))) {   // a version 1 peer is not asked for `eid` and the like: it answers none
+        for (eid, props) in wanted.iter().filter(|(e, _)| mine(e)) {
             if self.asked.get(eid) != Some(props) { ops.push(Op::Sub { target: Target::Id(eid.clone()), props: Some(props.clone()), limit: None }); self.asked.insert(eid.clone(), props.clone()); }
         }
         let dropped: Vec<String> = self.asked.keys().filter(|e| !wanted.contains_key(*e)).cloned().collect();
@@ -738,7 +738,7 @@ impl Peer {
                     Err(e) => { if self.reported.insert(key.clone()) { eprintln!("cliffvm: peer {}: cell {key:?}: {e}", self.name); } }
                 }
             }
-            if !map.is_empty() { feed.push((eid.clone(), LinkVal::Props(map), rev)); }
+            if !map.is_empty() || (!props.is_empty() && props.iter().all(|k| graphlink_core::is_special(k)) && matches!(reader.get(&ekey, spins, depth), Ok(Some(c)) if c.state == CellState::Live)) { feed.push((eid.clone(), LinkVal::Props(map), rev)); }
         }
         for (eid, val, rev) in feed { h.feed_val(&eid, val, rev); }
         // what was asked has been read, the removals up to the count read first are seen: say so in the seat's table, and free the slots the peer has acknowledged
