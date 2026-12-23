@@ -1,6 +1,6 @@
 //! A read of another graph's entity ends with the OWNER's answer (#1143, docs/entity-api.md rule 8: all entities equal, no class or namespace named in a rule). A getter that is
 //! waiting for a foreign value (it reads `pending`) holds nothing and answers nothing: when the owner's value arrives it is read again, and what depends on it (a setter, a door's
-//! reply) runs then. Nobody is told `pending ... ask again`; the host's pending time (`set_pending_s`) is the only bound, after which the read says `refused: timeout`.
+//! reply) runs then. Nobody is told `pending ... ask again`; the owner's pending time (the fact `pending_s`, unset = none) is the only bound, after which the read says `refused: timeout`.
 use cliffvm::fields::LinkVal;
 use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
@@ -100,9 +100,16 @@ fn the_doors_entity_read_of_a_foreign_entity_is_answered_when_the_owner_answers(
     let m = json!({"class": "Shell", "parents": ["Shell"], "properties": ["view"], "getters": [], "setters": []});
     h.feed_val("p7a1b2c3d::#meta:Shell:main", LinkVal::Props(props(json!({"meta": m}))), 1.0);
     for _ in 0..3 { h.pump(); }
-    let t = h.get("Req:r", "respond")["text"].as_str().unwrap_or("").to_string();
-    assert!(t.starts_with("p7a1b2c3d::Shell:main\nview = "), "the reply is made when the owner's names are in: {t}");
-    // what the reply says of a VALUE the owner has not sent yet is the pack's own getter text (`null: pending ...`): a getter that turns a pending read into text is not a getter the engine
-    // can hold (a pack that asks `why(x)` wants to read the pending); see docs on the design decision in DOC-CHANGES-1143.md
-    assert!(t.contains("pending"), "{t}");
+    assert_eq!(h.get("Req:r", "respond"), J::Null, "the names are in, the value of `view` is not: a getter that turns a pending read into text is itself pending, so the reply waits for the owner");
+    h.feed_val("p7a1b2c3d::Shell:main", LinkVal::Props(props(json!({"view": "chat"}))), 2.0);
+    for _ in 0..3 { h.pump(); }
+    assert_eq!(h.get("Req:r", "respond")["text"], json!("p7a1b2c3d::Shell:main\nview = chat"), "the reply is made of the owner's answers");
+}
+
+#[test]
+fn with_no_pending_time_set_a_read_waits_for_its_owner_for_ever() {
+    let h = seat();   // `pending_s` is the owner's fact: unset, nothing times a pending read out
+    h.write("Box:a", "go", json!(true), "person");
+    for _ in 0..5 { h.pump(); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert_eq!(h.get("Box:a", "answered"), J::Null);
 }

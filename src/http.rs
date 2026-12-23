@@ -18,9 +18,12 @@ use serde_json::{json, Map, Value as J};
 
 use crate::store::Store;
 
-const MAX_HEAD: usize = 64 * 1024;
-const MAX_BODY: usize = 16 * 1024 * 1024;
-const READ_TIMEOUT_S: u64 = 10;
+use std::sync::atomic::AtomicU64;
+/// The door's limits are the owner's (the facts `http_max_head`, `http_max_body` bytes, `http_read_timeout_s`); 0 = none.
+static MAX_HEAD: AtomicU64 = AtomicU64::new(0);
+static MAX_BODY: AtomicU64 = AtomicU64::new(0);
+static READ_TIMEOUT_S: AtomicU64 = AtomicU64::new(0);
+pub fn set_limits(head: u64, body: u64, read_timeout_s: u64) { MAX_HEAD.store(head, Ordering::SeqCst); MAX_BODY.store(body, Ordering::SeqCst); READ_TIMEOUT_S.store(read_timeout_s, Ordering::SeqCst); }
 
 fn reason(status: i64) -> &'static str {
     match status {
@@ -70,12 +73,13 @@ pub fn token_of(headers: &Map<String, J>, _query: &str, cookie: &str) -> Option<
 
 /// Read one request off a connection: -> the entity's properties, or None (the connection was answered or dropped).
 fn read_request(s: &mut TcpStream) -> Option<(Map<String, J>, Vec<u8>)> {
-    s.set_read_timeout(Some(Duration::from_secs(READ_TIMEOUT_S))).ok()?;
+    let t = READ_TIMEOUT_S.load(Ordering::SeqCst);
+    s.set_read_timeout(if t == 0 { None } else { Some(Duration::from_secs(t)) }).ok()?;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let head_end = loop {
         if let Some(i) = find(&buf, b"\r\n\r\n") { break i; }
-        if buf.len() > MAX_HEAD { return None; }
+        let max_head = MAX_HEAD.load(Ordering::SeqCst); if max_head != 0 && buf.len() as u64 > max_head { return None; }
         match s.read(&mut chunk) { Ok(0) | Err(_) => return None, Ok(n) => buf.extend_from_slice(&chunk[..n]) }
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
@@ -90,7 +94,7 @@ fn read_request(s: &mut TcpStream) -> Option<(Map<String, J>, Vec<u8>)> {
     }
     if headers.get("transfer-encoding").and_then(|v| v.as_str()).map(|v| v.to_ascii_lowercase().contains("chunked")).unwrap_or(false) { return None; }
     let want: usize = headers.get("content-length").and_then(|v| v.as_str()).and_then(|v| v.parse().ok()).unwrap_or(0);
-    if want > MAX_BODY { return None; }
+    let max_body = MAX_BODY.load(Ordering::SeqCst); if max_body != 0 && want as u64 > max_body { return None; }
     let mut body: Vec<u8> = buf[head_end + 4..].to_vec();
     while body.len() < want {
         match s.read(&mut chunk) { Ok(0) | Err(_) => return None, Ok(n) => body.extend_from_slice(&chunk[..n]) }

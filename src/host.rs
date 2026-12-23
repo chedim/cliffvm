@@ -20,7 +20,9 @@ use crate::plan::Engine;
 use crate::vm::{Core, Host as EngineHost, Write};
 
 /// The size the write-ahead log may reach before a tick truncates it (a threshold, flagged for the operator: SQLite resets the log at about 4 MB but never shrinks the file, and a reader holding a snapshot stops the reset).
-pub const WAL_LIMIT_BYTES: u64 = 8 << 20;
+/// The owner's size at which the write-ahead log is folded back (the fact `wal_limit_bytes`); 0 = no limit (never folded by size).
+static WAL_LIMIT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn set_wal_limit_bytes(n: u64) { WAL_LIMIT_BYTES.store(n, std::sync::atomic::Ordering::SeqCst); }
 pub const WRITER: &str = "trigger:field:";
 /// the collection (table `c_field`) of the entity rows: k = eid, body = {cls, props, writers}
 pub const ROWS: &str = "c_field";
@@ -41,7 +43,9 @@ pub const JOURNAL: &str = "c_journal";
 /// the vector store's table (vecstore.rs): eid -> class and the f16 bytes (little endian). Not an entity row; the memory policy never touches it.
 pub const VECTORS: &str = "c_vectors";
 /// a journalled line longer than this (bytes of its JSON) is kept in RAM without its value (see `journal_push`); a threshold flagged for the operator
-pub const JOURNAL_RAM_MAX_BYTES: usize = 262_144;
+/// The owner's size above which the in-memory copy of a journal line names its size instead of holding the value (the fact `journal_ram_max_bytes`); 0 = no limit.
+static JOURNAL_RAM_MAX_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn set_journal_ram_max_bytes(n: usize) { JOURNAL_RAM_MAX_BYTES.store(n, std::sync::atomic::Ordering::SeqCst); }
 /// the writer of what the door pushes in (a request) and of what the boot tells (facts, started)
 pub const DOOR_WRITER: &str = "host:door";
 pub const BOOT_WRITER: &str = "host:boot";
@@ -112,8 +116,8 @@ pub const ENGINE_VOCAB: &[&str] = &[
     "mentioned_in", "ask_job", "ask_rr", "assoc_source", "mentions", "skey", "ent_weight", "entity_votes", "ml_weight", "movelog_votes", "recall_on", "related_n", "armed", "layer",
     "chat", "header_dial", "ns", "file",
 ];
-/// How many lazy rows the warm boot loads in the background by default (the boot fact `warm_rows`; a threshold, flagged for the operator).
-pub const DEFAULT_WARM_ROWS: usize = 1000;
+/// How many lazy rows the warm boot loads in the background (the boot fact `warm_rows`); unset, all of them.
+pub const DEFAULT_WARM_ROWS: usize = usize::MAX;
 /// One slice of the warm boot loads at most this many rows and stops after this long (flagged for the operator: the loop must answer the door between slices).
 pub const WARM_SLICE_ROWS: usize = 64;
 pub const WARM_SLICE_MS: u64 = 20;
@@ -751,7 +755,8 @@ impl Host {
     /// and a reader that is still there leaves it for the next tick.
     fn trim_wal(&self) {
         let Some(w) = &self.wal else { return };
-        if std::fs::metadata(w).map(|m| m.len()).unwrap_or(0) <= WAL_LIMIT_BYTES { return; }
+        let lim = WAL_LIMIT_BYTES.load(Ordering::SeqCst);
+        if lim == 0 || std::fs::metadata(w).map(|m| m.len()).unwrap_or(0) <= lim { return; }
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let _ = db.busy_timeout(Duration::from_millis(50));
         let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -806,8 +811,8 @@ impl Host {
         for (eid, ns) in todo { let rev = self.fwd_next.fetch_add(1, Ordering::SeqCst) as f64; self.feed_val(&eid, crate::fields::LinkVal::Refused(format!("{ns} is not connected")), rev); }
         any
     }
-    /// The time a read of another namespace may stay pending (seconds): the operator's number; 30 by default.
-    pub fn set_pending_s(&self, seconds: f64) { self.eng().0.pending_s = seconds; }
+    /// The time a read of another namespace may stay pending (seconds): the owner's number (the fact `pending_s`); unset, a pending read waits for its owner.
+    pub fn set_pending_s(&self, seconds: f64) { self.eng().0.pending_s = Some(seconds); }
     /// A read of a namespace that IS linked and stays pending past its time (`Core::pending_s`, or the entity's `wait_s` when larger) reads `refused: timeout: ...` from then on and its readers run again; the owner's value replaces it.
     /// -> whether any read timed out now.
     fn time_out_pending_reads(&self) -> bool {
@@ -825,7 +830,7 @@ impl Host {
             let k = (eid.clone(), prop.clone());
             if !core.linked.contains(ns) || !core.read_pending(eid, prop) { since.remove(&k); continue }
             let t0 = *since.entry(k.clone()).or_insert_with(std::time::Instant::now);
-            if t0.elapsed().as_secs_f64() >= core.pending_limit(eid) && core.timed_out.insert(k.clone()) { woke.push(k); }
+            if core.pending_limit(eid).map_or(false, |lim| t0.elapsed().as_secs_f64() >= lim) && core.timed_out.insert(k.clone()) { woke.push(k); }
         }
         drop(since);
         let any = !woke.is_empty();
@@ -1484,7 +1489,8 @@ impl Host {
         // carries a page of rows (megabytes) and every page was kept here for the life of the process (measured 2026-11-14: ~100 MB of RSS a page). A flagged threshold (JOURNAL_RAM_MAX_BYTES).
         // a compact vector line (an outside write of a MAPPED `v`, ~2.7 KB) is kept out of the copy the same way: only the stored line is whole (nothing reads the copy for it: a replay reads the store)
         let vector_line = matches!(&l, Line::Write { prop, new, .. } if prop == crate::vm::VECTOR_PROP && new.get(crate::vecstore::COMPACT_KEY).is_some());
-        if body.len() > JOURNAL_RAM_MAX_BYTES || vector_line {
+        let ram_max = JOURNAL_RAM_MAX_BYTES.load(Ordering::SeqCst);
+        if (ram_max != 0 && body.len() > ram_max) || vector_line {
             if let Line::Write { ts, writer, eid, prop, .. } = &l { j.push(Line::Write { ts: *ts, writer: writer.clone(), eid: eid.clone(), prop: prop.clone(), new: json!({"elided_bytes": body.len()}) }); return; }
         }
         j.push(l);

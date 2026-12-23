@@ -47,3 +47,18 @@ No engine change was needed for the FIRST read: a getter that returns null while
   A v1 link (cells, `sub`) is unchanged.
 - The changes of the seat's exported entities are found by comparing each exported entity's props with the last turn's (as the subscribed ones were); cost O(exported entities) per turn.
   A cheaper detector (the host's change feed) is a follow-up, not done.
+
+## 4. No default limits (operator 2026-12-23: a limit exists only when its owner sets it; unset = unlimited) and pending is not hidden
+
+Default caps removed. Each is now an opt-in boot fact (`--fact`), unset = none:
+`http_max_head` (was 64 KB), `http_max_body` (was 16 MB), `http_read_timeout_s` (was 10 s), `pending_s` (was 30 s: unset, a read of another graph waits for its owner),
+`wal_limit_bytes` (was 8 MB: unset, the log is never folded by size), `journal_ram_max_bytes` (was 256 KB: unset, no elision), `warm_rows` (was 1000: unset, all rows).
+`peers.rs`: the `changes` page is no longer cut to 128 rows, `new` is no longer clipped to 240 chars, signals are no longer 64 per turn.
+Update docs/cliffvm.md "Boot facts" table (add these, remove the defaults, `command_timeout_s`, `effect_workers`, channel facts) and every sentence that names 30 s, 64 KB, 16 MB, 10 s.
+Kept (the owner approved it, or its removal crashes the process): eval step budget 100000 (`MEMBRANE_EVAL_BUDGET`), eval time 10 ms, nesting 64, eval depth 256, vector 8192, rebuild passes 16, fault retries 8.
+
+**A getter cannot hide a pending read.** An evaluation that read another graph's entity (a property, `meta(...)`, `instances('ns::Class')`) which is still pending, and returned a non-null value, reads
+null with the reason `pending` instead (vm.rs `Traced::settle`). So `why(x)` of a pending read no longer shows as text in a getter: it is pending. Consequences for membrane:
+- `door_tools.c1f` `mc_r_text` can drop its `'pending: ... ask again'` line: a named-props `entity_read` waits until the owner's values are in (tests/foreign_pending_1143.rs).
+- Any pack getter that tested `why(x)` for pending text, or used `foreign or 'fallback'`, now reads null until the owner answers. entity_reasons test: `why(foreign).cls` is null while pending.
+- docs/cliffvm.md "Dirty-marked getters": the line "a plain `lazy getter` ... gets `pending` every other time" is replaced by this rule; docs/entity-api.md "Not built yet / Reads" is built.

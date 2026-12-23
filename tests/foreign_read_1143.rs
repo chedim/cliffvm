@@ -25,7 +25,7 @@ fn feed(h: &Host, eid: &str, v: J, rev: f64) { h.feed_val(eid, LinkVal::Props(pr
 fn what_the_seat_reads_of_another_namespace_is_named_and_the_owners_answer_is_the_value() {
     let h = seat();
     assert_eq!(keys(&h), vec![("p7a1b2c3d::Shell:main".to_string(), "n".to_string()), ("p7a1b2c3d::Shell:main".to_string(), "view".to_string())], "what the seat reads of the owner");
-    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
+    assert!(h.get("Box:a", "why").is_null(), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
     feed(&h, "p7a1b2c3d::Shell:main", json!({"view": "settings", "n": 3}), 1.0);
     assert_eq!(h.get("Box:a", "view"), json!("settings"), "the owner's value is what the seat reads");
     assert_eq!(h.get("Box:a", "count"), json!(3));
@@ -52,7 +52,7 @@ fn the_entities_of_a_class_in_another_namespace_are_listed_by_asking_its_owner()
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.pump();
     assert_eq!(keys(&h), vec![("p7a1b2c3d::#list:Shell".to_string(), "ids".to_string())], "the list is asked of the owner");
-    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
+    assert!(h.get("Box:a", "why").is_null(), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
     feed(&h, "p7a1b2c3d::#list:Shell", json!({"ids": ["Shell:a", "Shell:b"]}), 1.0);
     assert_eq!(h.get("Box:a", "shells"), json!([{"$ref": "p7a1b2c3d::Shell:a"}, {"$ref": "p7a1b2c3d::Shell:b"}]), "the owner's list, each an entity of the owner's namespace");
     feed(&h, "p7a1b2c3d::#list:Shell", json!({"ids": ["Shell:a", "Shell:b", "Shell:c"]}), 2.0);
@@ -69,7 +69,7 @@ fn the_names_of_an_entity_of_another_namespace_are_what_its_owner_says() {
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.pump();
     assert_eq!(keys(&h), vec![("p7a1b2c3d::#meta:Shell:main".to_string(), "meta".to_string())], "the names are asked of the owner");
-    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
+    assert!(h.get("Box:a", "why").is_null(), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
     let m = json!({"class": "Shell", "parents": ["Shell"], "properties": ["view", "open"], "getters": [], "setters": [{"prop": "view", "name": "shell-switch"}]});
     feed(&h, "p7a1b2c3d::#meta:Shell:main", json!({"meta": m.clone()}), 1.0);
     assert_eq!(h.get("Box:a", "m"), m, "the owner's names, as it gave them");
@@ -105,7 +105,7 @@ fn after(h: &Host, secs: f64) { std::thread::sleep(std::time::Duration::from_sec
 #[test]
 fn a_read_that_stays_pending_past_the_pending_time_reads_as_a_timeout_and_the_owners_value_replaces_it() {
     let h = waiting(0.05);
-    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "{}", h.get("Box:a", "why"));
+    assert!(h.get("Box:a", "why").is_null(), "{}", h.get("Box:a", "why"));
     after(&h, 0.15);
     let w = h.get("Box:a", "why");
     assert!(w.as_str().unwrap_or("").contains("timeout: p7a1b2c3d::Shell:main.view did not answer"), "{w}");
@@ -118,7 +118,7 @@ fn an_owner_that_publishes_wait_s_is_given_that_long_for_its_entity() {
     let h = waiting(0.05);
     feed(&h, "p7a1b2c3d::Shell:main", json!({"wait_s": 60.0}), 1.0);   // the owner is alive and says its answer takes long
     after(&h, 0.15);
-    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "{}", h.get("Box:a", "why"));
+    assert!(h.get("Box:a", "why").is_null(), "{}", h.get("Box:a", "why"));
 }
 
 #[test]
@@ -127,5 +127,5 @@ fn the_owners_names_list_a_property_whose_value_has_not_come_yet() {
     feed(&h, "p7a1b2c3d::#meta:Shell:main", json!({"meta": {"class": "Shell", "parents": ["Shell"], "properties": ["view", "n"], "getters": [], "setters": []}}), 1.0);
     feed(&h, "p7a1b2c3d::Shell:main", json!({"n": 3}), 1.0);
     assert_eq!(h.get("Box:a", "names"), json!(["view", "n"]), "the owner names `view`: it is on its way, and reads pending");
-    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "{}", h.get("Box:a", "why"));
+    assert!(h.get("Box:a", "why").is_null(), "{}", h.get("Box:a", "why"));
 }

@@ -157,6 +157,10 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
         }
     }
     let fact = |n: &str| r.facts.iter().find(|(k, _)| k == n).map(|(_, v)| v);
+    if let Some(n) = fact("wal_limit_bytes").and_then(|v| v.as_u64()) { crate::host::set_wal_limit_bytes(n); }   // the size at which the write-ahead log is folded back (unset: never by size)
+    if let Some(n) = fact("journal_ram_max_bytes").and_then(|v| v.as_u64()) { crate::host::set_journal_ram_max_bytes(n as usize); }   // the size above which a journal line is elided in RAM (unset: never)
+    if let Some(n) = fact("pending_s").and_then(|v| v.as_f64()).filter(|n| *n > 0.0) { h.set_pending_s(n); }   // how long a read of another namespace may stay pending (unset: it waits for its owner)
+    { let n = |k: &str| fact(k).and_then(|v| v.as_u64()).unwrap_or(0); crate::http::set_limits(n("http_max_head"), n("http_max_body"), n("http_read_timeout_s")); }   // the door's limits (unset: none)
     if let Some(n) = fact("warm_rows").and_then(|v| v.as_u64()) { h.set_warm_rows(n as usize); }   // how many lazy rows the warm boot loads in the background (default host::DEFAULT_WARM_ROWS; 0 = none)
     // the memory policy (docs/cliffvm.md, "Unload"): the budget, the fractions and the batch are the operator's boot facts; a fact left unnamed gets the launcher's default (10% of the machine's memory, a batch of 200, a hard line at 90%), see host.rs `MemoryConfig::with_defaults`
     let mem = host::MemoryConfig { budget_mb: fact("memory_budget_mb").and_then(|v| v.as_u64()), soft: fact("unload_soft").and_then(|v| v.as_f64()), hard: fact("unload_hard").and_then(|v| v.as_f64()), batch: fact("unload_batch").and_then(|v| v.as_u64()) }.with_defaults(host::physical_memory_bytes());

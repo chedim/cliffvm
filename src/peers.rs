@@ -44,7 +44,6 @@ impl<'a> SubIndex<'a> {
     }
 }
 
-/// The first `n` bytes of `s`, on a character boundary (a feed row's `new`, clipped so a page fits the link).
 fn clip_text(s: &str, n: usize) -> String { if s.len() <= n { return s.to_string(); } let mut e = n; while !s.is_char_boundary(e) { e -= 1; } s[..e].to_string() }
 
 use crate::fields::LinkVal;
@@ -594,7 +593,7 @@ impl Peer {
         let rows = h.signals(self.sig_sent as i64);
         if rows.is_empty() { return; }
         let mut ops = vec![];
-        for r in rows.iter().take(64) {
+        for r in rows.iter() {
             let seq = r["seq"].as_u64().unwrap_or(0);
             ops.push(Op::Signal {
                 seq: seq as f64,
@@ -653,9 +652,9 @@ impl Peer {
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
             Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { match refused { Some(why) => h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }), None => h.answered(&by) } } }
-            // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` of the rows the peer SUBSCRIBED to (its interest), BOUNDED (the newest 128, each `new` clipped): the feed is the whole graph and a mind does not want the seat's churn, and a page of the whole ring cannot cross the link
+            // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` of the rows the peer SUBSCRIBED to (its interest), not bounded: the feed is the whole graph and a mind does not want the seat's churn, and a page of the whole ring cannot cross the link
             Event::Op(Op::Changes { qid, since }) => {
-                let mut rows: Vec<J> = h.feed(since as i64).into_iter().filter(|r| {
+                let rows: Vec<J> = h.feed(since as i64).into_iter().filter(|r| {
                     let eid = r.get("eid").and_then(J::as_str).unwrap_or("");
                     let prop = r.get("prop").and_then(J::as_str).unwrap_or("");
                     !eid.is_empty() && self.subs.iter().any(|(t, props)| {
@@ -666,14 +665,7 @@ impl Peer {
                         hit && props.as_ref().map_or(true, |ps| ps.iter().any(|x| x == prop))
                     })
                 }).collect();
-                if rows.len() > 128 { let at = rows.len() - 128; rows.drain(..at); }
-                for r in rows.iter_mut() {
-                    if let Some(o) = r.as_object_mut() {
-                        let t = match o.get("new") { Some(J::String(s)) => s.clone(), Some(v @ (J::Array(_) | J::Object(_))) => v.to_string(), _ => continue };
-                        if t.len() > 240 { o.insert("new".into(), json!(clip_text(&t, 240))); }
-                    }
-                }
-                if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: Some(h.feed_head() as u64) }]) { self.say(&f); }
+                                if let Ok(f) = self.link.send(vec![Op::Page { qid, rows, next: None, total: Some(h.feed_head() as u64) }]) { self.say(&f); }
             }
             // the SIGNAL channel (docs/signals.md): the peer subscribes from a seq (0 to start, or its last ack on reconnect). The
             // seat pushes `signal` ops in `push_signals` and holds un-acked ones (one-shot, at-least-once per subscribed client).
