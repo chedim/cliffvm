@@ -179,7 +179,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cliffvm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "graphlink-auth",
@@ -410,18 +410,18 @@ dependencies = [
 
 [[package]]
 name = "graphlink-auth"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb6afd9d87d87b201f29179094e78574bbaca141933b80f9a0242becfa79e4f6"
+checksum = "df73d10b6e9b771835d3b96520652f8de234df4b1d9c3ea5b26b86cf418ec450"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "graphlink-bridge"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bb49911a48edae63bf99aa9cb4a27b3f7411c0c0c77fd7183fb06063436315e"
+checksum = "f58e6b6088f0e65ccc1bbd8473c3a17e1985489cec72ae38b1e96258a31d05e1"
 dependencies = [
  "graphlink-auth",
  "graphlink-core",
@@ -432,18 +432,18 @@ dependencies = [
 
 [[package]]
 name = "graphlink-core"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35ad5eedae5346a32441a59dbf09e482e52a47d113e9cb426b3d339d4ff3515f"
+checksum = "2eae124efffea2e3a875f9246e4e46e67c17550cf0f6b5ddfa73bdc9f8bd4ae1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "graphlink-net"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af520b028346e20c5bdb793e72670193d36780ffa77d77220441fc61f1e9ffc2"
+checksum = "029e87f4acf468aeefdfb881a31d48331d5f0da9f395789158fed79e6982daed"
 dependencies = [
  "graphlink-core",
  "rcgen",
@@ -453,9 +453,9 @@ dependencies = [
 
 [[package]]
 name = "graphlink-shm"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e57e01267818d369e6d9098b1be2f781a5d3eee1be6d83d8362cca3aebf1c633"
+checksum = "b97ca614fb511db13cec789375d1acd147a4ad82197c144ba97edd171376a40a"
 dependencies = [
  "graphlink-core",
  "serde_json",
