@@ -53,3 +53,71 @@ pub fn guard(prop: &str, v: &J) -> bool {
         _ => true,   // a prop the policy does not read (name, version, ...) is not defended
     }
 }
+
+// ---- the pipeline's pure stages (docs/recall-tool.md in membrane): the same numbers as the c1f `SemText.r_ballots` / `r_voted` / `r_ranked` / `r_kept` ----
+
+/// One row of a ballot: a lane's row has its `rank` (from 1), a voter's row has none (its place is its index).
+#[derive(Clone, Debug)]
+pub struct Ballot { pub key: String, pub of: String, pub text: String, pub rank: Option<usize>, pub sim: f64, pub ov: f64 }
+/// A hit: `score` the vote's points, `sim` the cosine score, `ov` the share of the ask's entities the sentence mentions.
+#[derive(Clone, Debug)]
+pub struct Row { pub key: String, pub of: String, pub text: String, pub score: f64, pub sim: f64, pub ov: f64 }
+/// The dials the stages read (`recall:dials` and the voters' weights).
+#[derive(Clone, Debug)]
+pub struct Dials { pub depth: usize, pub edge_w: f64, pub cos_w: f64, pub ml_w: f64, pub ent_w: f64, pub dup_share: f64, pub rerank_top: usize }
+/// A weight set of `recall:dials` `weights` (the fitted ones): bias + sim x sim + inv_rank / place + overlap x ov.
+#[derive(Clone, Debug)]
+pub struct Weights { pub bias: f64, pub sim: f64, pub inv_rank: f64, pub overlap: f64 }
+
+/// Weighted Borda over the four ballots: a lane row of rank r earns w x (depth - r + 1) while r <= depth (else it stays a hit with 0 points); a voter's row of index i earns w x (depth - i)
+/// and only the first `depth` of them are ballots. The points, `sim` and `ov` are summed per key; the ask is never a row; the order is the points, ties by key.
+pub fn vote(ask: &str, edge: &[Ballot], cosine: &[Ballot], move_log: &[Ballot], entity: &[Ballot], d: &Dials) -> Vec<Row> {
+    let depth = d.depth as f64;
+    let lane = |rows: &[Ballot], w: f64| -> Vec<(Ballot, f64)> { rows.iter().map(|b| { let r = b.rank.unwrap_or(0); (b.clone(), if r >= 1 && r <= d.depth { w * (depth - r as f64 + 1.0) } else { 0.0 }) }).collect() };
+    let voted = |rows: &[Ballot], w: f64| -> Vec<(Ballot, f64)> { rows.iter().take(d.depth).enumerate().map(|(i, b)| (Ballot { sim: 0.0, ov: 0.0, ..b.clone() }, w * (depth - i as f64))).collect() };
+    let all: Vec<(Ballot, f64)> = [lane(edge, d.edge_w), lane(cosine, d.cos_w), voted(move_log, d.ml_w), voted(entity, d.ent_w)].concat().into_iter().filter(|(b, _)| b.of != ask).collect();
+    let mut order: Vec<String> = vec![];
+    let mut rows: std::collections::HashMap<String, Row> = std::collections::HashMap::new();
+    for (b, p) in all {
+        let r = rows.entry(b.key.clone()).or_insert_with(|| { order.push(b.key.clone()); Row { key: b.key.clone(), of: b.of.clone(), text: String::new(), score: 0.0, sim: 0.0, ov: 0.0 } });
+        if r.text.is_empty() && !b.text.is_empty() { r.text = b.text.clone(); }
+        r.score += p; r.sim += b.sim; r.ov += b.ov;
+    }
+    let mut out: Vec<Row> = order.into_iter().map(|k| rows.remove(&k).unwrap()).collect();
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// The rerank of the first `top` rows by `w` (z = bias + sim x sim + inv_rank / place + overlap x ov, place from 1 in the voted order), best z first (stable); the rest keep their voted order after them.
+pub fn rerank(voted: &[Row], w: &Weights, top: usize) -> Vec<Row> {
+    if top < 1 { return voted.to_vec(); }
+    let n = top.min(voted.len());
+    let mut head: Vec<(f64, Row)> = voted[..n].iter().enumerate().map(|(i, r)| (w.bias + w.sim * r.sim + w.inv_rank / (i as f64 + 1.0) + w.overlap * r.ov, r.clone())).collect();
+    head.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    head.into_iter().map(|(_, r)| r).chain(voted[n..].iter().cloned()).collect()
+}
+
+/// The distinct words of a sentence as the c1f reads them: `distinct(words(replace(plain(text) + ' ', '. ', ' ')))`; a sentence with no word is its own key's one word.
+fn sentence_words(r: &Row) -> Vec<String> {
+    let plain: String = r.text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || "_#./:-".contains(c) { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: Vec<String> = vec![];
+    for w in format!("{plain} ").replace(". ", " ").split_whitespace() { if !out.iter().any(|x| x == w) { out.push(w.to_string()); } }
+    out
+}
+
+/// The hits that are no near duplicate of a KEPT hit placed before them (greedy): x and y are near duplicates when shared = n(x) + n(y) - |the distinct words of both| >= dup_share x min(n(x), n(y)).
+pub fn merge(rows: &[Row], dup_share: f64) -> Vec<Row> {
+    let words: Vec<(Vec<String>, f64)> = rows.iter().map(|r| { let w = sentence_words(r); let n = if w.is_empty() { 1.0 } else { w.len() as f64 }; (if w.is_empty() { vec![r.key.clone()] } else { w }, n) }).collect();
+    let mut kept: Vec<usize> = vec![];
+    for x in 0..rows.len() {
+        let dup = kept.iter().any(|&y| {
+            let mut u: Vec<&String> = words[x].0.iter().collect();
+            for w in &words[y].0 { if !u.contains(&w) { u.push(w); } }
+            let shared = words[x].1 + words[y].1 - u.len() as f64;
+            shared >= dup_share * words[x].1 || shared >= dup_share * words[y].1
+        });
+        if !dup { kept.push(x); }
+    }
+    kept.into_iter().map(|i| rows[i].clone()).collect()
+}
