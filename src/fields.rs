@@ -31,6 +31,12 @@ pub struct OnSet {
     pub pack: String,
     /// the setter of the same class, property and name in the layer BELOW, which a line `super` runs (its own `below` is the next one down)
     pub below: Option<Box<OnSet>>,
+    /// `on-write`: it runs for writes, not for the getter's own values, and the getter is computed again after it
+    pub on_write: bool,
+    /// `on-append`: it runs for `+=` only and `this.<prop>` is what is added; the getter is computed again after it
+    pub on_append: bool,
+    /// `Class.prop[name] on-write`: the name the handler calls the written key ("" for a setter of the whole property)
+    pub key: String,
 }
 
 /// The names a setter's expressions use for the entity written: `this`, and `x` for scripts written before the rename.
@@ -137,6 +143,11 @@ impl Host for NoHost {
 }
 
 /// writer prefix of an own-name store (rule 6): it fires getters but not setters
+/// The classes of an entity, or, when it is not there yet (a write is about to make it), the class its id names.
+fn classes_of(core: &Core, eid: &str) -> Vec<String> {
+    core.docs.get(eid).map(|d| d.class_names()).unwrap_or_else(|| vec![crate::vm::class_of_eid(eid).to_string()])
+}
+
 const DIRECT: &str = "field:direct:";
 
 pub fn on_setters() -> Vec<OnSet> { crate::translate::goalgraph_setters() }
@@ -381,6 +392,8 @@ pub struct Fields {
     pub calls: Vec<J>,
     /// the writes setters made to an entity ANOTHER namespace owns (`(id, prop, value, the writer's entity)`): not made here, handed over by the host to the owner (docs/graph-link.md, "Writes are forwarded to the owner")
     pub fwd: Vec<(String, String, J, String)>,
+    /// per writer: its forwarded writes the owner has not answered yet (the derived property `outbox` of the writer, docs/graph-link.md)
+    outbox: std::collections::HashMap<String, i64>,
     pub writes: u64,
     /// how many entities a pack's install or removal looked a `failed` key up for (`reconcile_failed`): the cost a scratch pack must not pay per entity of the store
     pub reconcile_checks: u64,
@@ -396,7 +409,8 @@ pub struct Fields {
     pub derivation: bool,
     /// THE UNCOVERED GETTERS (docs/field-as-derivation.md): the read-graph sinks (no getter, no setter reads them), recomputed at
     /// each `compose`. An uncovered getter that recomputes to a new value is a SIGNAL for the reactive loop.
-    uncovered: std::collections::HashSet<(String, String)>,
+    uncovered: crate::vm::UncoveredMap,
+    props: crate::vm::PropsMap,
     /// THE SIGNAL LOG: the uncovered getters that reevaluated, batched as `{seq, eid, cls, prop, value}` (bounded, like the journal).
     /// The reactor reads it (via the host) instead of the authored change feed.
     pub sink_log: std::collections::VecDeque<J>,
@@ -486,6 +500,15 @@ pub struct Fields {
     /// LAYERS: eid -> prop -> the pack whose arm supplied a layered getter's value
     layer_of: crate::fastmap::Map<String, crate::fastmap::Map<String, String>>,
     /// the target (eid, prop) -> the (pack, setter) that wrote it FIRST this round: a stacked setter of another pack skips its write to it
+    /// `+=`: the setter run that appended to (target, prop) this round, so that the run's further appends are one write and not a loop
+    appended: std::collections::HashMap<(String, String), (u64, std::collections::HashSet<(String, String)>)>,
+    /// the queued writes (their seq) that carry an addition for an `on-append`, not a value
+    additions: std::collections::HashSet<i64>,
+    /// the queued writes (their seq) of one key of a map property: the key
+    keyed: std::collections::HashMap<i64, String>,
+    /// the key binding of the keyed handler that is running
+    key_bind: Option<(String, String)>,
+    run_no: u64,
     claimed: std::collections::HashMap<(String, String), (String, String, String, String)>,   // (target, prop) -> (pack, setter, the trigger's entity, the trigger's property): who wrote it first, and for which write
     /// skipped writes (eid, prop, pack, setter) -> the pack that overrode it, as `why_layer` tells
     skipped: std::collections::BTreeMap<(String, String, String, String), String>,
@@ -494,6 +517,7 @@ pub struct Fields {
     /// the classes the active packs `EXPORT`: their entities are shown to the peers that import the pack
     exported: std::collections::HashSet<String>,
     members: crate::vm::MembersMap,
+    verbs: crate::vm::VerbsMap,
     facets: crate::vm::FacetMap,
     lazy: crate::vm::LazyMap,
     /// the lazy getters as written (their expressions are read by the eager ones that read them: the levels see through them)
@@ -553,16 +577,19 @@ impl Fields {
     /// The class table the engine's core reads too (`Core::storage`): one shared map, written by `compose`.
     pub fn storage_handle(&self) -> crate::vm::StorageMap { self.storage.clone() }
     pub fn members_handle(&self) -> crate::vm::MembersMap { self.members.clone() }
+    pub fn props_handle(&self) -> crate::vm::PropsMap { self.props.clone() }
+    pub fn verbs_handle(&self) -> crate::vm::VerbsMap { self.verbs.clone() }
+    pub fn uncovered_handle(&self) -> crate::vm::UncoveredMap { self.uncovered.clone() }
     /// E2: the class -> definitions+owner map the core reads at `structure(cls)`.
     pub fn facets_handle(&self) -> crate::vm::FacetMap { self.facets.clone() }
     /// The lazy getters of the loaded packs (the core reads them at a read: `Core::set_lazy`).
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -689,10 +716,10 @@ impl Fields {
     /// Recompute the uncovered set from the current getters/setters; remember the ones that BECAME uncovered (they lost their last
     /// reader: their current value is now unhandled and is to be signaled, docs/field-as-derivation.md).
     fn refresh_uncovered(&mut self) {
-        let old = std::mem::take(&mut self.uncovered);
         let new: std::collections::HashSet<(String, String)> = self.uncovered_getters().into_iter().collect();
-        for k in new.difference(&old) { self.pending_uncovered.push(k.clone()); }
-        self.uncovered = new;
+        let mut slot = self.uncovered.write().unwrap_or_else(|e| e.into_inner());
+        for k in new.difference(&slot) { self.pending_uncovered.push(k.clone()); }
+        *slot = new;
     }
 
     /// Emit a signal for each getter that BECAME uncovered (its current value is now unhandled). Called by the host after a drain.
@@ -746,7 +773,7 @@ impl Fields {
         let Some(p) = self.packs.get(name) else { return vec![] };
         let own: std::collections::HashSet<(String, String)> = p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
             .chain(p.setters.iter().map(|s| (s.cls.clone(), s.prop.clone())))
-            .chain(p.setters.iter().flat_map(|s| s.writes.iter().filter(|(_, pr, _)| !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_')).map(move |(_, pr, _)| (s.cls.clone(), pr.clone()))).collect::<Vec<_>>())
+            .chain(p.setters.iter().flat_map(|s| s.writes.iter().map(|w| crate::syntax::written(&w.1)).filter(|pr| !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_')).map(move |pr| (s.cls.clone(), pr.to_string()))).collect::<Vec<_>>())
             .collect();
         let triples: Vec<(&str, &str, &str)> = p.getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
         let reads = crate::infer::getter_reads(&triples);
@@ -780,7 +807,8 @@ impl Fields {
         for s in &p.setters {
             let bodies = std::iter::once(&s.writes).chain(s.els.iter().map(|(_, w)| w));
             for ws in bodies {
-                for (tgt, prop, _) in ws {
+                for (tgt, field, _) in ws {
+                    let prop = &crate::syntax::written(field).to_string();
                     if tgt != "this" || prop.is_empty() { continue; }                                            // only a class-known write (`this.<prop>`)
                     if !prop.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { continue; }                 // a computed/dynamic name: not a definite property
                     if crate::vm::vm_provided(prop).is_some() || prop == "parents" || self.engine_props.contains(prop) { continue; }
@@ -868,7 +896,7 @@ impl Fields {
         let mut homes: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         for p in self.packs.values() {
             for g in &p.getters { defined.insert((g.cls.clone(), g.prop.clone())); homes.insert((g.cls.clone(), g.prop.clone())); }
-            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); homes.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.clone())); } } }
+            for s in &p.setters { defined.insert((s.cls.clone(), s.prop.clone())); homes.insert((s.cls.clone(), s.prop.clone())); for (_, pr, _) in &s.writes { let pr = crate::syntax::written(pr); if !pr.is_empty() && pr.chars().all(|c| c.is_alphanumeric() || c == '_') { defined.insert((s.cls.clone(), pr.to_string())); } } }
         }
         loop {
             let mut moved = false;
@@ -1011,6 +1039,8 @@ impl Fields {
             for g in &getters { let e = m.entry(g.cls.clone()).or_default(); if !e.0.contains(&g.prop) { e.0.push(g.prop.clone()); } }
             for s in &setters { m.entry(s.cls.clone()).or_default().1.push((s.prop.clone(), s.name.clone())); }
             *self.members.write().unwrap_or_else(|e| e.into_inner()) = m;
+            *self.verbs.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].verbs.iter().cloned()).collect();
+            *self.props.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].props.iter().cloned()).collect();
         }
         {   // E2 (`structure(cls)`): the same classes with the PACK that OWNS each definition, so a model that may only author packs sees the graph's shape and who owns it
             let mut fac: HashMap<String, crate::vm::Facet> = HashMap::new();
@@ -1189,7 +1219,7 @@ impl Fields {
     }
 
     /// A new round: what the field wrote so far is forgotten (the loop guard, the first-write claims of the layers).
-    fn new_round(&mut self) { self.visited.clear(); self.claimed.clear(); self.flips.clear(); }
+    fn new_round(&mut self) { self.visited.clear(); self.claimed.clear(); self.appended.clear(); self.flips.clear(); }
 
 
     // ---- the class `Error` (docs/c1f-error.md) ----------------------------------------------------------------------------------------
@@ -1829,7 +1859,7 @@ impl Fields {
     }
 
     /// Row 4: a dial was written -> its guard setter (a bad value goes back to the last accepted one). The recall
-    /// PIPELINE is c1f (membrane/packs/mentions.c1f `SemText.recall`); the engine keeps only these dials.
+    /// PIPELINE is the builtin `recall(ask)` (src/recall.rs); the engine keeps these dials.
     fn recall_on(&mut self, core: &mut Core, work: &mut VecDeque<Write>, w: &Write, seq: &mut i64, now: f64) {
         if w.eid != crate::recall::DIALS { return; }
         if !crate::recall::guard(&w.prop, &w.new) {
@@ -1894,7 +1924,7 @@ impl Fields {
         // equal recompute does not.
         {
             let cls = core.docs.get(eid).map(|e| e.cls.clone()).unwrap_or_default();
-            if self.uncovered.contains(&(cls.clone(), prop.to_string())) {
+            if self.uncovered.read().unwrap_or_else(|e| e.into_inner()).contains(&(cls.clone(), prop.to_string())) {
                 let old = core.docs.get(eid).and_then(|d| d.props.get(prop));
                 if old != Some(&new) {
                     self.sink_seq += 1;
@@ -1925,6 +1955,16 @@ impl Fields {
 
     /// A receipt that a setter wrote nothing (an error in a condition): recorded, and written as `refused` on the
     /// entity. Not queued: it triggers nothing.
+    /// the refusal of a write whose value is not of the property's declared type (`PROP Class.name: type`), None when it fits, is a clear, or the property has no declaration
+    /// whether any class declares a type for a property of this name (a cheap test before an entity is looked up)
+    pub fn declares_prop(&self, prop: &str) -> bool { self.props.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.prop == prop) }
+    pub fn prop_type_error(&self, core: &Core, eid: &str, prop: &str, new: &J) -> Option<String> {
+        if new.is_null() { return None; }
+        let ps = self.props.read().unwrap_or_else(|e| e.into_inner());
+        let cl = core.docs.get(eid)?.class_names();
+        let p = ps.iter().find(|p| p.prop == prop && cl.iter().any(|c| c.eq_ignore_ascii_case(&p.cls)) && !value_fits(&p.ty, new, core))?;
+        Some(format!("{eid}.{prop} is {} {}: {} was refused", if matches!(p.ty, crate::syntax::VerbType::Class(_)) { "an existing" } else { "a" }, p.ty.name(), new))
+    }
     fn receipt(&mut self, core: &mut Core, eid: &str, writer: &str, reason: String, refused: J, seq: &mut i64, now: f64) {
         self.last = Some(Err(reason.clone()));
         self.refusals.push(json!({"eid": eid, "prop": "", "refused": refused, "writer": writer, "reason": reason}));
@@ -1938,9 +1978,20 @@ impl Fields {
         core.hear(r, None, now);
     }
 
+    /// `outbox` of the writer `eid` moves by `by` (a write sent: +1; the owner's answer, or its leaving: -1): a derived write, as `refused` is, that wakes what reads it.
+    pub fn outbox_move(&mut self, core: &mut Core, eid: &str, by: i64, seq: &mut i64, now: f64) {
+        if !core.docs.contains_key(eid) { return }
+        let n = { let n = self.outbox.entry(eid.to_string()).or_insert(0); *n = (*n + by).max(0); *n };
+        *seq += 1;
+        let r = Write { eid: eid.into(), prop: "outbox".into(), new: json!(n), old: J::Null, writer: "field:setter-error".into(), chain: json!({}), seq: *seq };
+        self.out.push(json!({"eid": r.eid, "prop": r.prop, "new": r.new, "writer": r.writer}));
+        core.hear(r, None, now);
+        self.mark(eid, "outbox");
+    }
+
     /// A write from outside the engine that the host refuses (a `v` that is not a list of numbers, the wrong dimension): the receipt on the entity, as a setter's refusal.
     pub fn refuse_outside(&mut self, core: &mut Core, eid: &str, reason: String, now: f64, seq: &mut i64) {
-        if core.docs.contains_key(eid) { self.receipt(core, eid, "door", reason, J::Null, seq, now); }
+        if core.docs.contains_key(eid) { self.receipt(core, eid, "door", reason, J::Null, seq, now); self.mark(eid, "refused"); }   // what reads `refused` is computed again
     }
 
     /// Is `prop` one of the verbs the drivers run (drivers::VERBS) on this entity's class?
@@ -1961,6 +2012,8 @@ impl Fields {
             }
         } else { new };
         if core.docs.get(eid).map(|e| e.props.get(prop) == Some(&new)).unwrap_or(false) { return; }   // idempotent
+        // a declared property type (`PROP Class.name: type`, docs/cliffvm.md in membrane): a value of another type is refused with a receipt; a clear is always allowed
+        if let Some(why) = self.prop_type_error(core, eid, prop, &new) { self.receipt(core, eid, writer, why, new, seq, now); return; }
         // a driver verb (`Request.send`, `Command.run`, ...) is a COMMAND, not a state: each write of it is one effect, run in write order, and the slot is consumed
         // at once. The loop check guards state that could cycle inside a cascade; two commands in one cascade (two producers sending to one stream) are both run.
         let check = check && !Self::is_driver_verb(core, eid, prop);
@@ -2162,6 +2215,11 @@ impl Fields {
     pub fn link_forget(&mut self, core: &mut Core, prefix: &str) { core.forget_replicas(prefix); self.link.forget_prefix(prefix); }
 
     /// Apply what the owner sent about `eid` (docs/graph-link.md, section 15b) as outside writes in ONE round. `Props` is a delta; the readers recompute.
+    /// A read of another namespace's entity that stayed pending past its time reads differently now (`Core::timed_out`): the getters that read it run again.
+    pub fn wake_read(&mut self, core: &mut Core, host: &dyn Host, eid: &str, prop: &str, now: f64, seq: &mut i64) {
+        self.mark(eid, prop);
+        self.settle(core, host, now, seq);
+    }
     pub fn apply_val(&mut self, core: &mut Core, host: &dyn Host, eid: &str, rev: f64, val: LinkVal, now: f64, seq: &mut i64) {
         use crate::link::{Replica, ReplicaState};
         let waking = self.link.props_of(eid);   // what is waiting on this entity (pending, absent, refused) wakes on any change of its state
@@ -2351,6 +2409,8 @@ impl Fields {
         self.compute_dirty_of(core, host, work, &w.eid, now, seq);
         self.driver_effect(core, work, &w, now, seq);
         self.mark(&w.eid, &w.prop);
+        // a property the entity did not hold is a change of its names: what read `meta` of it (tracked as a read of `parents`) runs again
+        if w.old.is_null() && !w.new.is_null() { self.mark(&w.eid, "parents"); }
         if w.prop == crate::vm::VECTOR_PROP { if let Some(c) = core.docs.get(&w.eid).map(|e| e.cls.clone()).filter(|c| core.is_mapped(c)) { self.mark_key(&(crate::vm::VECTORS_READ.to_string(), c)); } }
         // a `parents` write names kinds the entity did not have at its birth: the getters of those kinds are computed in this round (a getter
         // that gets a value then is an ordinary change: its setters fire)
@@ -2376,15 +2436,40 @@ impl Fields {
             if self.learn.is_some() { self.learn_on(core, host, work, &w, seq, now); }
             if self.adapters { self.adapters_on(core, work, &w, seq, now); }
             if self.recall { self.recall_on(core, work, &w, seq, now); }
+            let addition = self.additions.remove(&w.seq);
+            let key = self.keyed.remove(&w.seq);
+            // an addition or a key: the property holds just that while its handler runs
+            if addition || key.is_some() { if let Some(d) = core.docs.get_mut(&w.eid) { d.props.insert(w.prop.clone(), w.new.clone()); } }
+            // a value WRITTEN to a property is what it holds now: the failure its getter left goes, so the handlers read the value, not the error
+            if !w.new.is_null() && !w.writer.starts_with("field:getter:") && w.writer != "field:rebuild" { self.set_failure(core, &w.eid, &w.prop, None, seq, now); }
             if w.writer.starts_with(DIRECT) { return; }   // rule 6: an own-name store bypasses the setters (getters above still ran)
+            // A DICT WRITTEN WHOLE to a property with a keyed handler writes those keys, one write each; the keys it does not name are untouched
+            if !addition && key.is_none() && !w.writer.starts_with("field:getter:") && w.writer != "field:rebuild" {
+                if let J::Object(m) = &w.new {
+                    if self.setters.iter().any(|s| !s.key.is_empty() && s.prop == w.prop && core.is_a(host, &w.eid, &s.cls)) {
+                        if let Some(d) = core.docs.get_mut(&w.eid) { d.props.remove(&w.prop); }
+                        for (k, v) in m {
+                            if !self.visited.insert((w.eid.clone(), format!("{}[{k}]", w.prop))) { continue; }
+                            let mut one = serde_json::Map::new();
+                            one.insert(k.clone(), v.clone());
+                            self.emit_unchecked(core, work, &w.eid, &w.prop, J::Object(one), &w.writer, seq, now);
+                            self.keyed.insert(*seq, k.clone());
+                        }
+                        for gi in self.getters_of(core, &w.eid) { if self.getters[gi].prop == w.prop { self.dirty.insert((self.glevel[gi], w.eid.clone(), gi)); } }
+                        return;
+                    }
+                }
+            }
             let hits: Vec<usize> = (0..self.setters.len())
-                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls)).collect();
+                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && self.setters[i].on_append == addition && self.setters[i].key.is_empty() == key.is_none()).collect();
+            let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
                 let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &self.setters[i].prop, &self.setters[i].pack);   // eval accounting (stats.rs)
                 let name = self.setters[i].name.clone();
                 let st_now = self.setters[i].clone();
                 if self.record_setters { core.rec_begin(); self.rec_writes = Some(vec![]); }   // the read and write sets of THIS run (docs/waves.md, 5c)
+                self.key_bind = key.as_ref().map(|k| (st_now.key.clone(), k.clone()));
                 let chosen = self.choose_branch(core, &w.eid, &st_now, now, seq);
                 let Some(writes) = chosen else { self.finish_record(core, &w, &name, i, false); continue };
                 let pack = self.setters[i].pack.clone();
@@ -2392,7 +2477,9 @@ impl Fields {
                 let (writes0, receipts0) = (self.writes, self.receipt_n);
                 let outer = std::mem::replace(&mut self.below, st_now.below.clone());
                 self.undo = Some(Undo { writes: vec![], births: vec![], receipts: vec![], work: work.len(), out: self.out.len(), seq: *seq });
-                let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &[], now, seq);
+                self.run_no += 1;
+                let bound: Vec<(String, crate::vm::Item)> = self.key_bind.iter().map(|(n, k)| (n.clone(), crate::vm::Item::Val(json!(k)))).collect();
+                let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &bound, now, seq);
                 self.below = outer;
                 let undo = self.undo.take();
                 self.finish_record(core, &w, &name, i, true);
@@ -2412,6 +2499,8 @@ impl Fields {
                     }
                 }
             }
+            // a property written through an `on-write` is its getter's again: it is computed from its sources now
+            if recompute { for gi in self.getters_of(core, &w.eid) { if self.getters[gi].prop == w.prop { self.dirty.insert((self.glevel[gi], w.eid.clone(), gi)); } } }
             self.trigger_virtual = false;
     }
 
@@ -2450,7 +2539,9 @@ impl Fields {
             J::Bool(b) => *b, J::String(s) => !s.is_empty(), J::Number(n) => n.as_f64().map_or(false, |f| f != 0.0), _ => false };
         let branches: Vec<(String, Vec<(String, String, String)>)> = std::iter::once((st.when.clone(), st.writes.clone())).chain(st.els.clone()).collect();
         for (c, wr) in branches {
-            match core.eval_json(&c, &me(eid), &[("clock", json!(now))]) {
+            let mut extra = vec![("clock", json!(now))];
+            if let Some((n, k)) = &self.key_bind { extra.push((n.as_str(), json!(k))); }
+            match core.eval_json(&c, &me(eid), &extra) {
                 Ok(v) if truthy(&v) => return Some(wr),
                 Ok(_) => {}
                 Err(e) => {
@@ -2461,6 +2552,39 @@ impl Fields {
             }
         }
         None
+    }
+
+    /// `a.p[key] = value` where `p` of `a` has a keyed handler: one write of one key, queued for that handler. -> whether it was one (else the statement is what it was: `a.p` names an entity).
+    #[allow(clippy::too_many_arguments)]
+    fn write_key(&mut self, core: &mut Core, work: &mut VecDeque<Write>, eid: &str, name: &str, target: &str, prop: &str, value: &str,
+                 vars: &[(&str, &str)], extra: &[(&str, J)], now: f64, seq: &mut i64) -> bool {
+        // the two ways it is written: `a.p['lit'] = v` parses as (a.p, lit); `a.p[expr] = v` as (a, p[expr])
+        let (base, map, key) = match prop.strip_suffix(']').and_then(|p| p.split_once('[')) {
+            Some((m, k)) if !m.is_empty() => (target, m, Err(k)),
+            _ => match target.rsplit_once('.') { Some((b, m)) => (b, m, Ok(prop)), None => return false },
+        };
+        let Some(t) = (if is_me(base) { Some(eid.to_string()) } else { core.eval_ref(base, vars, extra) }) else { return false };
+        let classes = classes_of(core, &t);
+        if !self.setters.iter().any(|s| !s.key.is_empty() && s.prop == map && classes.iter().any(|c| c.eq_ignore_ascii_case(&s.cls))) { return false; }
+        let key = match key {
+            Ok(k) => k.to_string(),
+            Err(e) => match core.eval_json(e, vars, extra) { Ok(J::String(s)) if !s.is_empty() => s, _ => { self.receipt(core, eid, name, format!("refused: {target}.{prop}: the key is not a text"), J::Null, seq, now); return true; } },
+        };
+        let v = match core.eval_value(value, vars, extra) {
+            Ok(v) if !matches!(v, crate::expr::V::Error(_)) => match crate::expr::to_json(&v) { Ok(j) => j, Err(_) => return true },
+            _ => { self.receipt(core, eid, name, format!("refused: {target}.{prop} = {value}: the value could not be computed"), J::Null, seq, now); return true; }
+        };
+        // one write per key in a round, as for a property: two handlers writing each other's keys stop
+        if !self.visited.insert((t.clone(), format!("{map}[{key}]"))) {
+            self.receipt(core, eid, name, format!("loop: {t}.{map}[{key}] was already written this round; refused {v}"), J::Null, seq, now);
+            return true;
+        }
+        let mut one = serde_json::Map::new();
+        one.insert(key.clone(), v);
+        if let Some(d) = core.docs.get_mut(&t) { d.props.remove(map); }
+        self.emit_unchecked(core, work, &t, map, J::Object(one), name, seq, now);
+        self.keyed.insert(*seq, key);
+        true
     }
 
     /// A chosen branch's writes, in order: FOR blocks run their body once per item of their list, read when the
@@ -2560,6 +2684,11 @@ impl Fields {
                 continue;
             }
             let (vars, extra) = scope(eid, &binds, now);
+            if self.write_key(core, work, eid, name, target, prop, value, &vars, &extra, now, seq) { continue; }
+            // `+=`: the mark comes off the field; the value is joined to what the property holds, below
+            let append = prop.starts_with(crate::syntax::APPEND);
+            let plain: String = crate::syntax::written(prop).to_string();
+            let prop = &plain;
             // `<target>.[<expr>] = v`: the property's name is computed (non-empty text; anything else writes nothing)
             let dynamic: String;
             let prop: &String = if let Some(inner) = prop.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
@@ -2617,6 +2746,33 @@ impl Fields {
                 }
                 Ok(v) => { if let crate::expr::V::Nil(r) = &v { nil = Some(r.clone()); } nested = crate::expr::nested_nulls(&v); match crate::expr::to_json(&v) { Ok(j) => j, Err(_) => continue } }
                 Err(e) => { self.receipt(core, eid, name, format!("error: {target}.{prop} = {value}: {}", e.strip_prefix("error: ").unwrap_or(&e)), J::Null, seq, now); continue }   // a write whose value cannot be computed says so
+            };
+            // an `on-append` takes the addition itself: nothing is joined here, but the additions of one run are one
+            let handed = append && { let t = if is_me(target) { Some(eid.to_string()) } else { core.eval_ref(target, &vars, &extra) };
+                t.map(|t| classes_of(core, &t)).map_or(false, |cl| self.setters.iter().any(|s| s.on_append && s.prop == *prop && cl.iter().any(|c| c.eq_ignore_ascii_case(&s.cls)))) };
+            let v = if !append { v } else {
+                let Some(t) = (if is_me(target) { Some(eid.to_string()) } else { core.eval_ref(target, &vars, &extra) }) else { continue };
+                if v.is_null() { continue; }
+                // what the property holds as this setter sees it: a write of it still on the way counts
+                let old = if handed {
+                    work.iter().rev().find(|w| w.eid == t && w.prop == *prop && self.additions.contains(&w.seq)).map(|w| w.new.clone()).unwrap_or(J::Null)
+                } else {
+                    work.iter().rev().find(|w| w.eid == t && w.prop == *prop).map(|w| w.new.clone())
+                        .or_else(|| core.docs.get(&t).and_then(|d| d.props.get(prop.as_str())).cloned()).unwrap_or(J::Null)
+                };
+                match (old, v) {
+                    (J::Null, v) => v,
+                    (J::String(a), J::String(b)) => J::String(a + &b),
+                    (J::Array(mut a), J::Array(b)) => { a.extend(b); J::Array(a) }
+                    (J::Number(a), J::Number(b)) => match (a.as_i64(), b.as_i64()) {
+                        (Some(x), Some(y)) if x.checked_add(y).is_some() => json!(x + y),
+                        _ => json!(a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)),
+                    },
+                    (old, v) => {
+                        self.receipt(core, eid, name, format!("refused: {target}.{prop} += {value}: {v} cannot be appended to {old} (text to text, a list to a list, a number to a number)"), J::Null, seq, now);
+                        continue;
+                    }
+                }
             };
             if let Some(k) = claim { self.claimed.insert(k, (pack.to_string(), name.to_string(), eid.to_string(), wprop.to_string())); }   // a write that was made: it is the first of its trigger's siblings
             if target == LLM_CALL {
@@ -2678,7 +2834,35 @@ impl Fields {
             } else {
                 self.last = Some(Ok((tgt.clone(), prop.clone())));
                 { let note = nil.clone().map(crate::vm::Note::Null); core.note_why(&(tgt.clone(), prop.clone()), note.as_ref()); core.set_nested(&tgt, prop, nested.clone()); }
-                self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
+                if handed {
+                    // the property holds the addition while its handler runs; a further one of this run joins the one on the way
+                    if let Some(d) = core.docs.get_mut(&tgt) { d.props.remove(prop.as_str()); }
+                    if let Some(w) = work.iter_mut().find(|w| w.eid == tgt && w.prop == *prop && self.additions.contains(&w.seq)) {
+                        w.new = v.clone();
+                        if let Some(d) = core.docs.get_mut(&tgt) { d.props.insert(prop.clone(), v.clone()); }
+                    } else {
+                        self.emit_unchecked(core, work, &tgt, prop, v.clone(), name, seq, now);
+                        self.additions.insert(*seq);
+                    }
+                } else if append {
+                    // appends accumulate: one setter run's are one write, and another TRIGGER's join them (a cycle repeats its trigger, and is refused as a loop)
+                    let trigger = (eid.to_string(), match &self.key_bind { Some((_, k)) => format!("{wprop}[{k}]"), None => wprop.to_string() });
+                    let at = (tgt.clone(), prop.clone());
+                    let joins = self.appended.get(&at).map_or(false, |(run, seen)| *run == self.run_no || !seen.contains(&trigger));
+                    if joins {
+                        self.emit_unchecked(core, work, &tgt, prop, v.clone(), name, seq, now);
+                    } else {
+                        let refused = self.refusals.len();
+                        self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
+                        if self.refusals.len() != refused { return Ok(()); }
+                    }
+                    let run = self.run_no;
+                    let e = self.appended.entry(at).or_default();
+                    e.0 = run;
+                    e.1.insert(trigger);
+                } else {
+                    self.emit(core, work, &tgt, prop, v.clone(), name, seq, now);
+                }
             }
             if let Some(n) = grant {
                 if core.docs.get(&tgt).and_then(|e| e.props.get("privileged")) == Some(&v) { self.note_grant(&n, v == json!(true), &format!("pack:{}:{}", pack, name)); }
@@ -2694,6 +2878,7 @@ impl Fields {
         let ns = tgt.split_once("::").map_or("", |x| x.0).to_string();
         if !core.linked.contains(&ns) { self.receipt(core, eid, name, format!("refused: {ns} is not connected: nothing owns {tgt}, the write was not made"), J::Null, seq, now); return true }
         self.fwd.push((tgt.to_string(), prop.to_string(), value, eid.to_string()));
+        self.outbox_move(core, eid, 1, seq, now);
         true
     }
 
@@ -2798,6 +2983,21 @@ impl Fields {
             if !crate::drivers::VERBS.iter().any(|(c, v)| *c == cls && *v == w.prop) { return; }
             let mut props = core.docs.get(&w.eid).map(|e| e.props.clone()).unwrap_or_default();
             self.emit_unchecked(core, work, &w.eid, &w.prop.clone(), json!(""), "direct:consumed", seq, now);
+            // a declared signature (`VERB Class.verb(args)`, docs/cliffvm.md in membrane): a write that does not match is refused with a receipt that names the argument
+            let mut given = None;   // a declared verb's write with no `id` is given one (`<verb>-<n>`): the receipt echoes it
+            if let Some(sig) = self.packs.values().flat_map(|p| p.verbs.iter()).find(|v| v.cls == cls && v.verb == w.prop) {
+                if w.new.is_object() && w.new.get("id").map_or(true, |i| i.is_null()) {
+                    let mut n = w.new.clone();
+                    n["id"] = json!(format!("{}-{}", w.prop, *seq));
+                    given = Some(n);
+                }
+                if let Err(why) = check_verb(sig, given.as_ref().unwrap_or(&w.new), core) {
+                    let id = given.as_ref().unwrap_or(&w.new).get("id").cloned().unwrap_or(J::Null);
+                    let rec = json!({"id": id, "status": "error", "rc": 2, "head": format!("refused: {why}")});
+                    self.emit_unchecked(core, work, &w.eid, &format!("{}_result", w.prop), rec, "driver:refused", seq, now);
+                    return;
+                }
+            }
             if cls == "SqlQuery" {
                 // the Sql driver (sqldrv.rs): the same id as the run noted last is the same run (no second one); a new id runs
                 let id = w.new.get("id").cloned().unwrap_or(J::Null);
@@ -2825,7 +3025,7 @@ impl Fields {
                 self.emit_unchecked(core, work, &w.eid, &format!("{}_result", w.prop), rec, "driver:refused", seq, now);
                 return;
             }
-            if let Some(st) = &core.store { crate::drivers::effect(st, &w.eid, &cls, &w.prop, &w.new, &props); }
+            if let Some(st) = &core.store { crate::drivers::effect(st, &w.eid, &cls, &w.prop, given.as_ref().unwrap_or(&w.new), &props); }
         }
         #[cfg(not(feature = "store"))]
         { let _ = (core, work, w, now, seq); }
@@ -2874,4 +3074,42 @@ impl Fields {
         v.push(("fields.refusals".into(), self.refusals.len() as u64, self.refusals.iter().map(jsize).sum()));
         v
     }
+}
+
+/// Does the object written on a declared verb match its signature? (`VERB` lines, docs/cliffvm.md in membrane.) `id` is the receipt's and is never declared.
+/// whether a value has the declared type (a verb argument's or a property's)
+fn value_fits(t: &crate::syntax::VerbType, v: &J, core: &Core) -> bool {
+    use crate::syntax::VerbType;
+    match t {
+        VerbType::Text => v.is_string(),
+        VerbType::Number => v.is_number(),
+        VerbType::Bool => v.is_boolean(),
+        VerbType::Object => v.is_object(),
+        VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| value_fits(i, x, core))),
+        VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {
+            c == "Entity" || e.cls == *c || e.props.get("parents").and_then(|p| p.as_array()).map_or(false, |p| p.iter().any(|x| x.as_str() == Some(&format!("cls:{c}"))))
+        }),
+    }
+}
+
+fn check_verb(sig: &crate::syntax::VerbSig, new: &J, core: &Core) -> Result<(), String> {
+    use crate::syntax::VerbType;
+    let o = new.as_object().ok_or_else(|| "the value is not an object".to_string())?;
+    for k in o.keys() {
+        // `id` is the receipt's; `why` and `context` are the reasoning every model tool carries: the drivers ignore them
+        if !matches!(k.as_str(), "id" | "why" | "context") && !sig.args.iter().any(|a| &a.name == k) { return Err(format!("unknown argument `{k}`")); }
+    }
+    let fits = value_fits;
+    for a in &sig.args {
+        match o.get(&a.name).filter(|v| !v.is_null()) {
+            None if a.required => return Err(format!("missing the argument `{}`", a.name)),
+            None => {}
+            Some(v) if fits(&a.ty, v, core) => {}
+            Some(_) => return Err(match &a.ty {
+                VerbType::Class(c) => format!("`{}` is not an existing {c}", a.name),
+                t => format!("`{}` is not {}{}", a.name, if matches!(t, VerbType::Text) { "" } else if matches!(t, VerbType::Object) { "an " } else { "a " }, t.name()),
+            }),
+        }
+    }
+    Ok(())
 }

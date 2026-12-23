@@ -88,3 +88,44 @@ fn a_read_of_a_namespace_nobody_is_linked_to_says_so_instead_of_waiting_for_ever
     h.pump();
     assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("not connected"), "the link went: the read says so: {}", h.get("Box:a", "why"));
 }
+
+const WAIT_PACK: &str = "PACK w 1\nBox.why getter: str(why(${'p7a1b2c3d::Shell:main'}['view']))\nBox.names getter: meta('p7a1b2c3d::Shell:main')['properties']\n";
+fn waiting(pending_s: f64) -> Host {
+    let mut o = Options::new(None); o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("w", WAIT_PACK).unwrap();
+    h.set_linked("p7a1b2c3d", true);
+    h.set_pending_s(pending_s);
+    h.born("Box:a", "Box", props(json!({"n": 1})), "person");
+    h.pump();
+    h
+}
+fn after(h: &Host, secs: f64) { std::thread::sleep(std::time::Duration::from_secs_f64(secs)); h.pump(); }
+
+#[test]
+fn a_read_that_stays_pending_past_the_pending_time_reads_as_a_timeout_and_the_owners_value_replaces_it() {
+    let h = waiting(0.05);
+    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "{}", h.get("Box:a", "why"));
+    after(&h, 0.15);
+    let w = h.get("Box:a", "why");
+    assert!(w.as_str().unwrap_or("").contains("timeout: p7a1b2c3d::Shell:main.view did not answer"), "{w}");
+    feed(&h, "p7a1b2c3d::Shell:main", json!({"view": "chat"}), 1.0);
+    assert_eq!(h.get("Box:a", "why"), json!("None"), "the owner's value replaces the timeout");
+}
+
+#[test]
+fn an_owner_that_publishes_wait_s_is_given_that_long_for_its_entity() {
+    let h = waiting(0.05);
+    feed(&h, "p7a1b2c3d::Shell:main", json!({"wait_s": 60.0}), 1.0);   // the owner is alive and says its answer takes long
+    after(&h, 0.15);
+    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "{}", h.get("Box:a", "why"));
+}
+
+#[test]
+fn the_owners_names_list_a_property_whose_value_has_not_come_yet() {
+    let h = waiting(30.0);
+    feed(&h, "p7a1b2c3d::#meta:Shell:main", json!({"meta": {"class": "Shell", "parents": ["Shell"], "properties": ["view", "n"], "getters": [], "setters": []}}), 1.0);
+    feed(&h, "p7a1b2c3d::Shell:main", json!({"n": 3}), 1.0);
+    assert_eq!(h.get("Box:a", "names"), json!(["view", "n"]), "the owner names `view`: it is on its way, and reads pending");
+    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("pending"), "{}", h.get("Box:a", "why"));
+}

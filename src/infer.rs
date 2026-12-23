@@ -480,6 +480,8 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "lower" | "strip" | "plain" | "unspeak" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::text() }
         "replace" => { if ar(3, 3) { for i in 0..3 { chk(i, Acc::Text); } } Ty::text() }
         "startswith" | "endswith" => { if ar(2, 2) { chk(0, Acc::Text); chk(1, Acc::Text); } Ty::bool() }
+        "dict" => { ar(1, 1); Ty::any() }
+        "split" => { ar(2, 2); Ty::list(Ty::text()) }
         "keys" => { ar(1, 1); Ty::list(Ty::text()) }
         "eval" => { ar(2, 2); Ty::any() }   // the value of a block of text: Any
         "reads" => { if ar(1, 1) { chk(0, Acc::Text); } Ty::dict() }   // {getter: [cells it read]}
@@ -659,7 +661,7 @@ pub fn infer_packs(texts: &[&str]) -> Result<Vec<(String, PackReport)>, String> 
                     if tgt == crate::fields::LLM_CALL { continue; }
                     if field == crate::syntax::CTOR || field == crate::syntax::KILL { continue; }   // a constructor writes no property: its arguments are typed above
                     let c = target_class(tgt, &st.cls, &env);
-                    let e = writes.entry(format!("{}.{}", c, field)).or_insert_with(Ty::never);
+                    let e = writes.entry(format!("{}.{}", c, crate::syntax::written(field))).or_insert_with(Ty::never);
                     *e = e.join(&t);
                 }
             }

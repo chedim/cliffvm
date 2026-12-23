@@ -101,3 +101,30 @@ fn a_constructor_aimed_at_a_namespace_with_no_link_is_refused_on_the_writer() {
     assert!(h.get("Box:a", "refused").to_string().contains("not connected"), "the writer is told: {}", h.get("Box:a", "refused"));
     assert!(!h.snapshot().contains_key("p7a1b2c3d::Note:x"), "and nothing was made");
 }
+
+// ---- a writer knows what is still on its way: `outbox` counts its forwarded writes the owner has not answered ---------------------------------------------------------------------------------------
+#[test]
+fn the_writer_counts_its_forwarded_writes_until_the_owner_answers_each() {
+    let h = seat(true);
+    assert!(h.get("Box:a", "outbox").is_null() || h.get("Box:a", "outbox") == json!(0));
+    h.write("Box:a", "go", json!(1), "person");
+    h.pump();
+    h.write("Box:a", "go", json!(2), "person");
+    h.pump();
+    assert_eq!(h.get("Box:a", "outbox"), json!(2), "two writes are on their way");
+    h.answered("Box:a");
+    h.pump();
+    assert_eq!(h.get("Box:a", "outbox"), json!(1), "one answered ok");
+    h.refuse("Box:a", "refused: argv is not writable".to_string());
+    h.pump();
+    assert_eq!(h.get("Box:a", "outbox"), json!(0), "one refused: nothing is left on its way");
+    assert!(h.get("Box:a", "refused").to_string().contains("argv is not writable"), "and the writer is told");
+}
+
+#[test]
+fn a_write_refused_at_once_is_never_counted() {
+    let h = seat(false);
+    h.write("Box:a", "go", json!(1), "person");
+    h.pump();
+    assert!(h.get("Box:a", "outbox").is_null() || h.get("Box:a", "outbox") == json!(0), "nothing was sent: {:?}", h.get("Box:a", "outbox"));
+}

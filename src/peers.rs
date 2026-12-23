@@ -147,6 +147,14 @@ impl State for SeatState<'_> {
 }
 fn foreign(eid: &str) -> bool { eid.split_once("::").map_or(false, |(ns, _)| ns != "membrane") }
 
+/// The PATH of the programs the seat starts: the seat's own folder first (where `cargo install` or the dist folder puts the graphlink peers), then the PATH it was started with.
+fn path_with_own_dir() -> Option<std::ffi::OsString> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let mut paths = vec![dir];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    std::env::join_paths(paths).ok()
+}
+
 /// The process of a declared peer (`run` in the fact `peers`): started by the seat, started again after the owner's wait when it exits, given up on after the owner's number of restarts. The
 /// count starts again from zero when a process had stayed up the owner's time. Every number is the owner's; there are no defaults.
 struct Supervisor { argv: Vec<String>, wait: Duration, max: u64, reset: Duration, child: Option<std::process::Child>, started: Instant, restarts: u64, restart_at: Option<Instant>, gave_up: bool }
@@ -170,6 +178,7 @@ impl Supervisor {
     /// Start the process; it learns who started it (`GRAPHLINK_PARENT`), so a program such as the bridge can end with the seat. A start that fails counts like a process that exits.
     fn start(&mut self, name: &str) {
         let mut cmd = std::process::Command::new(&self.argv[0]);
+        if let Some(path) = path_with_own_dir() { cmd.env("PATH", path); }   // a peer installed next to the seat is named by its bare name
         cmd.args(&self.argv[1..]).env("GRAPHLINK_PARENT", std::process::id().to_string()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
         match cmd.spawn() {
             Ok(c) => { self.child = Some(c); self.started = Instant::now(); }
@@ -208,6 +217,11 @@ pub struct Peers {
     /// the namespaces a routed peer has already been made for, and the ones that failed (tried once, not every turn)
     routed: BTreeSet<String>,
     route_failed: HashSet<String>,
+    /// the peers the `Peer:<name>` entities made (docs/graph-link.md, section 18: a peer is an entity): name -> (the number it was made as, the entry it was made from); the peers of the fact are not here
+    managed: HashMap<String, (u64, J)>,
+    /// the entries the seat could not make, so that one is not tried again every turn
+    failed: HashMap<String, J>,
+    next_gen: u64,
 }
 
 /// The door secret's pieces (the `PeerAuth` the caller hands `from_fact`), kept so a route can mint a peer's token the same way a declared peer's is.
@@ -381,7 +395,7 @@ impl Peers {
             list.push(peer);
             if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&name); }
         }
-        Ok(Peers { list, wanted: BTreeMap::new(), seat_ns: seat_ns.to_string(), auth, routes, routed: BTreeSet::new(), route_failed: HashSet::new() })
+        Ok(Peers { list, wanted: BTreeMap::new(), seat_ns: seat_ns.to_string(), auth, routes, routed: BTreeSet::new(), route_failed: HashSet::new(), managed: HashMap::new(), failed: HashMap::new(), next_gen: 0 })
     }
 
     /// A namespace the engine reads that no peer owns and a route covers: make the routed peer now and start its bridge (which dials the router and seeks the namespace). Once per namespace; a
@@ -414,6 +428,55 @@ impl Peers {
         }
     }
 
+    /// The names of the peers the driver holds, in the order they were made.
+    pub fn names(&self) -> Vec<String> { self.list.iter().map(|p| p.name.clone()).collect() }
+    /// The number a peer made from an entity was made as (a new number for a changed entry); `None` for a peer of the fact or no peer.
+    pub fn generation(&self, name: &str) -> Option<u64> { self.managed.get(name).map(|m| m.0) }
+
+    /// A peer is an entity: make the list agree with the `Peer:<name>` entities that have an `entry`. A new entry makes the peer, a changed one replaces it (the old program stops first), an
+    /// entity that is gone stops the peer it made; an entry the seat cannot make is `refused` on the entity (once per entry). The peers of the fact are never touched.
+    fn entities(&mut self, h: &Host) {
+        let mut wanted: BTreeMap<String, (String, J)> = BTreeMap::new();
+        for eid in h.eids_with_prefix("Peer:") {
+            let n = eid["Peer:".len()..].to_string();
+            if n.is_empty() || n.contains(':') { continue; }
+            let entry = h.get(&eid, "entry");
+            if !entry.is_null() { wanted.insert(n, (eid, entry)); }
+        }
+        let gone: Vec<String> = self.managed.keys().filter(|n| !wanted.contains_key(*n)).cloned().collect();
+        for n in gone {
+            if let Some(i) = self.list.iter().position(|p| p.name == n) { let mut p = self.list.remove(i); p.go(h); }
+            self.managed.remove(&n);
+        }
+        self.failed.retain(|n, _| wanted.contains_key(n));
+        for (n, (eid, entry)) in wanted {
+            if self.managed.get(&n).map(|m| &m.1) == Some(&entry) || self.failed.get(&n) == Some(&entry) { continue; }
+            let made = (|| -> Result<Peer, String> {
+                let o = entry.as_object().ok_or_else(|| format!("peers: the `entry` of {eid} must be an object, one item of the fact peers"))?;
+                if o.get("name").and_then(J::as_str) != Some(n.as_str()) { return Err(format!("peers: the `name` of the entry must be {n:?}, the name of {eid}")); }
+                if self.list.iter().any(|p| p.name == n) && !self.managed.contains_key(&n) { return Err(format!("peers: {n:?} is a peer of the fact, it is not changed here")); }
+                if let Some(i) = self.list.iter().position(|p| p.name == n) { let mut p = self.list.remove(i); p.go(h); }   // a changed entry: the old program stops first
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                build_peer(&self.seat_ns, o, self.auth.as_ref(), now, epoch_now())
+            })();
+            match made {
+                Ok(mut peer) => {
+                    if let Some(sup) = peer.sup.as_mut() { sup.start(&n); }
+                    self.list.push(peer);
+                    self.next_gen += 1;
+                    self.managed.insert(n.clone(), (self.next_gen, entry));
+                    self.failed.remove(&n);
+                    if !h.get(&eid, "refused").is_null() { h.write(&eid, "refused", J::Null, "peers"); }
+                }
+                Err(e) => {
+                    self.managed.remove(&n);
+                    self.failed.insert(n.clone(), entry);
+                    h.write(&eid, "refused", json!(e), "peers");
+                }
+            }
+        }
+    }
+
     /// One turn of every peer: take the frames that arrived, tell the engine what they mean, answer. Never waits.
     pub fn pump(&mut self, h: &Host) {
         // what the engine reads from other namespaces, since the last turn
@@ -424,6 +487,7 @@ impl Peers {
             if let Some(e) = self.wanted.get_mut(eid) { let drop: Vec<&str> = n["props"].as_array().into_iter().flatten().filter_map(J::as_str).collect(); e.retain(|p| !drop.contains(&p.as_str())); if e.is_empty() { self.wanted.remove(eid); } }
         }
         // a namespace the engine reads that no peer owns: make the routed peer for it now (the host resolver)
+        self.entities(h);
         self.route_new();
         // the writes setters made to entities of other namespaces: each goes to the peer that owns the namespace (the id on the wire has its namespace, as every other op)
         let mine: Vec<String> = self.list.iter().filter_map(|p| p.ns.clone()).collect();
@@ -583,7 +647,7 @@ impl Peer {
             Event::Op(Op::Resync { have }) => { if let Some(r) = self.run2.as_mut() { r.owner.resync(&have, &SeatState { h, revs: &r.revs }); } }
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
-            Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { if let Some(why) = refused { h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }); } } }
+            Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { match refused { Some(why) => h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }), None => h.answered(&by) } } }
             // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` of the rows the peer SUBSCRIBED to (its interest), BOUNDED (the newest 128, each `new` clipped): the feed is the whole graph and a mind does not want the seat's churn, and a page of the whole ring cannot cross the link
             Event::Op(Op::Changes { qid, since }) => {
                 let mut rows: Vec<J> = h.feed(since as i64).into_iter().filter(|r| {

@@ -96,6 +96,11 @@ impl LazyCache {
     }
     pub fn clear(&mut self) { self.entries.clear(); self.subs.clear(); }
 }
+/// The declared verb signatures of the active packs (`VERB` lines), shared with the engine: what `meta(eid)` lists as `verbs`.
+pub type VerbsMap = std::sync::Arc<std::sync::RwLock<Vec<crate::syntax::VerbSig>>>;
+/// the uncovered getters, `(class, prop)`: shared between `Fields` (which computes them at each compose) and `meta`
+pub type PropsMap = std::sync::Arc<std::sync::RwLock<Vec<crate::syntax::PropSig>>>;
+pub type UncoveredMap = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<(String, String)>>>;
 pub type MembersMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Vec<String>, Vec<(String, String)>)>>>;
 /// E2 (the read path, `structure(cls)`): a class's definitions and the PACK that owns each -- what a model that may only author packs needs to see the graph's shape and ownership.
 pub struct Facet { pub owner: String, pub getters: Vec<(String, String)>, pub setters: Vec<(String, String, String)> }
@@ -282,6 +287,9 @@ pub struct Core {
     /// the namespaces some link is up to (a peer said hello; a page is talking): a write to another namespace's entity is carried only to one of these
     pub linked: std::collections::BTreeSet<String>,
     pub foreign_reads: crate::fastmap::Locked<std::collections::BTreeSet<(String, String)>>,
+    /// how long a read of another namespace may stay `pending` (seconds, `Host::set_pending_s`), and the reads that stayed past it: they read `refused: timeout: ...` until the owner's value comes (docs/graph-link.md, "A pending has a deadline")
+    pub pending_s: f64,
+    pub timed_out: std::collections::BTreeSet<(String, String)>,
     /// THE AUTHORED CHANGE FEED (#1143): the writes the seat DECIDED on - outside (person/host/driver/link) and a setter's - since the run began, as `{seq, eid, prop, new, by}`.
     /// RAM only (a ring, 4096), never journalled; a getter's recompute and a VIRTUAL entity are NOT changes. `changes(since)` reads it (the mind's window).
     pub changes: std::collections::VecDeque<serde_json::Value>,
@@ -302,6 +310,9 @@ pub struct Core {
     pub clock: std::sync::atomic::AtomicU64,
     pub storage: StorageMap,
     pub members: MembersMap,
+    pub verbs: VerbsMap,
+    pub uncovered: UncoveredMap,
+    pub props: PropsMap,
     pub facets: FacetMap,
     /// the lazy getters (shared with the field) and their parsed expressions: a read of a property the entity does not hold evaluates the one that applies, in the reader's own evaluation
     pub lazy: LazyMap,
@@ -510,12 +521,29 @@ impl<'a> expr::World for View<'a> {
         let mut props: Vec<String> = e.props.keys().filter(|k| !getters.contains(k) && !matches!(k.as_str(), "parents" | "failed")).cloned().collect();
         props.sort();
         let list = |v: Vec<String>| V::List(v.into_iter().map(V::Str).collect());
+        // the declared verbs (`VERB Class.verb(args)`) of the entity's classes, each with its arguments and doc
+        let verbs: Vec<V> = {
+            let vs = self.core.verbs.read().unwrap_or_else(|x| x.into_inner());
+            let cl = e.class_names();
+            vs.iter().filter(|v| cl.iter().any(|c| c.eq_ignore_ascii_case(&v.cls))).map(|v| V::Dict(vec![
+                ("verb".into(), V::Str(v.verb.clone())),
+                ("doc".into(), V::Str(v.doc.clone())),
+                ("args".into(), V::List(v.args.iter().map(|a| V::Dict(vec![
+                    ("name".into(), V::Str(a.name.clone())), ("type".into(), V::Str(a.ty.name())), ("required".into(), V::Bool(a.required)),
+                    ("default".into(), match &a.default { None | Some(serde_json::Value::Null) => V::None, Some(serde_json::Value::Bool(b)) => V::Bool(*b), Some(serde_json::Value::Number(n)) => V::Float(n.as_f64().unwrap_or(0.0)), Some(serde_json::Value::String(t)) => V::Str(t.clone()), Some(_) => V::None }),
+                ])).collect())),
+                ("schema".into(), crate::syntax::verb_schema(v)),
+            ])).collect()
+        };
         V::Dict(vec![
             ("class".into(), self.attr(eid, "cls")),
-            ("parents".into(), list(classes)),
+            ("parents".into(), list(classes.clone())),
             ("properties".into(), list(props)),
+            ("uncovered".into(), { let u = self.core.uncovered.read().unwrap_or_else(|x| x.into_inner()); list(getters.iter().filter(|g| classes.iter().any(|c| u.iter().any(|(uc, up)| uc.eq_ignore_ascii_case(c) && up == *g))).cloned().collect()) }),
+            ("types".into(), { let ps = self.core.props.read().unwrap_or_else(|x| x.into_inner()); V::List(ps.iter().filter(|p| classes.iter().any(|c| c.eq_ignore_ascii_case(&p.cls))).map(|p| V::Dict(vec![("prop".into(), V::Str(p.prop.clone())), ("type".into(), V::Str(p.ty.name()))])).collect()) }),
             ("getters".into(), list(getters)),
             ("setters".into(), V::List(setters.into_iter().map(|(p, n)| V::Dict(vec![("prop".into(), V::Str(p)), ("name".into(), V::Str(n))])).collect())),
+            ("verbs".into(), V::List(verbs)),
         ])
     }
 
@@ -596,6 +624,23 @@ impl<'a> expr::World for Traced<'a> {
     fn structure(&self, cls: &str) -> V { self.inner.structure(cls) }
     fn meta(&self, eid: &str) -> V {
         // another namespace's entity: its names are what its OWNER says, a read of the reserved id `<ns>::#meta:<id>` (prop `meta`, pending until the owner answers), tracked as any read
+        if self.inner.core.is_foreign(eid) && self.inner.core.replicas.contains_key(eid) && self.inner.core.docs.contains_key(eid) {
+            // a live replica holds the values the owner has published; the owner's names (when it has published them) also list what has not come yet, which reads `pending`
+            if let Some((ns, rest)) = eid.split_once("::") {
+                let key = format!("{ns}::#meta:{rest}");
+                self.reads.borrow_mut().push((key.clone(), "meta".to_string()));
+                let own: Vec<V> = self.inner.core.docs.get(&key).and_then(|d| d.props.get("meta")).and_then(|m| m.get("properties")).and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|n| n.as_str().map(|n| V::Str(n.to_string()))).collect()).unwrap_or_default();
+                let m = self.inner.meta(eid);
+                if let V::Dict(mut d) = m {
+                    if !own.is_empty() {
+                        for (k, v) in d.iter_mut() { if k == "properties" { if let V::List(l) = v { let have: Vec<V> = std::mem::take(l); let mut all = own.clone(); for h in have { let dup = matches!((&h, ()), (V::Str(x), ()) if own.iter().any(|o| matches!(o, V::Str(y) if y == x))); if !dup { all.push(h); } } *l = all; } } }
+                    }
+                    self.reads.borrow_mut().push((eid.to_string(), "parents".to_string()));
+                    return V::Dict(d);
+                }
+                return m;
+            }
+        }
         if self.inner.core.is_foreign(eid) && !self.inner.core.docs.contains_key(eid) {
             if let Some((ns, rest)) = eid.split_once("::") {
                 let key = format!("{ns}::#meta:{rest}");
@@ -665,9 +710,12 @@ pub enum Step {
 impl Core {
     pub fn new() -> Self {
         Core {
+            verbs: Default::default(),
+            uncovered: Default::default(),
+            props: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: 30.0, timed_out: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
@@ -842,9 +890,21 @@ impl Core {
             Some(crate::link::ReplicaState::Gone) => Some(V::Nil(Reason::Ent(format!("Absent:{eid} does not exist")))),
             Some(crate::link::ReplicaState::Refused(why)) => Some(V::refused(why)),
             Some(crate::link::ReplicaState::Live) if special || rep.map_or(false, |r| r.have.contains(attr)) => None,
+            _ if self.timed_out.contains(&(eid.to_string(), attr.to_string())) => Some(V::refused(format!("timeout: {eid}.{attr} did not answer in {} s", self.pending_s))),
             _ => Some(V::Nil(Reason::Ent(format!("Pending:{eid}.{attr}")))),
         }
     }
+    /// Whether a read of `eid.attr` (another namespace's) is still waiting for the owner: no answer yet, or the entity is live and has not that property (the owner has not published it).
+    pub fn read_pending(&self, eid: &str, attr: &str) -> bool {
+        let rep = self.replicas.get(eid);
+        match rep.map(|r| &r.state) {
+            Some(crate::link::ReplicaState::Gone) | Some(crate::link::ReplicaState::Refused(_)) => false,
+            Some(crate::link::ReplicaState::Live) if crate::link::is_special(attr) || rep.map_or(false, |r| r.have.contains(attr)) => false,
+            _ => true,
+        }
+    }
+    /// How long the owner of `eid` is given: the pending time, or the entity's own `wait_s` (a number its owner publishes) when that is larger.
+    pub fn pending_limit(&self, eid: &str) -> f64 { self.docs.get(eid).and_then(|e| e.props.get("wait_s")).and_then(|v| v.as_f64()).map_or(self.pending_s, |w| w.max(self.pending_s)) }
     /// The revisions held: eid -> the last `rev` applied (what a client says in `hello.have`).
     pub fn replica_revs(&self) -> Vec<(String, f64)> { self.replicas.iter().filter(|(_, r)| r.state == crate::link::ReplicaState::Live).map(|(k, r)| (k.clone(), r.rev)).collect() }
     /// The entities a retired `Vm:<ns>` takes with it: every id starting with `<ns>::`.

@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -1253,6 +1253,8 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "dot" => { argn(2)?; let (x, y) = (vec_of(&a[0])?, vec_of(&a[1])?); if x.len() != y.len() { return Err(format!("dot: the vectors do not line up, have {} and {} numbers", x.len(), y.len())); } Ok(V::Float(x.iter().zip(&y).map(|(p, q)| p * q).sum())) }
         "norm" => { argn(1)?; Ok(V::Float(norm(&vec_of(&a[0])?))) }
         "distance" => { argn(2)?; Ok(V::Float(dist(&vec_of(&a[0])?, &vec_of(&a[1])?))) }
+        // recall(ask): the whole recall pipeline for a text, read where it is needed (docs/recall-tool.md in membrane; src/recall.rs)
+        "recall" => crate::recall::run(&a, w),
         "unit" => { argn(1)?; let x = vec_of(&a[0])?; let n = norm(&x); Ok(floats(if n > 1e-12 { x.iter().map(|v| v / n).collect() } else { x })) }
         // vsum(vectors, weights?) (#1143, operator 2026-11-15): the weighted sum of a list of vectors, in f32, in list order (weights default to 1)
         "vsum" => {
@@ -1331,6 +1333,27 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "endswith" => { argn(2)?; Ok(V::Bool(text_of(&a[0])?.ends_with(&text_of(&a[1])?))) }
         "lines" => { argn(1)?; Ok(V::List(text_of(&a[0])?.lines().map(|l| V::Str(l.to_string())).collect())) }
         // the keys of a dict, in the order it holds them; a read still pending is an empty list (as `pluck`)
+        "dict" => { argn(1)?;
+            let bad = || "dict(pairs): a list of [key, value] pairs whose keys are texts".to_string();
+            match &a[0] {
+                V::None | V::Nil(_) => Ok(V::Dict(vec![])),
+                V::List(l) => {
+                    let mut d: Vec<(String, V)> = vec![];
+                    for p in l {
+                        let V::List(kv) = p else { return Err(bad().into()) };
+                        let (V::Str(k) | V::Ent(k), Some(v), 2) = (&kv[0], kv.get(1), kv.len()) else { return Err(bad().into()) };
+                        match d.iter_mut().find(|(x, _)| x == k) { Some(e) => e.1 = v.clone(), None => d.push((k.clone(), v.clone())) }
+                    }
+                    Ok(V::Dict(d))
+                }
+                _ => Err(bad().into()),
+            }
+        }
+        "split" => { argn(2)?; match (&a[0], &a[1]) {
+            (V::Str(s), V::Str(sep)) if !sep.is_empty() => Ok(V::List(s.split(sep.as_str()).map(|p| V::Str(p.to_string())).collect())),
+            (V::None, _) | (V::Nil(_), _) => Ok(V::List(vec![])),
+            _ => Err("split(text, separator): two texts, the separator not empty".into()),
+        } }
         "keys" => { argn(1)?; match &a[0] { V::Dict(d) => Ok(V::List(d.iter().map(|(k, _)| V::Str(k.clone())).collect())), V::None | V::Nil(_) => Ok(V::List(vec![])), _ => Err("keys(d): d is a dict".into()) } }
         "eval" => { argn(2)?; match (&a[0], &a[1]) { (V::Str(id), V::Str(src)) | (V::Ent(id), V::Str(src)) => Ok(w.eval_text(id, src)), (V::None, _) | (V::Nil(_), _) | (_, V::None) | (_, V::Nil(_)) => Ok(V::None), _ => Err("eval(entity, text): an entity (this) and a text (a block: locals, then the value)".into()) } }
         "reads" => { argn(1)?; match &a[0] { V::Str(id) | V::Ent(id) => Ok(w.reads(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("reads(eid): eid is an entity id".into()) } }

@@ -221,6 +221,8 @@ pub struct Host {
     fwd_next: std::sync::atomic::AtomicU64,
     /// the foreign entities whose read was refused because no link is up to their namespace (so each is told once)
     refused_reads: Mutex<std::collections::HashSet<String>>,
+    /// when each read of another namespace was first seen pending
+    pending_since: Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
     /// the writes for the peers' drivers (a page's stay on its link's row for now)
     peer_out: Mutex<Vec<(String, String, J, String)>>,
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
@@ -451,7 +453,7 @@ impl Host {
         }
         let mut fields = Fields::goalgraph();
         core.mapped = fields.mapped_handle();
-        core.members = fields.members_handle(); core.facets = fields.facets_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
+        core.members = fields.members_handle(); core.verbs = fields.verbs_handle(); core.uncovered = fields.uncovered_handle(); core.props = fields.props_handle(); core.facets = fields.facets_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
         fields.inbound_by_host = true;
         fields.recall = true;   // the guard of `recall:dials`: a write that fails its guard is put back (fields.rs `recall_on`)
         fields.calls_refused = true;
@@ -459,7 +461,7 @@ impl Host {
         for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
         let pack_dir = o.store.as_ref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("packs"));   // the model's packs, as files (mirrored on write, loaded at boot): docs/field-as-derivation.md
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), pending_since: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -558,6 +560,16 @@ impl Host {
     /// An outside write of `v` to an entity of a MAPPED class, in its compact form; any other write passes as it is. A refusal (not a list of numbers, the wrong dimension) is
     /// told by a receipt on the entity (`refused`) and returns Err; the very same stored values are a no-op (Err too: nothing to do, nothing to journal).
     fn vector_form(&self, eid: &str, prop: &str, new: J, ts: f64) -> Result<J, ()> {
+        let declared = self.eng().1.declares_prop(prop);
+        if declared { self.ensure_loaded(eid, ts); }
+        let typed = if declared { let g = self.eng(); g.1.prop_type_error(&g.0, eid, prop, &new) } else { None };
+        if let Some(why) = typed {
+            let _t = self.txn();
+            let _r = self.round_at(ts);
+            { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, eid, why, ts, &mut s); *seq = s; }
+            self.drain_apply();
+            return Err(());
+        }
         if prop != crate::vm::VECTOR_PROP || self.mapped_class(eid).is_none() { return Ok(new); }
         self.ensure_loaded(eid, ts);
         let r = self.eng().0.vector_in(eid, &new);
@@ -716,6 +728,7 @@ impl Host {
             { let mut g = self.eng(); let (core, f, seq) = &mut *g; f.settle(core, &NullHost, now, seq); }
             let applied = self.drain_apply();
             if self.refuse_unlinked_reads() { had = true; }   // a read of a namespace no link is up to says so
+            if self.time_out_pending_reads() { had = true; }  // a read that has waited too long for a namespace that is up says so
             if !applied && !had { break; }
         }
     }
@@ -768,7 +781,13 @@ impl Host {
     /// Tell the WRITER of a write that its owner refused it (or left before answering): the `refused` receipt on it, as for any refused write.
     pub fn refuse(&self, writer: &str, reason: String) {
         let now = self.now();
-        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, writer, reason, now, &mut s); *seq = s; }
+        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, writer, reason, now, &mut s); f.outbox_move(core, writer, -1, &mut s, now); *seq = s; }
+        self.drain_apply();
+    }
+    /// The owner took a write of `writer`'s (the peer's `res` was `ok`): one less on its way (`outbox`).
+    pub fn answered(&self, writer: &str) {
+        let now = self.now();
+        { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.outbox_move(core, writer, -1, &mut s, now); *seq = s; }
         self.drain_apply();
     }
     /// A read of an entity of a namespace no link is up to would be `pending` for ever (nobody can answer): it is refused instead, once per entity, in the words of a refused write. When the link comes up the owner's
@@ -788,6 +807,35 @@ impl Host {
         drop(done);
         let any = !todo.is_empty();
         for (eid, ns) in todo { let rev = self.fwd_next.fetch_add(1, Ordering::SeqCst) as f64; self.feed_val(&eid, crate::fields::LinkVal::Refused(format!("{ns} is not connected")), rev); }
+        any
+    }
+    /// The time a read of another namespace may stay pending (seconds): the operator's number; 30 by default.
+    pub fn set_pending_s(&self, seconds: f64) { self.eng().0.pending_s = seconds; }
+    /// A read of a namespace that IS linked and stays pending past its time (`Core::pending_s`, or the entity's `wait_s` when larger) reads `refused: timeout: ...` from then on and its readers run again; the owner's value replaces it.
+    /// -> whether any read timed out now.
+    fn time_out_pending_reads(&self) -> bool {
+        let keys = self.link_keys();
+        let mut g = self.eng();
+        let (core, f, seq) = &mut *g;
+        let mut since = self.pending_since.lock().unwrap_or_else(|e| e.into_inner());
+        let live: std::collections::HashSet<&(String, String)> = keys.iter().collect();
+        since.retain(|k, _| live.contains(k));
+        let still: std::collections::BTreeSet<(String, String)> = core.timed_out.iter().filter(|k| live.contains(k) && core.read_pending(&k.0, &k.1)).cloned().collect();
+        core.timed_out = still;
+        let mut woke: Vec<(String, String)> = vec![];
+        for (eid, prop) in &keys {
+            let Some((ns, _)) = eid.split_once("::") else { continue };
+            let k = (eid.clone(), prop.clone());
+            if !core.linked.contains(ns) || !core.read_pending(eid, prop) { since.remove(&k); continue }
+            let t0 = *since.entry(k.clone()).or_insert_with(std::time::Instant::now);
+            if t0.elapsed().as_secs_f64() >= core.pending_limit(eid) && core.timed_out.insert(k.clone()) { woke.push(k); }
+        }
+        drop(since);
+        let any = !woke.is_empty();
+        let ts = self.now();
+        for (eid, prop) in woke { let mut s = *seq; f.wake_read(core, &NullHost, &eid, &prop, ts, &mut s); *seq = s; }
+        drop(g);
+        if any { self.drain_apply(); }
         any
     }
     /// The writes to another namespace's entities that a link carries: (id, prop, value, the writer's entity), those whose namespace `mine` says are this link's, taken once.

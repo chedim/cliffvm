@@ -61,7 +61,7 @@ pub fn translate(name: &str, sp: &Spec) -> Result<Field, String> {
     // WHEN every N: the due getter's setter
     if sp.when.len() == 1 && kind(&sp.when[0]) == "every" {
         let cls = cls_of(&tv).ok_or(format!("{}: no class for ?{}", name, tv))?;
-        return Ok(Field::Set(OnSet { name: name.into(), cls, prop: "due".into(), when: "this.due".into(),
+        return Ok(Field::Set(OnSet { on_write: false, on_append: false, key: String::new(), name: name.into(), cls, prop: "due".into(), when: "this.due".into(),
             writes: vec![("this".into(), tp, rename(&sp.expr, &tv, None))], els: vec![], pack: String::new(), below: None }));
     }
     let mut ch: Option<(String, String)> = None;
@@ -103,7 +103,7 @@ pub fn translate(name: &str, sp: &Spec) -> Result<Field, String> {
     }
     let target = if tv == v { "this".to_string() } else if Some(&tv) == sec.as_ref() { "this.goal".to_string() } else if tv.is_empty() { if tp == LLM_CALL { LLM_CALL.to_string() } else { return Err(format!("{}: target {}", name, tp)) } } else { return Err(format!("{}: target ?{}", name, tv)) };
     let prop_w = if target == LLM_CALL { String::new() } else { tp };
-    Ok(Field::Set(OnSet { name: name.into(), cls, prop, when: if conds.is_empty() { "True".into() } else { conds.join(" and ") },
+    Ok(Field::Set(OnSet { on_write: false, on_append: false, key: String::new(), name: name.into(), cls, prop, when: if conds.is_empty() { "True".into() } else { conds.join(" and ") },
         writes: vec![(target, prop_w, rename(&sp.expr, &v, sec.as_deref()))], els: vec![], pack: String::new(), below: None }))
 }
 

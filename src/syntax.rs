@@ -135,6 +135,11 @@ fn assign_eq(s: &str) -> Option<usize> {
     })
 }
 
+/// The mark on a write's field for `+=`.
+pub const APPEND: &str = "+=";
+/// The property a write's field names (without the mark of `+=`).
+pub fn written(field: &str) -> &str { field.strip_prefix(APPEND).unwrap_or(field) }
+
 /// The markers of a FOR block in a setter's writes: `(FOR, var, iterable)` ... `(END, "", "")`.
 pub const FOR: &str = "FOR";
 pub const END: &str = "END";
@@ -253,7 +258,16 @@ fn statement(s: &str, at: usize) -> Result<W, String> {
         return Ok((APPLY.into(), String::new(), e.into()));
     }
     let eq = assign_eq(s).ok_or(format!("line {}: expected `<target>.<field> = <expr>`, got `{}`", at, s))?;
-    let (lhs, rhs) = (s[..eq].trim(), s[eq + 1..].trim());
+    let (mut lhs, rhs) = (s[..eq].trim(), s[eq + 1..].trim());
+    // `<target>.<field> += <expr>` appends to what the property holds: the field carries the mark (`written` takes it off)
+    if let Some(l) = lhs.strip_suffix('+') {
+        lhs = l.trim_end();
+        if is_name(lhs) || lhs == LLM_CALL { return Err(format!("line {}: `+=` appends to a property (`this.{} += ...`), not to a local", at, lhs)); }
+        if rhs.is_empty() { return Err(format!("line {}: `{}` has no value", at, lhs)); }
+        let (tgt, field, value) = statement(&format!("{lhs} = {rhs}"), at)?;
+        if field.is_empty() || field == CTOR || field == KILL || tgt == APPLY { return Err(format!("line {}: `+=` appends to a property: `<target>.<field> += <expr>`", at)); }
+        return Ok((tgt, format!("{APPEND}{field}"), value));
+    }
     if rhs.is_empty() { return Err(format!("line {}: `{}` has no value", at, lhs)); }
     // `<target> = eval(<text>)` (ONE argument; the two-argument `eval(entity, text)` is the pure getter-side form): the text runs as this setter's statements and the target gets the value of its last line, null when it ends in a statement
     if let Some(inner) = one_arg_call(rhs, "eval") { return Ok((APPLY.into(), lhs.into(), inner.into())); }
@@ -309,8 +323,71 @@ pub struct Pack {
     /// `MAPPED <Class> <dtype> [derived]` header lines: the classes this pack declares MAPPED, their `v` kept in the native vector store as that dtype (`f16` only; vecstore.rs);
     /// the second item is the dtype, then ` derived` when what a rule writes to the class stays derived (stored, not journalled)
     pub mapped: Vec<(String, String)>,
+    /// `VERB <Class>.<verb>(args)` header lines: the signatures of driver verbs (docs/cliffvm.md in membrane, "Verb signatures")
+    pub verbs: Vec<VerbSig>,
+    /// `PROP <Class>.<name>: <type>` header lines: the declared types of properties (docs/cliffvm.md in membrane, "Property types")
+    pub props: Vec<PropSig>,
     pub setters: Vec<OnSet>,
     pub getters: Vec<Getter>,
+}
+
+/// The type of a verb argument: a scalar, a list of a type, or a class (an existing entity of that class, given by its id; `Entity` is any).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerbType { Text, Number, Bool, Object, List(Box<VerbType>), Class(String) }
+
+impl VerbType {
+    fn parse(s: &str) -> Result<VerbType, String> {
+        let s = s.trim();
+        if let Some(rest) = s.strip_prefix("list of ") { return Ok(VerbType::List(Box::new(VerbType::parse(rest)?))); }
+        match s {
+            "text" => Ok(VerbType::Text), "number" => Ok(VerbType::Number), "bool" => Ok(VerbType::Bool), "object" => Ok(VerbType::Object),
+            c if c.chars().next().map_or(false, |x| x.is_ascii_uppercase()) && c.chars().all(|x| x.is_ascii_alphanumeric() || x == '_') => Ok(VerbType::Class(c.to_string())),
+            other => Err(format!("unknown type `{other}` (text, number, bool, object, list of <type>, or a class name)")),
+        }
+    }
+    /// The words of the type as a pack writes it.
+    pub fn name(&self) -> String {
+        match self { VerbType::Text => "text".into(), VerbType::Number => "number".into(), VerbType::Bool => "bool".into(), VerbType::Object => "object".into(), VerbType::List(t) => format!("list of {}", t.name()), VerbType::Class(c) => c.clone() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerbArg { pub name: String, pub ty: VerbType, pub required: bool, pub default: Option<serde_json::Value> }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropSig { pub cls: String, pub prop: String, pub ty: VerbType }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerbSig { pub cls: String, pub verb: String, pub args: Vec<VerbArg>, pub doc: String }
+
+/// `File.write(content: text, append: bool = false)` (the text after `VERB `).
+fn parse_verb(rest: &str, doc: String) -> Result<VerbSig, String> {
+    let (head, tail) = rest.split_once('(').ok_or("VERB needs `Class.verb(arguments)`".to_string())?;
+    let inner = tail.trim_end().strip_suffix(')').ok_or("VERB needs a closing bracket `)` at the end of the line".to_string())?;
+    let (cls, verb) = head.trim().split_once('.').ok_or("VERB needs `Class.verb(arguments)`".to_string())?;
+    #[cfg(feature = "store")]   // the browser engine has no drivers: it takes the declaration as it is
+    if !crate::drivers::VERBS.iter().any(|(c, v)| *c == cls && *v == verb) { return Err(format!("VERB {cls}.{verb}: there is no driver verb `{cls}.{verb}` (the drivers run: {})", crate::drivers::VERBS.iter().map(|(c, v)| format!("{c}.{v}")).collect::<Vec<_>>().join(", "))); }
+    let mut args: Vec<VerbArg> = vec![];
+    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, spec) = part.split_once(':').ok_or(format!("VERB {cls}.{verb}: `{part}` needs `name: type`"))?;
+        let name = name.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return Err(format!("VERB {cls}.{verb}: `{name}` is not an argument name")); }
+        if args.iter().any(|a| a.name == name) { return Err(format!("VERB {cls}.{verb}: the argument `{name}` is given twice")); }
+        let (ty, default) = match spec.split_once('=') { Some((t, d)) => (t, Some(d.trim())), None => (spec, None) };
+        let ty = VerbType::parse(ty).map_err(|e| format!("VERB {cls}.{verb}: argument `{name}`: {e}"))?;
+        let default = match default {
+            None => None,
+            Some("none") => Some(serde_json::Value::Null),
+            Some("true") => Some(serde_json::json!(true)),
+            Some("false") => Some(serde_json::json!(false)),
+            Some(d) if d.len() >= 2 && d.starts_with('\'') && d.ends_with('\'') => Some(serde_json::json!(d[1..d.len() - 1])),
+            Some(d) => Some(d.parse::<f64>().map(|n| serde_json::json!(n)).map_err(|_| format!("VERB {cls}.{verb}: argument `{name}`: the default `{d}` is not none, true, false, a number or a 'text'"))?),
+        };
+        let required = default.is_none();
+        if required && args.iter().any(|a| !a.required) { return Err(format!("VERB {cls}.{verb}: the required argument `{name}` is after an optional one: put the required arguments first")); }
+        args.push(VerbArg { name: name.to_string(), ty, required, default });
+    }
+    Ok(VerbSig { cls: cls.to_string(), verb: verb.to_string(), args, doc })
 }
 
 impl Pack {
@@ -327,9 +404,24 @@ impl Pack {
 pub fn parse_full(src: &str) -> Result<Pack, String> {
     let mut pack = Pack { version: "1".into(), ..Default::default() };
     let mut body = String::new();
+    let mut doc: Vec<String> = vec![];       // the `--` lines directly above a VERB line are its doc
     for (n, raw) in src.lines().enumerate() {
         let line = strip_comment(raw).trim_end();
-        if let Some(rest) = line.strip_prefix("PACK ") {
+        if raw.trim_start().starts_with("--") { doc.push(raw.trim_start().trim_start_matches('-').trim().to_string()); body.push_str(raw); body.push('\n'); continue; }
+        let was_doc = std::mem::take(&mut doc);
+        if let Some(rest) = line.strip_prefix("VERB ") {
+            let sig = parse_verb(rest, was_doc.join(" ")).map_err(|e| format!("line {}: {}", n + 1, e))?;
+            if pack.verbs.iter().any(|v| v.cls == sig.cls && v.verb == sig.verb) { return Err(format!("line {}: VERB {}.{} is declared twice", n + 1, sig.cls, sig.verb)); }
+            pack.verbs.push(sig);
+            body.push('\n');
+        } else if let Some(rest) = line.strip_prefix("PROP ") {
+            let (head, ty) = rest.split_once(':').ok_or(format!("line {}: PROP needs `Class.name: type`", n + 1))?;
+            let (cls, prop) = head.trim().split_once('.').ok_or(format!("line {}: PROP needs `Class.name: type`", n + 1))?;
+            let ty = VerbType::parse(ty).map_err(|e| format!("line {}: PROP {cls}.{prop}: {e}", n + 1))?;
+            if pack.props.iter().any(|p| p.cls == cls && p.prop == prop) { return Err(format!("line {}: PROP {cls}.{prop} is declared twice", n + 1)); }
+            pack.props.push(PropSig { cls: cls.into(), prop: prop.into(), ty });
+            body.push('\n');
+        } else if let Some(rest) = line.strip_prefix("PACK ") {
             let mut it = rest.split_whitespace();
             let name = it.next().ok_or(format!("line {}: PACK needs a name", n + 1))?;
             pack.name = Some(name.to_string());
@@ -499,12 +591,23 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
             end_fors(&mut fors, &mut branches, None);
             if in_getter { in_getter = false; } else { close(&mut out, &mut branches)?; }
             let head = line.strip_suffix(':').ok_or(format!("line {}: a setter header ends with `:`", at))?;
-            let (path, name) = head.split_once(" on-setter ").ok_or(format!("line {}: expected `<Class>.<field> on-setter <name>:`", at))?;
+            // `on-write`: a setter of writes only, over a getter (the getter's own values are not writes, and it is computed again after the run)
+            // `on-append`: the same, of `+=`: it is handed only what is added
+            let (path, name, on_write, on_append) = head.split_once(" on-setter ").map(|(p, n)| (p, n, false, false))
+                .or_else(|| head.split_once(" on-write ").map(|(p, n)| (p, n, true, false)))
+                .or_else(|| head.split_once(" on-append ").map(|(p, n)| (p, n, false, true)))
+                .ok_or(format!("line {}: expected `<Class>.<field> on-setter <name>:` or `<Class>.<field> on-write <name>:`", at))?;
             let (cls, prop) = path.trim().split_once('.').ok_or(format!("line {}: expected `<Class>.<field>`", at))?;
             reserved_class(cls, at, root)?;
+            // `Class.prop[name] on-write n:`: the handler of a write of one key; `name` is what it calls the key
+            let (prop, key) = match prop.strip_suffix(']').and_then(|p| p.split_once('[')) {
+                Some((p, k)) if on_write && is_name(k.trim()) => (p, k.trim()),
+                Some(_) => return Err(format!("line {}: `<Class>.<prop>[<name>]` is a header of `on-write` only, and `<name>` is a name", at)),
+                None => (prop, ""),
+            };
             let name = name.trim();
             if name.is_empty() || name.contains(char::is_whitespace) { return Err(format!("line {}: the setter needs a one-word name", at)); }
-            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), ..Default::default() });
+            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, key: key.into(), ..Default::default() });
             state = 0;
             continue;
         }
@@ -665,7 +768,7 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
         else if t == SUPER { out.push_str(&format!("{}super\n", ind)); }
         else if t == LLM_CALL { out.push_str(&format!("{}{} = {}\n", ind, LLM_CALL, v)); }
         else if p == CTOR || p == KILL { out.push_str(&format!("{}{} = {}\n", ind, t, v)); }
-        else { out.push_str(&format!("{}{}.{} = {}\n", ind, t, p, v)); }
+        else { out.push_str(&format!("{}{}.{} {}= {}\n", ind, t, written(p), if p.starts_with(APPEND) { "+" } else { "" }, v)); }
     }
 }
 
@@ -673,7 +776,7 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
 pub fn print(sets: &[OnSet]) -> String {
     let mut out = String::new();
     for s in sets {
-        out.push_str(&format!("{}.{} on-setter {}:\n", s.cls, s.prop, s.name));
+        out.push_str(&format!("{}.{}{} {} {}:\n", s.cls, s.prop, if s.key.is_empty() { String::new() } else { format!("[{}]", s.key) }, if s.on_write { "on-write" } else if s.on_append { "on-append" } else { "on-setter" }, s.name));
         if s.when == "True" && s.els.is_empty() {
             out.push_str("  ALWAYS:\n");
         } else {
@@ -782,4 +885,22 @@ pub fn parse_block(text: &str) -> Result<Vec<W>, String> {
     let st = setters.into_iter().next().ok_or("the block has no statements")?;
     if !st.els.is_empty() { return Err("the block has more than one branch".into()); }
     Ok(st.writes)
+}
+
+/// A declared verb as a JSON-schema tool signature (what a model is offered): the arguments by type, and the `why` and `context` every model tool carries (the write check lets them through).
+pub fn verb_schema(v: &VerbSig) -> crate::expr::V {
+    use crate::expr::V;
+    let ty = |t: &VerbType| match t { VerbType::Text => "string", VerbType::Number => "number", VerbType::Bool => "boolean", VerbType::Object => "object", VerbType::List(_) => "array", VerbType::Class(_) => "string" };
+    let say = |a: &VerbArg| match (&a.ty, &a.default) {
+        (VerbType::Class(c), _) => format!("an existing {c}: its id"),
+        (t, Some(d)) if !d.is_null() => format!("{}, default {d}", t.name()),
+        (t, _) => t.name(),
+    };
+    let one = |t: &str, d: String| V::Dict(vec![("type".into(), V::Str(t.into())), ("description".into(), V::Str(d))]);
+    let mut props: Vec<(String, V)> = v.args.iter().map(|a| (a.name.clone(), one(ty(&a.ty), say(a)))).collect();
+    props.push(("why".into(), one("string", "why you call it".into())));
+    props.push(("context".into(), one("string", "what comes of it, for the entity you go back to".into())));
+    let mut req: Vec<V> = v.args.iter().filter(|a| a.required).map(|a| V::Str(a.name.clone())).collect();
+    req.push(V::Str("why".into()));
+    V::Dict(vec![("type".into(), V::Str("object".into())), ("properties".into(), V::Dict(props)), ("required".into(), V::List(req))])
 }

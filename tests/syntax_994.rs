@@ -36,7 +36,7 @@ Goal.status on-setter bare:
 ";
     let got = parse(src).unwrap();
     let w = |t: &str, p: &str, v: &str| (t.to_string(), p.to_string(), v.to_string());
-    assert_eq!(got[0], OnSet { name: "tidy".into(), cls: "Task".into(), prop: "status".into(),
+    assert_eq!(got[0], OnSet { on_write: false, on_append: false, key: String::new(), name: "tidy".into(), cls: "Task".into(), prop: "status".into(),
         when: "this.status == 'done'".into(), writes: vec![w("this", "note", "'done -- not a comment'")],
         els: vec![("this.status == 'stuck'".into(), vec![w("this", "note", "'stuck'"), w("this.goal", "replan", "'stuck: ' + this.eid")]),
                   ("True".into(), vec![w("this", "note", "''")])], pack: String::new(), below: None });
