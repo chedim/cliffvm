@@ -360,7 +360,7 @@ pub struct PropSig { pub cls: String, pub prop: String, pub ty: VerbType }
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerbSig { pub cls: String, pub verb: String, pub args: Vec<VerbArg>, pub doc: String }
 
-/// `Command.run(args: list of text, ...)` (the text after `VERB `).
+/// `Store.run(sql: text, ...)` (the text after `VERB `).
 fn parse_verb(rest: &str, doc: String) -> Result<VerbSig, String> {
     let (head, tail) = rest.split_once('(').ok_or("VERB needs `Class.verb(arguments)`".to_string())?;
     let inner = tail.trim_end().strip_suffix(')').ok_or("VERB needs a closing bracket `)` at the end of the line".to_string())?;

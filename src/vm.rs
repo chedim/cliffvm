@@ -1024,7 +1024,7 @@ impl Core {
     }
 
     /// Why this loaded entity cannot be unloaded, or None when it can: a VIRTUAL class (RAM only: no row to come back to), a RESIDENT class (always loaded: packs,
-    /// drivers, whatever a pack lists whole), a running effect (`running` is set while a Command is in flight). What a LIVE virtual entity holds by `$ref` is the host's
+    /// drivers, whatever a pack lists whole), a running effect (`running` is set while an effect is in flight). What a LIVE virtual entity holds by `$ref` is the host's
     /// check (`Host::unload_entity`): it reads the virtual entities, which the core's table does not index.
     pub fn pinned_reason(&self, eid: &str) -> Option<String> {
         let e = self.docs.get(eid)?;

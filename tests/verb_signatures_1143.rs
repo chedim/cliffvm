@@ -1,5 +1,5 @@
 //! Verb signatures (docs/cliffvm.md in membrane, "Verb signatures"): a pack declares the arguments of a driver verb,
-//! `VERB Command.run(cmd: list of text, quiet: bool = false)`; a write of the verb that does not match is refused with a receipt that
+//! `VERB Store.run(sql: text, quiet: bool = false)`; a write of the verb that does not match is refused with a receipt that
 //! names the argument, and a verb with no declaration is written as before.
 use cliffvm::fields::Fields;
 use cliffvm::store::Store;
@@ -24,11 +24,12 @@ fn dir() -> std::path::PathBuf {
 }
 
 const PACK: &str = "PACK sig 1
-Command.kind getter: 'command'
+Store.kind getter: 'store'
 Dir.kind getter: 'dir'
--- what it does: the program is run
-VERB Command.run(cmd: list of text, quiet: bool = false)
-VERB Command.stop(on: Dir)
+Request.kind getter: 'request'
+-- what it does: the statement is run
+VERB Store.run(sql: text, quiet: bool = false)
+VERB Request.stream(on: Dir)
 ";
 
 fn world(d: &std::path::Path, pack: &str) -> Result<(Core, Fields), String> {
@@ -50,8 +51,8 @@ fn land(c: &mut Core, f: &mut Fields) {
     while w.pending() > 0 && t.elapsed().as_secs() < 10 { w.wait(Some(std::time::Duration::from_millis(100))); let mut s = 30; f.settle(c, &H, 3.0, &mut s); }
     let mut s = 40; f.settle(c, &H, 3.0, &mut s);
 }
-fn command(c: &mut Core, f: &mut Fields, eid: &str) {
-    c.load(eid.into(), "Command".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
+fn store(c: &mut Core, f: &mut Fields, eid: &str) {
+    c.load(eid.into(), eid.split(':').next().unwrap().into(), json!({}).as_object().unwrap().clone(), None, 0.0);
     let mut s = 0; f.rebuild(c, 1.0, &mut s);
 }
 
@@ -60,12 +61,13 @@ fn a_declaration_loads_and_a_bad_one_is_refused_by_the_loader() {
     let d = dir();
     assert!(world(&d, PACK).is_ok());
     for (bad, said) in [
-        ("PACK sig 1\nVERB Command.run(cmd: nonsense)\n", "unknown type `nonsense`"),
-        ("PACK sig 1\nVERB Command.run(cmd: list of text, cmd: list of text)\n", "twice"),
-        ("PACK sig 1\nVERB Command.run(cmd: list of text\n", "closing"),
-        ("PACK sig 1\nVERB Command.edit(cmd: list of text)\n", "no driver verb"),
-        ("PACK sig 1\nVERB Command.run(quiet: bool = false, cmd: list of text)\n", "is after an optional one"),
-        ("PACK sig 1\nVERB Command.run(cmd: list of text)\nVERB Command.run(cmd: list of text)\n", "declared twice"),
+        ("PACK sig 1\nVERB Store.run(sql: nonsense)\n", "unknown type `nonsense`"),
+        ("PACK sig 1\nVERB Store.run(sql: text, sql: text)\n", "twice"),
+        ("PACK sig 1\nVERB Store.run(sql: text\n", "closing"),
+        ("PACK sig 1\nVERB Store.edit(sql: text)\n", "no driver verb"),
+        ("PACK sig 1\nVERB Command.run(cmd: list of text)\n", "no driver verb"),   // the peers' verbs are gone from the engine (#1143)
+        ("PACK sig 1\nVERB Store.run(quiet: bool = false, sql: text)\n", "is after an optional one"),
+        ("PACK sig 1\nVERB Store.run(sql: text)\nVERB Store.run(sql: text)\n", "declared twice"),
     ] {
         let e = world(&d, bad).err().unwrap_or_else(|| panic!("`{bad}` loaded"));
         assert!(e.contains(said), "`{bad}`: {e}");
@@ -76,58 +78,57 @@ fn a_declaration_loads_and_a_bad_one_is_refused_by_the_loader() {
 fn a_write_that_matches_the_signature_runs() {
     let d = dir();
     let (mut c, mut f) = world(&d, PACK).unwrap();
-    command(&mut c, &mut f, "Command:n");
-    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w1", "cmd": ["sh", "-c", &format!("printf 'hi\\n' > {}", d.join("n.txt").display())]}));
+    store(&mut c, &mut f, "Store:n");
+    put(&mut c, &mut f, "Store:n", "run", json!({"id": "w1", "sql": "select 1"}));
     land(&mut c, &mut f);
-    assert_eq!(std::fs::read_to_string(d.join("n.txt")).unwrap(), "hi\n");
-    assert_eq!(c.docs["Command:n"].props["run_rc"], json!(0));
+    assert_eq!(c.docs["Store:n"].props["run_result"]["head"], json!("this seat has no store attached"), "it reached the driver (this test world has no store)");
 }
 
 #[test]
 fn a_write_that_does_not_match_is_refused_with_the_argument_named_and_nothing_runs() {
     let d = dir();
     let (mut c, mut f) = world(&d, PACK).unwrap();
-    command(&mut c, &mut f, "Command:n");
-    let touch = json!(["sh", "-c", &format!("echo x > {}", d.join("n.txt").display())]);
+    store(&mut c, &mut f, "Store:n");
+    let touch = json!("select 1");
     for (v, said) in [
-        (json!({"id": "a"}), "missing the argument `cmd`"),
-        (json!({"id": "b", "cmd": 5}), "`cmd` is not a list"),
-        (json!({"id": "c", "cmd": touch, "mode": "z"}), "unknown argument `mode`"),
-        (json!({"id": "d", "cmd": touch, "quiet": "yes"}), "`quiet` is not a bool"),
+        (json!({"id": "a"}), "missing the argument `sql`"),
+        (json!({"id": "b", "sql": 5}), "`sql` is not text"),
+        (json!({"id": "c", "sql": touch, "mode": "z"}), "unknown argument `mode`"),
+        (json!({"id": "d", "sql": touch, "quiet": "yes"}), "`quiet` is not a bool"),
     ] {
-        put(&mut c, &mut f, "Command:n", "run", v);
-        let r = &c.docs["Command:n"].props["run_result"];
+        put(&mut c, &mut f, "Store:n", "run", v);
+        let r = &c.docs["Store:n"].props["run_result"];
         assert_eq!(r["rc"], json!(2), "{r}");
         assert!(r["head"].as_str().unwrap().contains(said), "{r}");
     }
     land(&mut c, &mut f);
-    assert!(!d.join("n.txt").exists(), "a refused write ran nothing");
+    assert!(!c.docs["Store:n"].props["run_result"]["head"].as_str().unwrap().contains("no store attached"), "a refused write ran nothing");
 }
 
 #[test]
 fn an_argument_of_a_class_is_an_existing_entity_that_holds_the_class() {
     let d = dir();
     let (mut c, mut f) = world(&d, PACK).unwrap();
-    command(&mut c, &mut f, "Command:a");
-    c.load("Command:b".into(), "Command".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
+    store(&mut c, &mut f, "Request:a");
+    c.load("Store:b".into(), "Store".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
     c.load("Dir:x".into(), "Dir".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
     let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
-    put(&mut c, &mut f, "Command:a", "stop", json!({"id": "m1", "on": "Dir:nowhere"}));
-    let r = c.docs["Command:a"].props["stop_result"].clone();
+    put(&mut c, &mut f, "Request:a", "stream", json!({"id": "m1", "on": "Dir:nowhere"}));
+    let r = c.docs["Request:a"].props["stream_result"].clone();
     assert!(r["head"].as_str().unwrap().contains("`on` is not an existing Dir"), "{r}");
-    put(&mut c, &mut f, "Command:a", "stop", json!({"id": "m2", "on": "Command:b"}));
-    let r = c.docs["Command:a"].props["stop_result"].clone();
+    put(&mut c, &mut f, "Request:a", "stream", json!({"id": "m2", "on": "Store:b"}));
+    let r = c.docs["Request:a"].props["stream_result"].clone();
     assert!(r["head"].as_str().unwrap().contains("`on` is not an existing Dir"), "an entity of another class: {r}");
 }
 
 #[test]
 fn a_verb_with_no_declaration_is_written_as_before() {
     let d = dir();
-    let (mut c, mut f) = world(&d, "PACK sig 1\nCommand.kind getter: 'command'\n").unwrap();
-    command(&mut c, &mut f, "Command:n");
-    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w1", "cmd": ["sh", "-c", &format!("printf 'hi\\n' > {}", d.join("n.txt").display())], "anything": 1}));
+    let (mut c, mut f) = world(&d, "PACK sig 1\nStore.kind getter: 'store'\n").unwrap();
+    store(&mut c, &mut f, "Store:n");
+    put(&mut c, &mut f, "Store:n", "run", json!({"id": "w1", "sql": "select 1", "anything": 1}));
     land(&mut c, &mut f);
-    assert_eq!(std::fs::read_to_string(d.join("n.txt")).unwrap(), "hi\n");
+    assert_eq!(c.docs["Store:n"].props["run_result"]["head"], json!("this seat has no store attached"));
 }
 
 const TYPED: &str = "PACK typed 1\nPROP Box.n: number\nPROP Box.on: bool\nPROP Box.tags: list of text\nPROP Box.owner: Person\nBox.kind getter: 'box'\nPerson.kind getter: 'person'\n";
@@ -202,23 +203,18 @@ fn meta_lists_the_declared_verbs_of_the_entitys_classes_with_their_arguments_and
     let mut o = Options::new(None);
     o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("sig", &format!("{PACK}Command.vlist getter: meta(this.eid)['verbs']\nDir.vlist getter: meta(this.eid)['verbs']\n")).unwrap();
-    h.born("Command:n", "Command", Default::default(), "person");
+    h.load_pack("sig", &format!("{PACK}Store.vlist getter: meta(this.eid)['verbs']\nDir.vlist getter: meta(this.eid)['verbs']\n")).unwrap();
+    h.born("Store:n", "Store", Default::default(), "person");
     h.born("Dir:d", "Dir", Default::default(), "person");
     h.rebuild();
-    assert_eq!(h.get("Command:n", "vlist"), json!([
-        {"verb": "run", "doc": "what it does: the program is run", "args": [
-            {"name": "cmd", "type": "list of text", "required": true, "default": null},
+    assert_eq!(h.get("Store:n", "vlist"), json!([
+        {"verb": "run", "doc": "what it does: the statement is run", "args": [
+            {"name": "sql", "type": "text", "required": true, "default": null},
             {"name": "quiet", "type": "bool", "required": false, "default": false}],
          "schema": {"type": "object", "properties": {
-            "cmd": {"type": "array", "description": "list of text"}, "quiet": {"type": "boolean", "description": "bool, default false"},
+            "sql": {"type": "string", "description": "text"}, "quiet": {"type": "boolean", "description": "bool, default false"},
             "why": {"type": "string", "description": "why you call it"}, "context": {"type": "string", "description": "what comes of it, for the entity you go back to"}},
-            "required": ["cmd", "why"]}},
-        {"verb": "stop", "doc": "", "args": [{"name": "on", "type": "Dir", "required": true, "default": null}],
-         "schema": {"type": "object", "properties": {
-            "on": {"type": "string", "description": "an existing Dir: its id"},
-            "why": {"type": "string", "description": "why you call it"}, "context": {"type": "string", "description": "what comes of it, for the entity you go back to"}},
-            "required": ["on", "why"]}}]));
+            "required": ["sql", "why"]}}]));
     assert_eq!(h.get("Dir:d", "vlist"), json!([]), "a class with no declaration has none");
 }
 
@@ -226,14 +222,13 @@ fn meta_lists_the_declared_verbs_of_the_entitys_classes_with_their_arguments_and
 fn a_declared_verb_without_an_id_gets_one_and_why_and_context_pass_the_check() {
     let d = dir();
     let (mut c, mut f) = world(&d, PACK).unwrap();
-    command(&mut c, &mut f, "Command:n");
-    put(&mut c, &mut f, "Command:n", "run", json!({"cmd": ["sh", "-c", &format!("printf 'hi\\n' > {}", d.join("n.txt").display())], "why": "to note it", "context": "next: read it"}));
+    store(&mut c, &mut f, "Store:n");
+    put(&mut c, &mut f, "Store:n", "run", json!({"sql": "select 1", "why": "to note it", "context": "next: read it"}));
     land(&mut c, &mut f);
-    assert_eq!(std::fs::read_to_string(d.join("n.txt")).unwrap(), "hi\n");
-    let r = &c.docs["Command:n"].props["run_result"];
+    let r = &c.docs["Store:n"].props["run_result"];
     assert!(r["id"].as_str().map_or(false, |i| i.starts_with("run-")), "the receipt carries the id the engine gave: {r}");
-    assert_eq!(c.docs["Command:n"].props["run_rc"], json!(0));
+    assert_eq!(c.docs["Store:n"].props["run_rc"], json!(2));
     // a value that is still wrong is refused as before, with why and context beside it
-    put(&mut c, &mut f, "Command:n", "run", json!({"cmd": 5, "why": "x"}));
-    assert!(c.docs["Command:n"].props["run_result"]["head"].as_str().unwrap().contains("`cmd` is not a list"));
+    put(&mut c, &mut f, "Store:n", "run", json!({"sql": 5, "why": "x"}));
+    assert!(c.docs["Store:n"].props["run_result"]["head"].as_str().unwrap().contains("`sql` is not text"));
 }

@@ -2014,7 +2014,7 @@ impl Fields {
         if core.docs.get(eid).map(|e| e.props.get(prop) == Some(&new)).unwrap_or(false) { return; }   // idempotent
         // a declared property type (`PROP Class.name: type`, docs/cliffvm.md in membrane): a value of another type is refused with a receipt; a clear is always allowed
         if let Some(why) = self.prop_type_error(core, eid, prop, &new) { self.receipt(core, eid, writer, why, new, seq, now); return; }
-        // a driver verb (`Request.send`, `Command.run`, ...) is a COMMAND, not a state: each write of it is one effect, run in write order, and the slot is consumed
+        // a driver verb (`Request.send`, `Store.run`, ...) is a COMMAND, not a state: each write of it is one effect, run in write order, and the slot is consumed
         // at once. The loop check guards state that could cycle inside a cascade; two commands in one cascade (two producers sending to one stream) are both run.
         let check = check && !Self::is_driver_verb(core, eid, prop);
         if check && !self.visited.insert((eid.to_string(), prop.to_string())) {
@@ -2283,8 +2283,7 @@ impl Fields {
         for (e, verb, rec) in core.effect_receipts() {                                       // a driver effect finished
             if !core.docs.contains_key(&e) { continue; }
             let rc = rec.get("rc").cloned().unwrap_or(J::Null);
-            // the Sql driver's and the Cron driver's receipts are journalled (writer `record:`, host.rs stamp_writer): a replay has no file to ask and no timer to wait for, and reads what was answered
-            let w = if e.starts_with("SqlQuery:") || e.starts_with("SqlSource:") || e.starts_with("Cron:") { format!("record:{verb}") } else { format!("driver:{verb}") };
+            let w = format!("driver:{verb}");
             self.emit_unchecked(core, &mut work, &e, &format!("{}_result", verb), rec, &w, seq, now);
             self.emit_unchecked(core, &mut work, &e, &format!("{}_rc", verb), rc, &w, seq, now);
         }
@@ -2971,7 +2970,7 @@ impl Fields {
         if kind_stamped { self.birth(core, &tgt, now, seq); }
     }
 
-    /// A write of a driver verb (Command.run, ...: drivers.rs) runs its effect off the engine; the verb's
+    /// A write of a driver verb (Store.run, ...: drivers.rs) runs its effect off the engine; the verb's
     /// slot is consumed. Entity scripts and peers never trigger one (a refusal receipt says so).
     fn driver_effect(&mut self, core: &mut Core, work: &mut VecDeque<Write>, w: &Write, now: f64, seq: &mut i64) {
         // `retire = true` on any entity asks the host to remove it (docs/cliffvm.md, "Retiring an entity")
@@ -2981,7 +2980,7 @@ impl Fields {
             if w.new.is_null() || w.new == json!("") { return; }
             let Some(cls) = core.docs.get(&w.eid).map(|e| e.cls.clone()) else { return };
             if !crate::drivers::VERBS.iter().any(|(c, v)| *c == cls && *v == w.prop) { return; }
-            let mut props = core.docs.get(&w.eid).map(|e| e.props.clone()).unwrap_or_default();
+            let props = core.docs.get(&w.eid).map(|e| e.props.clone()).unwrap_or_default();
             self.emit_unchecked(core, work, &w.eid, &w.prop.clone(), json!(""), "direct:consumed", seq, now);
             // a declared signature (`VERB Class.verb(args)`, docs/cliffvm.md in membrane): a write that does not match is refused with a receipt that names the argument
             let mut given = None;   // a declared verb's write with no `id` is given one (`<verb>-<n>`): the receipt echoes it
@@ -2997,27 +2996,6 @@ impl Fields {
                     self.emit_unchecked(core, work, &w.eid, &format!("{}_result", w.prop), rec, "driver:refused", seq, now);
                     return;
                 }
-            }
-            if cls == "SqlQuery" {
-                // the Sql driver (sqldrv.rs): the same id as the run noted last is the same run (no second one); a new id runs
-                let id = w.new.get("id").cloned().unwrap_or(J::Null);
-                if !id.is_null() && props.get("running").and_then(|r| r.get("id")) == Some(&id) { return; }
-                self.emit_unchecked(core, work, &w.eid, "running", json!({"id": id, "started": now}), "driver:running", seq, now);
-                // the source's own props ride along (the effect runs off the engine and reads no entity)
-                let name = props.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let src = format!("SqlSource:{name}");
-                if let Some(s) = core.docs.get(&src) {
-                    props.insert("source_eid".into(), json!(src));
-                    for (k, p) in [("path", "source_path"), ("mode", "source_mode")] { if let Some(v) = s.props.get(k) { props.insert(p.into(), v.clone()); } }
-                }
-            }
-            if cls == "Channel" && w.prop == "open" {
-                if let Some(c) = w.new.get("cmd").filter(|c| !c.is_null()) { self.emit_unchecked(core, work, &w.eid, "cmd", c.clone(), "driver:cmd", seq, now); }   // `open = {id, cmd}`: the cmd is kept on the entity, so a later open needs none
-            }
-            if cls == "Command" && w.prop == "run" {
-                if let Some(c) = w.new.get("cmd").filter(|c| !c.is_null()) { self.emit_unchecked(core, work, &w.eid, "cmd", c.clone(), "driver:cmd", seq, now); }   // `run = {id, cmd}`: the cmd is kept on the entity
-                // a run in flight reads `running` (proc.c1f `status`) until its receipt lands
-                self.emit_unchecked(core, work, &w.eid, "running", json!({"id": w.new.get("id").cloned().unwrap_or(J::Null), "started": now, "timeout_s": w.new.get("timeout_s").or(props.get("timeout_s")).cloned().unwrap_or(J::Null)   /* only what was STATED: a replay has no store, so the default is not read here */}), "driver:running", seq, now);
             }
             if w.writer.starts_with("script:") || w.writer.starts_with("peer") {
                 let id = w.new.get("id").cloned().unwrap_or(J::Null);

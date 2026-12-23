@@ -42,11 +42,6 @@ pub enum Poll { Ready(Result<Vec<J>, String>), Pending }
 
 enum State { Pending, Done(Result<Vec<J>, String>) }
 
-/// the number of Command / File / Fetch effects that run at once (operator-approved 2026-11-13; the boot fact `effect_workers` changes it)
-pub const DEFAULT_EFFECT_WORKERS: usize = 4;
-
-type EffectJob = (String, String, Box<dyn FnOnce(&Arc<(Mutex<Shared>, Condvar)>, &str) -> J + Send>);
-
 #[derive(Default)]
 pub struct Shared {
     results: HashMap<String, State>,
@@ -66,13 +61,6 @@ pub struct Shared {
     /// the effects started and not yet taken by the engine's round, by their entity (a receipt is taken: the entity is no longer in flight); what the engine's
     /// garbage collector reads as "a running effect holds the entity" (`Store::holds`)
     in_flight: HashMap<String, usize>,
-    /// the cap on the effect workers of the slow drivers (Command, File, Fetch): the boot fact `effect_workers` (0 = the default, 4), and how many run now
-    workers_cap: usize,
-    workers_active: usize,
-    effect_queue: std::collections::VecDeque<EffectJob>,
-    effect_workers_spawned: usize,
-    /// the boot fact `command_timeout_s` (0 = the default, drivers::DEFAULT_COMMAND_TIMEOUT_S): the limit of a Command run that states no `timeout_s`
-    command_timeout_s: f64,
     /// the HTTP door (http.rs): requests that arrived (taken by the engine's next round as entities), the connections held
     /// open until a pack answers, and the listeners' stop flags by their entity
     inbound: Vec<(String, String, serde_json::Map<String, J>)>,
@@ -84,12 +72,6 @@ pub struct Shared {
     listeners: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
     /// each door's token secret by its entity (the verify verb reads it; a prop never carries it)
     secrets: HashMap<String, Vec<u8>>,
-    /// a running command's child process, by its entity (Command.stop kills it)
-    children: HashMap<String, Arc<Mutex<Option<std::process::Child>>>>,
-    /// the armed timers of the Cron driver (drivers.rs `arm`), by their entity: (the run's id, the epoch second to wake at); one per entity
-    timers: HashMap<String, (J, f64)>,
-    /// the open connections of the Sql driver (sqldrv.rs), by their SqlSource entity
-    sources: HashMap<String, crate::sqldrv::SourceSlot>,
     done: u64,
     /// the barest seat (operator 2026-11-12): the door verifies nothing (every request is `authed`), and a listen that names no host binds `bind`
     plain: bool,
@@ -318,73 +300,6 @@ impl Store {
         }).expect("a thread for an effect");
     }
 
-    /// An effect of a SLOW driver (Command, File, Fetch): queued in memory and run by at most `workers_cap` (boot fact `effect_workers`, default 4) worker threads,
-    /// so a burst of effects never spawns thousands of parked OS threads. A held door request or an open stream is no worker.
-    pub fn effect_limited(&self, eid: &str, verb: &str, job: Box<dyn FnOnce(&Arc<(Mutex<Shared>, Condvar)>, &str) -> J + Send>) {
-        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.effects_running += 1;
-        *g.in_flight.entry(eid.to_string()).or_insert(0) += 1;
-        g.effect_queue.push_back((eid.to_string(), verb.to_string(), job));
-        spawn_effect_workers(&self.sh, &mut g);
-    }
-
-    /// The Cron driver's timer: wake `eid` at epoch second `at`, once. A second `arm` for the same entity REPLACES the first (a write of a schedule re-arms);
-    /// a null `at` disarms. The entity is "in flight" (the collector and the memory policy leave it) while a timer is armed. No thread: the host's loop asks
-    /// `fire_due` with ITS clock (`Host::pump`), so a test with a fake clock needs no sleep and a replay never re-arms (it has no store).
-    pub fn arm_timer(&self, eid: &str, id: &J, at: Option<f64>) {
-        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-        let had = match at {
-            Some(at) => g.timers.insert(eid.to_string(), (id.clone(), at)).is_some(),
-            None => g.timers.remove(eid).is_some(),
-        };
-        match (had, at.is_some()) {
-            (false, true) => { *g.in_flight.entry(eid.to_string()).or_insert(0) += 1; }
-            (true, false) => { if let Some(n) = g.in_flight.get_mut(eid) { *n -= 1; if *n == 0 { g.in_flight.remove(eid); } } }
-            _ => {}
-        }
-    }
-
-    /// Every timer whose time has come at `now` (epoch seconds) is taken out and answers with its receipt `{id, status, rc, at, fired}` (`at`: the time it was
-    /// armed for, `fired`: `now`); the engine takes it at its next round like any effect's. -> how many fired.
-    pub fn fire_due(&self, now: f64) -> usize {
-        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-        if g.timers.is_empty() { return 0; }
-        let due: Vec<String> = g.timers.iter().filter(|(_, (_, at))| *at <= now).map(|(e, _)| e.clone()).collect();
-        for e in &due {
-            if let Some((id, at)) = g.timers.remove(e) {
-                let rec = serde_json::json!({"id": id, "status": "ok", "rc": 0, "at": crate::drivers::num_json(at), "fired": crate::drivers::num_json(now)});
-                g.receipts.push((e.clone(), "arm".to_string(), rec));
-            }
-        }
-        if !due.is_empty() { g.done += 1; self.sh.1.notify_all(); }
-        due.len()
-    }
-
-    /// The connection slot of a SqlSource entity (sqldrv.rs): made empty at first use, kept for the life of the process.
-    pub fn sql_source(&self, eid: &str) -> crate::sqldrv::SourceSlot {
-        self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).sources.entry(eid.to_string()).or_default().clone()
-    }
-
-    /// A receipt for an entity that is not the one the effect runs on (the Sql driver tells the SqlSource how its open went): taken by the engine's next round.
-    pub fn note_receipt(&self, eid: &str, verb: &str, rec: J) {
-        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.receipts.push((eid.to_string(), verb.to_string(), rec));
-        g.done += 1;
-        self.sh.1.notify_all();
-    }
-
-    /// The limit of a Command run that states no `timeout_s` (the boot fact `command_timeout_s`); 0 = the default.
-    pub fn set_command_timeout(&self, s: f64) { self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).command_timeout_s = s; }
-    pub fn command_timeout(&self) -> f64 { let t = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).command_timeout_s; if t > 0.0 { t } else { crate::drivers::DEFAULT_COMMAND_TIMEOUT_S } }
-
-    /// The cap on the slow drivers' workers (the boot fact `effect_workers`).
-    pub fn set_effect_workers(&self, n: usize) {
-        let mut g = self.sh.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.workers_cap = n;
-        spawn_effect_workers(&self.sh, &mut g);
-        self.sh.1.notify_all();
-    }
-
     /// Drop the kept answers of every asker whose name starts with `prefix` (a banner build starts fresh); a job
     /// still running finishes and its answer is dropped.
     pub fn forget(&self, prefix: &str) {
@@ -467,13 +382,6 @@ impl Store {
         g.conns.contains_key(&n) || g.streams.contains_key(&n)
     }
 
-    /// Stop a running command (Command.stop): its child is killed; its run's receipt says so.
-    pub fn kill(&self, eid: &str) -> bool {
-        let c = self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).children.get(eid).cloned();
-        // the child leads its own process group (drivers.rs): the whole tree dies at once
-        match c { Some(c) => c.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|ch| { let r = unsafe { libc::kill(-(ch.id() as i32), libc::SIGKILL) } == 0; if !r { let _ = ch.kill(); } true }).unwrap_or(false), None => false }
-    }
-
     fn finish(&self, k: &str, r: Result<Vec<J>, String>) -> Poll {
         self.sh.0.lock().unwrap_or_else(|e| e.into_inner()).results.remove(k);
         Poll::Ready(r)
@@ -536,96 +444,3 @@ fn interrupt_all(sh: &Arc<(Mutex<Shared>, Condvar)>) {
 fn outstanding(sh: &Shared) -> usize {
     sh.results.values().filter(|v| matches!(v, State::Pending)).count() + sh.ready.len() + sh.effects_running + sh.receipts.len() + sh.inbound.len()
 }
-
-/// The drivers' access to a running command's slot (proc.rs).
-pub(crate) fn child_slot(sh: &Arc<(Mutex<Shared>, Condvar)>, eid: &str) -> Arc<Mutex<Option<std::process::Child>>> {
-    let slot = Arc::new(Mutex::new(None));
-    sh.0.lock().unwrap_or_else(|e| e.into_inner()).children.insert(eid.to_string(), slot.clone());
-    slot
-}
-pub(crate) fn child_done(sh: &Arc<(Mutex<Shared>, Condvar)>, eid: &str) {
-    sh.0.lock().unwrap_or_else(|e| e.into_inner()).children.remove(eid);
-}
-
-fn spawn_effect_workers(sh: &Arc<(Mutex<Shared>, Condvar)>, g: &mut Shared) {
-    let cap = if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap };
-    let want = cap.min(g.workers_active + g.effect_queue.len());
-    while g.effect_workers_spawned < want {
-        g.effect_workers_spawned += 1;
-        let sh2 = sh.clone();
-        if let Err(e) = std::thread::Builder::new().name("membrane-effect".into()).spawn(move || {
-            loop {
-                let item = {
-                    let mut g = sh2.0.lock().unwrap_or_else(|e| e.into_inner());
-                    let cap = if g.workers_cap == 0 { DEFAULT_EFFECT_WORKERS } else { g.workers_cap };
-                    if g.workers_active >= cap {
-                        g.effect_workers_spawned -= 1;
-                        break;
-                    }
-                    match g.effect_queue.pop_front() {
-                        Some(it) => { g.workers_active += 1; it }
-                        None => { g.effect_workers_spawned -= 1; break; }
-                    }
-                };
-                let (eid, verb, job) = item;
-                let rec = job(&sh2, &eid);
-                let mut g = sh2.0.lock().unwrap_or_else(|e| e.into_inner());
-                g.workers_active -= 1;
-                g.effects_running -= 1;
-                g.receipts.push((eid, verb, rec));
-                g.done += 1;
-                sh2.1.notify_all();
-            }
-        }) {
-            g.effect_workers_spawned -= 1;
-            if g.effect_workers_spawned == 0 { panic!("a thread for an effect: {e}"); }
-            break;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn effect_limited_reuses_bounded_worker_threads_instead_of_spawning_per_job() {
-        let dir = std::env::temp_dir();
-        let st = Store::io_only(dir.to_str().unwrap());
-        st.set_effect_workers(2);
-
-        let n = 200usize;
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_active = Arc::new(AtomicUsize::new(0));
-        let tids = Arc::new(Mutex::new(HashSet::new()));
-
-        for i in 0..n {
-            let active = active.clone();
-            let max_active = max_active.clone();
-            let tids = tids.clone();
-            st.effect_limited(&format!("Fetch:t:{i}"), "request", Box::new(move |_, _| {
-                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-                max_active.fetch_max(cur, Ordering::SeqCst);
-                tids.lock().unwrap().insert(std::thread::current().id());
-                std::thread::sleep(Duration::from_millis(1));
-                active.fetch_sub(1, Ordering::SeqCst);
-                serde_json::json!({"ok": true})
-            }));
-        }
-
-        let mut got = 0usize;
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while got < n && std::time::Instant::now() < deadline {
-            let r = st.take_receipts();
-            got += r.len();
-            if got < n { std::thread::sleep(Duration::from_millis(5)); }
-        }
-        assert_eq!(got, n, "all queued receipts must land");
-        assert!(max_active.load(Ordering::SeqCst) <= 2, "must respect workers_cap=2");
-        let thread_count = tids.lock().unwrap().len();
-        assert!(thread_count <= 2, "must not spawn a thread per queued effect (saw {thread_count} threads for {n} jobs)");
-    }
-}
-

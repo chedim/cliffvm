@@ -67,9 +67,7 @@ pub fn last_of_each(out: &[J], counts: impl Fn(&J) -> bool) -> Vec<bool> {
 
 /// The store writer for an engine write (fields_live.stamp_writer): derived.
 pub fn stamp_writer(engine_writer: &str) -> String {
-    // a RECORDED receipt (the Sql driver's: the answer of a file the replay must not ask again) is OUTSIDE, so it is journalled
     let w = engine_writer.trim_start_matches("field:");
-    if w.starts_with("record:") { return format!("host:{w}"); }
     format!("{WRITER}{w}")
 }
 
@@ -93,7 +91,7 @@ pub const SEAT_NS: &str = "membrane";
 /// driver/host/derived outputs over ports. Registered at open, BEFORE packs load, so a pack whose getters read one is not refused by
 /// the closure. (Driver writes are routed to `engine_values`, not entity data cells.)
 pub const ENGINE_VOCAB: &[&str] = &[
-    "started", "command_timeout_s", "run_result", "run_rc", "running", "stdout", "stderr", "rc", "id", "timeout_s", "finished",
+    "started", "run_result", "run_rc", "running", "stdout", "stderr", "rc", "id", "timeout_s", "finished",
     "path", "seen", "content", "request_result", "open_result", "head", "v", "word", "sentence", "identifier", "number", "url", "start", "end", "of", "name",
     // semtext engine (a port): `text` is its INPUT; spans/words/sentences are its OUTPUTS
     "text", "sentences", "words", "identifiers", "count",
@@ -705,7 +703,6 @@ impl Host {
     pub fn pump(&self) {
         for _ in 0..16 {
             let now = self.now();
-            { let g = self.eng(); if let Some(st) = &g.0.store { st.fire_due(now); } }   // the Cron timers that are due at THIS host's clock answer (a fake clock in a test; no thread waits)
             let inbound = { let g = self.eng(); g.0.inbound() };
             let mut had = !inbound.is_empty();
             for (e, cls, props) in inbound { self.born_at(now, &e, &cls, props, DOOR_WRITER); }
@@ -1585,9 +1582,6 @@ impl Host {
         let mut g = self.eng();
         if let Some(m) = g.0.engine_values.get_mut(eid) { m.remove(prop); if m.is_empty() { g.0.engine_values.remove(eid); } }
     }
-    /// The cap on the slow drivers' workers (Command, File, Fetch), the boot fact `effect_workers`.
-    pub fn set_command_timeout(&self, s: f64) { if let Some(st) = &self.eng().0.store { st.set_command_timeout(s); } }
-    pub fn set_effect_workers(&self, n: usize) { if let Some(st) = &self.eng().0.store { st.set_effect_workers(n); } }
     pub fn waiter(&self) -> Option<crate::store::Waiter> { self.waiter.clone() }
 }
 
