@@ -5,7 +5,6 @@
 //!   [{name, kind, size, mtime}], `stat(path)` -> {exists, kind, size, mtime}.
 //! - Effects are writes the engine runs itself (fields.rs `effect`), off its lock, with a receipt on the entity as
 //!   `<verb>_result` = {id, status, rc, head, ...} and `<verb>_rc` at the next round:
-//!     File:<...>.write  = {id, content, append}     File.move = {id, to}     File.delete = {id}
 //!     Command:<...>.run = {id, args}  (the entity's cmd, or the `cmd` in the run value (also stored on the entity): an argument list, or a string run by `sh -c`; cwd;
 //!                                     env_from {VAR: ENV_VAR}: secrets named, read here, never stored)
 //!     SqlQuery:<...>.run = {id, args, max_rows}  (a prepared statement on a second SQLite file: sqldrv.rs)
@@ -96,35 +95,12 @@ fn mtime(m: &std::fs::Metadata) -> J {
 fn kind(m: &std::fs::Metadata) -> &'static str { if m.is_dir() { "dir" } else if m.is_file() { "file" } else { "other" } }
 
 /// A getter's `read` / `listdir` / `stat`.
-/// The paths the File driver is writing: (how many writes of it have started or ended, how many run now). A read that overlaps one is made again.
-static WRITES: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (u64, u32)>>> = std::sync::Mutex::new(None);
-
-fn writes_of(p: &std::path::Path) -> (u64, u32) {
-    WRITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(p).copied().unwrap_or((0, 0))
-}
-
-fn mark_writes(paths: &[std::path::PathBuf], starting: bool) {
-    let mut g = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let m = g.get_or_insert_with(Default::default);
-    for p in paths { let e = m.entry(p.clone()).or_insert((0, 0)); e.0 += 1; e.1 = if starting { e.1 + 1 } else { e.1.saturating_sub(1) }; }
-}
-
-/// `read`, made again for as long as a write of `p` runs or ran while it was reading.
-fn settled<T>(p: &std::path::Path, mut read: impl FnMut() -> T) -> T {
-    loop {
-        let before = writes_of(p);
-        let r = read();
-        if before.1 == 0 && writes_of(p) == before { return r; }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
 pub fn request(st: &Store, asker: &str, f: &str, path: &str) -> Poll {
     let p = resolve(&st.dir, path);
     let key = format!("\u{2}{}\u{0}{}", f, p.display());
     let f = f.to_string();
     st.request_job(asker, key, false, Box::new(move || -> Result<Vec<J>, String> {
-        settled(&p, || -> Result<Vec<J>, String> {
+        {
             match f.as_str() {
                 "read" => std::fs::read_to_string(&p).map(|t| vec![J::String(t)]).map_err(|e| format!("read {}: {}", p.display(), e)),
                 "listdir" => {
@@ -142,7 +118,7 @@ pub fn request(st: &Store, asker: &str, f: &str, path: &str) -> Poll {
                     Err(_) => json!({"exists": false}),
                 }]),
             }
-        })
+        }
     }))
 }
 pub fn key(st: &Store, f: &str, path: &str) -> String { format!("\u{2}{}\u{0}{}", f, resolve(&st.dir, path).display()) }
@@ -160,15 +136,12 @@ pub(crate) fn receipt(id: &J, rc: i64, head: String, extra: Map<String, J>) -> J
 }
 
 /// The driver verbs the engine runs: (class, verb).
-pub const VERBS: [(&str, &str); 20] = [("Channel", "open"), ("Channel", "send"), ("Channel", "read"), ("Channel", "close"), ("Cron", "arm"), ("File", "write"), ("File", "move"), ("File", "delete"), ("Command", "run"), ("Command", "stop"), ("Store", "run"), ("Http", "listen"), ("Request", "respond"), ("Request", "verify"), ("Request", "mint"), ("Request", "stream"), ("Request", "send"), ("Request", "end"), ("Fetch", "request"), ("SqlQuery", "run")];
+pub const VERBS: [(&str, &str); 17] = [("Channel", "open"), ("Channel", "send"), ("Channel", "read"), ("Channel", "close"), ("Cron", "arm"), ("Command", "run"), ("Command", "stop"), ("Store", "run"), ("Http", "listen"), ("Request", "respond"), ("Request", "verify"), ("Request", "mint"), ("Request", "stream"), ("Request", "send"), ("Request", "end"), ("Fetch", "request"), ("SqlQuery", "run")];
 
 /// Run one effect (the engine calls this for a write of a driver verb). `props` are the entity's.
 pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map<String, J>) {
     let id = req.get("id").cloned().unwrap_or(J::Null);
     let dir = st.dir.clone();
-    // the written `path`, else (a File) the key: `File:<path>` is the path, as the reads take it (the same rule as `File.at` in fs.c1f)
-    let key = if cls == "File" { eid.split_once("File:").map(|x| x.1).filter(|k| !k.is_empty()) } else { None };
-    let path = props.get("path").and_then(|v| v.as_str()).or(key).map(|p| resolve(&dir, p));
     match (cls, verb) {
         ("Http", "listen") | ("Request", "respond") => {   // the HTTP door (http.rs): a listener, and the answer to a held request
             let (req2, verb2) = (req.clone(), verb.to_string());
@@ -353,62 +326,6 @@ pub fn effect(st: &Store, eid: &str, cls: &str, verb: &str, req: &J, props: &Map
                 rec
             }));
         }
-        ("File", v) => {
-            let Some(path) = path else {
-                let id2 = id.clone();
-                st.effect_limited(eid, verb, Box::new(move |_, _| receipt(&id2, 2, "a File needs `path`".into(), Map::new())));
-                return;
-            };
-            let req = req.clone();
-            let v = v.to_string();
-            st.effect_limited(eid, verb, Box::new(move |sh, _| {
-                // what this changes: the file and its folder, and for a move the place it goes to and that folder
-                let to = req.get("to").and_then(|t| t.as_str()).map(|t| resolve(&dir, t));
-                let touched: Vec<std::path::PathBuf> = std::iter::once(path.clone()).chain(to).flat_map(|p| [p.parent().map(|d| d.to_path_buf()), Some(p)]).flatten().collect();
-                mark_writes(&touched, true);
-                let r: Result<String, String> = match v.as_str() {
-                    "write" => {
-                        let content = req.get("content").map(|c| c.as_str().map(|s| s.to_string()).unwrap_or_else(|| c.to_string())).unwrap_or_default();
-                        let append = req.get("append").and_then(|a| a.as_bool()).unwrap_or(false);
-                        (|| {
-                            if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
-                            if append { use std::io::Write; std::fs::OpenOptions::new().create(true).append(true).open(&path)?.write_all(content.as_bytes())?; }
-                            else { std::fs::write(&path, content.as_bytes())?; }
-                            Ok::<_, std::io::Error>(format!("wrote {} bytes to {}", content.len(), path.display()))
-                        })().map_err(|e| format!("{}: {}", path.display(), e))
-                    }
-                    "move" => {
-                        let to = req.get("to").and_then(|t| t.as_str()).map(|t| resolve(&dir, t));
-                        match to { Some(to) => std::fs::rename(&path, &to).map(|_| format!("moved to {}", to.display())).map_err(|e| e.to_string()), None => Err("move needs `to`".into()) }
-                    }
-                    _ => {
-                        let m = std::fs::metadata(&path);
-                        match m { Ok(m) if m.is_dir() => std::fs::remove_dir(&path), _ => std::fs::remove_file(&path) }
-                            .map(|_| format!("deleted {}", path.display())).map_err(|e| format!("{}: {}", path.display(), e))
-                    }
-                };
-                mark_writes(&touched, false);
-                sh.0.lock().unwrap_or_else(|e| e.into_inner()).drop_reads(&touched);
-                match r { Ok(h) => receipt(&id, 0, h, Map::new()), Err(e) => receipt(&id, 1, e, Map::new()) }
-            }));
-        }
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod settled_tests {
-    use super::*;
-
-    #[test]
-    fn a_read_that_overlaps_a_write_is_made_again() {
-        let p = std::path::PathBuf::from("/settled-test/x");
-        let mut calls = 0;
-        let got = settled(&p, || {
-            calls += 1;
-            if calls == 1 { mark_writes(&[p.clone()], true); mark_writes(&[p.clone()], false); }
-            calls
-        });
-        assert_eq!(got, 2);
     }
 }

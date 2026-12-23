@@ -20,7 +20,7 @@ fn open(path: &str, effects: bool) -> Host {
     h.rebuild();
     h
 }
-/// `boom` writes a value, an entity of another class, an entity it makes and a file, then spends more steps than the budget allows; `fine` does the same and finishes.
+/// `boom` writes a value, an entity of another class, an entity it makes and a program run, then spends more steps than the budget allows; `fine` does the same and finishes.
 const PACK: &str = "PACK at 1
 Made.shown getter: this.eid
 Box.boom on-setter boom:
@@ -28,14 +28,14 @@ Box.boom on-setter boom:
     this.a = 1
     ('Other:o').seen = 2
     Made:m = Made(x: 3)
-    ('File:f').write = {'id': 'w', 'content': 'never'}
+    ('Command:f').run = {'id': 'w', 'cmd': ['sh', '-c', 'echo never > ' + this.dir + '/f.txt']}
     this.b = len([x + 1 for x in this.big])
 Box.fine on-setter fine:
   WHEN this.fine == True:
     this.c = 1
     ('Other:o').seen = 2
     Made:k = Made(x: 3)
-    ('File:g').write = {'id': 'w', 'content': 'written'}
+    ('Command:g').run = {'id': 'w', 'cmd': ['sh', '-c', 'echo written > ' + this.dir + '/g.txt']}
     this.d = len([x + 1 for x in this.small])
 ";
 const BUDGET: u64 = 60;
@@ -46,9 +46,9 @@ impl Drop for Budget { fn drop(&mut self) { expr::set_eval_budget(None); } }
 fn world(path: &str, effects: bool, dir: &str) -> Host {
     let h = open(path, effects);
     h.born("Other:o", "Other", props(json!({})), "person");
-    h.born("File:f", "File", props(json!({"path": format!("{dir}/f.txt")})), "person");
-    h.born("File:g", "File", props(json!({"path": format!("{dir}/g.txt")})), "person");
-    h.born("Box:b", "Box", props(json!({"big": (0..500).collect::<Vec<i32>>(), "small": [1, 2, 3]})), "person");
+    h.born("Command:f", "Command", props(json!({})), "person");
+    h.born("Command:g", "Command", props(json!({})), "person");
+    h.born("Box:b", "Box", props(json!({"dir": dir, "big": (0..500).collect::<Vec<i32>>(), "small": [1, 2, 3]})), "person");
     h.pump();
     h
 }
@@ -80,13 +80,13 @@ fn an_effect_the_failed_setter_asked_for_never_reaches_the_driver() {
     let dir = std::env::temp_dir().join(format!("atomic-d-{}", common::unique())); std::fs::create_dir_all(&dir).unwrap();
     let d = dir.to_str().unwrap();
     let h = world(&store(), true, d);
-    h.write("Box:b", "fine", json!(true), "person");   // the control: a setter that finishes writes its file
+    h.write("Box:b", "fine", json!(true), "person");   // the control: a setter that finishes runs its program
     for _ in 0..50 { h.pump(); if dir.join("g.txt").exists() { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
     assert!(dir.join("g.txt").exists(), "the control: a finished setter's effect ran");
     let _b = Budget::on();
     h.write("Box:b", "boom", json!(true), "person");
     for _ in 0..25 { h.pump(); std::thread::sleep(std::time::Duration::from_millis(20)); }
-    assert!(!dir.join("f.txt").exists(), "the failed setter's file write never started");
+    assert!(!dir.join("f.txt").exists(), "the failed setter's program never started");
 }
 
 #[test]

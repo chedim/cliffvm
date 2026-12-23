@@ -138,14 +138,6 @@ pub fn key(sql: &str, args: &[J]) -> String { format!("{}\u{0}{}", sql, J::Array
 pub fn jsonl_key(name: &str) -> String { format!("\u{1}jsonl\u{0}{}", name) }
 /// Each asker has its own answer: two getters asking the same thing never take each other's (a shared answer is
 /// consumed by one and wakes both: they asked again forever -- the 2026-11-10 hang).
-impl Shared {
-    /// The answered reads (`read`, `listdir`, `stat`) of these paths are out of date: the next ask reads again.
-    pub(crate) fn drop_reads(&mut self, paths: &[std::path::PathBuf]) {
-        let ends: Vec<String> = paths.iter().map(|p| format!("\u{0}{}", p.display())).collect();
-        self.results.retain(|k, s| !(matches!(s, State::Done(_)) && k.contains('\u{2}') && ends.iter().any(|e| k.ends_with(e.as_str()))));
-    }
-}
-
 pub fn scoped(asker: &str, k: &str) -> String { format!("{}\u{3}{}", asker, k) }
 
 impl Store {

@@ -2971,7 +2971,7 @@ impl Fields {
         if kind_stamped { self.birth(core, &tgt, now, seq); }
     }
 
-    /// A write of a driver verb (File.write, Command.run, ...: drivers.rs) runs its effect off the engine; the verb's
+    /// A write of a driver verb (Command.run, ...: drivers.rs) runs its effect off the engine; the verb's
     /// slot is consumed. Entity scripts and peers never trigger one (a refusal receipt says so).
     fn driver_effect(&mut self, core: &mut Core, work: &mut VecDeque<Write>, w: &Write, now: f64, seq: &mut i64) {
         // `retire = true` on any entity asks the host to remove it (docs/cliffvm.md, "Retiring an entity")

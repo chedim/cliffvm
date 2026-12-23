@@ -1,4 +1,4 @@
-//! The stdlib drivers (#1044): fs reads as asynchronous getter built-ins; File and Command effects run by the engine
+//! The stdlib drivers (#1044): fs reads as asynchronous getter built-ins; Command effects run by the engine
 //! off its lock, their receipts landing as `<verb>_result`; entity scripts never trigger one.
 use cliffvm::fields::Fields;
 use cliffvm::store::Store;
@@ -67,20 +67,21 @@ fn files_are_read_listed_and_statted_by_getters() {
 }
 
 #[test]
-fn a_file_write_is_an_effect_with_a_receipt_and_scripts_are_refused() {
+fn a_command_is_an_effect_with_a_receipt_and_scripts_are_refused() {
     let d = dir();
     let (mut c, mut f) = world(&d);
-    c.load("File:n".into(), "File".into(), json!({"path": "notes/n.txt"}).as_object().unwrap().clone(), None, 0.0);
+    c.load("Command:n".into(), "Command".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
     let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
-    put(&mut c, &mut f, "File:n", "write", json!({"id": "w1", "content": "line one\n"}), "person");
-    assert_eq!(c.docs["File:n"].props["write"], json!(""));                           // the slot is consumed at once
+    let out = d.join("n.txt");
+    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w1", "cmd": ["sh", "-c", format!("echo 'line one' > {}", out.display())]}), "person");
+    assert_eq!(c.docs["Command:n"].props["run"], json!(""));                          // the slot is consumed at once
     land(&mut c, &mut f);
-    assert_eq!(std::fs::read_to_string(d.join("notes/n.txt")).unwrap(), "line one\n");
-    assert_eq!(c.docs["File:n"].props["write_result"]["id"], json!("w1"));
-    assert_eq!(c.docs["File:n"].props["write_rc"], json!(0));
-    put(&mut c, &mut f, "File:n", "write", json!({"id": "w2", "content": "x"}), "script:Component:x");
-    assert_eq!(c.docs["File:n"].props["write_result"]["rc"], json!(2));
-    assert_eq!(std::fs::read_to_string(d.join("notes/n.txt")).unwrap(), "line one\n");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "line one\n");
+    assert_eq!(c.docs["Command:n"].props["run_result"]["id"], json!("w1"));
+    assert_eq!(c.docs["Command:n"].props["run_rc"], json!(0));
+    put(&mut c, &mut f, "Command:n", "run", json!({"id": "w2", "cmd": ["sh", "-c", format!("echo x > {}", out.display())]}), "script:Component:x");
+    assert_eq!(c.docs["Command:n"].props["run_result"]["rc"], json!(2));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "line one\n");
 }
 
 #[test]
@@ -130,52 +131,15 @@ fn temp_dir_of(tag: &str) -> std::path::PathBuf {
     p
 }
 
-fn write_result(path: &str) -> J {
-    let d = dir();
-    let (mut c, mut f) = world(&d);
-    c.load("File:w".into(), "File".into(), json!({"path": path}).as_object().unwrap().clone(), None, 0.0);
-    put(&mut c, &mut f, "File:w", "write", json!({"id": "t", "content": "x"}), "model");
-    land(&mut c, &mut f);
-    c.docs["File:w"].props.get("write_result").cloned().unwrap_or(J::Null)
-}
-
-#[test]
-fn a_file_is_written_under_a_temporary_folder() {
-    let t = temp_dir_of("write");
-    let p = t.join("a.txt");
-    let r = write_result(p.to_str().unwrap());
-    assert_eq!(r["rc"], json!(0), "{r}");
-    assert_eq!(std::fs::read_to_string(&p).unwrap(), "x");
-    let q = std::env::temp_dir().join(format!("cliffvm-noguard-{}-os.txt", std::process::id()));
-    let r = write_result(q.to_str().unwrap());
-    assert_eq!(r["rc"], json!(0), "the OS temp folder too: {r}");
-    let _ = std::fs::remove_file(&q); let _ = std::fs::remove_dir_all(&t);
-}
-
-#[test]
-fn a_move_into_a_temporary_folder_works() {
-    let d = dir();
-    let t = temp_dir_of("move");
-    std::fs::write(d.join("keep.txt"), "x").unwrap();
-    let (mut c, mut f) = world(&d);
-    c.load("File:m".into(), "File".into(), json!({"path": d.join("keep.txt").to_str().unwrap()}).as_object().unwrap().clone(), None, 0.0);
-    put(&mut c, &mut f, "File:m", "move", json!({"id": "m", "to": t.join("elsewhere.txt").to_str().unwrap()}), "model");
-    land(&mut c, &mut f);
-    let r = c.docs["File:m"].props.get("move_result").cloned().unwrap();
-    assert_eq!(r["rc"], json!(0), "{r}");
-    assert!(t.join("elsewhere.txt").exists() && !d.join("keep.txt").exists());
-    let _ = std::fs::remove_dir_all(&t);
-}
-
 #[test]
 fn the_seats_own_folder_may_be_a_temporary_one_and_reading_a_temporary_file_is_fine() {
     let d = dir();                                          // a throwaway seat's data folder lives under the OS temp dir
+    std::fs::write(d.join("ok.txt"), "fine").unwrap();
     let (mut c, mut f) = world(&d);
     c.load("File:ok".into(), "File".into(), json!({"path": d.join("ok.txt").to_str().unwrap()}).as_object().unwrap().clone(), None, 0.0);
-    put(&mut c, &mut f, "File:ok", "write", json!({"id": "w", "content": "fine"}), "model");
+    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
     land(&mut c, &mut f);
-    assert_eq!(c.docs["File:ok"].props["write_result"]["rc"], json!(0));
-    assert_eq!(std::fs::read_to_string(d.join("ok.txt")).unwrap(), "fine");
+    assert_eq!(c.docs["File:ok"].props["text"], json!("fine"));
 }
 
 fn run_result(cwd: Option<&str>, args: J) -> J {
