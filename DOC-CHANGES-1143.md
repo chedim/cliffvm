@@ -67,3 +67,7 @@ null with the reason `pending` instead (vm.rs `Traced::settle`). So `why(x)` of 
 
 `${spec}['eid']` (and `cls`, `position`, `updated`, `touched`, `pinned`) of an entity another graph owns is now a read the owner answers, like any other: the entity there (live), or absent. Before, no read of a special prop was ever noticed, so on a v2 link `Request.mc_w_id` of `entity_write {spec:'os::Process:x'}` stayed `pending` for ever, the write was never made and the door held behind it. A prop the entity has not published still reads `pending` until the owner publishes it (or the owner's `pending_s`, if set).
 Not changed: `run_cliff`'s `eval` runs once in a setter (`cl_start`); a read in it of a foreign entity not yet held reads `pending` that one time (the second call answers). A pack that wants the owner's answer reads it in a getter, as `mc_write` does.
+
+## 6. 0.7.2: a peer that exports nothing yet (fs with no file attached)
+
+On a v2 link a read of an entity is `pending` until the owner's first round ends. A peer with nothing to show sent no round, so every read of it (`fs::File:x` `exists`, `eid`) stayed pending for ever and the door held. graphlink-core `Owner::join` and graphlink-shm `Side::new` now end the first round even when empty (graphlink 0.3.3 after 0.3.2; peers must be rebuilt with it): a read of a file not attached then says `absent: fs::File:x does not exist`. cliffvm needs no change for it; its test `the_fs_peer_answers_a_read_and_a_write_of_a_file_it_has_not_attached` (set `GRAPHLINK_FS` to the peer binary) holds it.

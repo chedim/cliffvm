@@ -406,3 +406,33 @@ fn a_first_read_of_an_os_entity_is_answered_on_a_v2_link() {
     assert!(done(&h), "the first read of os::Cpu:main.ncpu stayed {}", h.get("Box:a", "cpus"));
     for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
 }
+
+/// The real `graphlink-fs` (path in `GRAPHLINK_FS`): the door's way into a file the peer has not attached: the read of its `eid`, of `exists`, and a write of `content` that makes it.
+#[test]
+fn the_fs_peer_answers_a_read_and_a_write_of_a_file_it_has_not_attached() {
+    let Ok(bin) = std::env::var("GRAPHLINK_FS") else { return };
+    let name = fresh_name();
+    let root = std::env::temp_dir().join(format!("fsroot-{name}")); std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("here.txt"), "hi").unwrap();
+    let mut o = Options::new(None); o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("fw", "PACK fw 1\nBox.id getter: ${'fs::File:t7.txt'}['eid']\nBox.ex getter: ${'fs::File:here.txt'}['exists']\nBox.exwhy getter: str(why(${'fs::File:here.txt'}['exists']))\nBox.idwhy getter: str(why(${'fs::File:t7.txt'}['eid']))\nBox.go on-setter go:\n  WHEN this.go == True:\n    ('fs::File:t7.txt').content = 'hello'\n").unwrap();
+    let entry = json!({"name": name, "ns": "fs", "ring_bytes": 262144, "v2": {"queue_bytes": 1048576, "window": 64, "reassembly_bytes": 1099511627776u64, "stall_s": 600},
+        "run": {"argv": [bin, "serve", "--peer", name, "--ns", "fs", "--root", root.to_str().unwrap(), "--slots", "2048", "--key-cap", "128", "--val-cap", "65536", "--epoch", "1", "--spins", "1000", "--depth", "8", "--nap-ms", "50",
+                         "--die-with-parent", "--queue-bytes", "1048576", "--window", "64", "--stall-s", "600", "--reassembly-bytes", "1099511627776"], "restart_wait_s": 5, "max_restarts": 0, "reset_after_s": 60}});
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut peers = Peers::from_fact("membrane", &json!([entry]), None, None, now).unwrap();
+    let spin = |h: &Host, peers: &mut Peers, secs: u64, ok: &dyn Fn(&Host) -> bool| { let t = std::time::Instant::now(); while t.elapsed().as_secs() < secs && !ok(h) { h.pump(); peers.pump(h); std::thread::sleep(std::time::Duration::from_millis(20)); } };
+    spin(&h, &mut peers, 20, &|h| h.get("Vm:fs", "link") == json!("up"));
+    h.born("Box:a", "Box", Map::new(), "t");
+    spin(&h, &mut peers, 10, &|h| !h.get("Box:a", "exwhy").is_null());
+    assert!(h.get("Box:a", "exwhy").as_str().map_or(false, |t| t.contains("absent")), "a file the peer has not attached is absent, not pending: {}", h.get("Box:a", "exwhy"));
+    eprintln!("id={} ex={} exwhy={} idwhy={}", h.get("Box:a", "id"), h.get("Box:a", "ex"), h.get("Box:a", "exwhy"), h.get("Box:a", "idwhy"));
+    h.write("Box:a", "go", json!(true), "person");
+    spin(&h, &mut peers, 10, &|h| h.get("Box:a", "outbox") == json!(0) && root.join("t7.txt").exists());
+    eprintln!("outbox={} refused={} file={:?}", h.get("Box:a", "outbox"), h.get("Box:a", "refused"), std::fs::read_to_string(root.join("t7.txt")));
+    assert!(root.join("t7.txt").exists(), "the file was never made");
+    assert_eq!(h.get("Box:a", "outbox"), json!(0));
+    for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
+    let _ = std::fs::remove_dir_all(&root);
+}
