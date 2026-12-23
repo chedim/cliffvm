@@ -34,3 +34,16 @@ No engine change was needed for the FIRST read: a getter that returns null while
 - docs/entity-api.md "Not built yet / Reads": the first read of another graph's entity needs no new mechanism (a getter that holds is re-read on arrival).
 - What is NOT done (needs a design decision, see the report): the NAMED PROPS of `entity_read` print `name = null: pending: ...` at once when `wait` is 0 (a getter
   that turns a pending read into text is not held by the engine: `why(x)` is how a pack asks for the pending).
+
+## 3. graphlink 0.3.1 (cliffvm commit "peers: graphlink 0.3.1; a version 2 link has no subscription")
+
+`graphlink-*` 0.1.30 -> 0.3.1 in Cargo.toml; only `src/peers.rs` and `tests/peers_v2_1143.rs` change.
+- docs/graph-link.md section 18 (the seat's peers): a v2 link has NO subscription. The seat as OWNER gives the peer everything its packs `EXPORT` when the peer joins
+  (`Owner::join`, round 0), then each turn the exported entities whose props changed are committed as one round (`Owner::commit(t)`, `val`s then `end {t}`).
+  The peer's `sub`/`unsub` are still read (kept for the `changes` feed and for v1 cells) but no longer drive what is sent. A peer's `Class` must therefore be `EXPORT`ed
+  by a seat pack to be seen (tests/peers_v2_1143.rs `EXPORTS`).
+- The seat as REPLICA keeps all the peer exports in the link's `Replica` (applied at each round's `end`) and gives the ENGINE only what it reads (`feed_val` on first read from
+  the replica, then on each change); a node the engine reads that the peer's whole first round lacks is fed `Gone` (reads `absent`), no longer pending until timeout.
+  A v1 link (cells, `sub`) is unchanged.
+- The changes of the seat's exported entities are found by comparing each exported entity's props with the last turn's (as the subscribed ones were); cost O(exported entities) per turn.
+  A cheaper detector (the host's change feed) is a follow-up, not done.

@@ -4,10 +4,10 @@
 //!
 //! Two ways to share the graph with a peer, told apart by the owner's declaration and by what the hello settles on: - **Version 1, cells** (a peer with no `v2` in its entry): the seat also makes its cell table `/gl-<name>-sc` and reads the peer's `/gl-<name>-pc`; one cell per `(entity, prop)`, a fixed number of slots
 //!   (graphlink docs/shared-memory.md). The table exists from the declaration, because such a peer attaches it before it has read the seat's hello.
-//! - **Version 2, events** (an entry with `v2`: graphlink docs/events-v2.md): the seat offers 2 in its hello; when the link settles on 2 no cell region is made. The seat is the OWNER of what the peer
-//!   subscribed to (a dirty set, one `val` per changed entity, a bounded queue, the ack window, the stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what it follows
-//!   (the peer's `val`s are kept in a replica and given to the engine with `feed_val`). A peer declared `v2` that speaks only 1 gets its cell table when the hello settles on 1, if the entry names the
-//!   table's numbers; otherwise it is refused (`refused: version`). The slots of a v2 link are not limited: the replica holds only what was subscribed to, and an `unsub` frees it.
+//! - **Version 2, events** (an entry with `v2`: graphlink docs/events-v2.md): the seat offers 2 in its hello; when the link settles on 2 no cell region is made and there is NO subscription. The seat is the
+//!   OWNER of what its packs `EXPORT` (the peer is given all of it when it joins, then every change: a dirty set, one `val` per changed entity, a round closed by `end`, a bounded queue, the ack window, the
+//!   stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what the peer exports (its `val`s are kept in a replica; the engine is given, with `feed_val`, what it reads of it). A peer
+//!   declared `v2` that speaks only 1 gets its cell table when the hello settles on 1, if the entry names the table's numbers; otherwise it is refused (`refused: version`).
 //! - **Routes (the host resolver)**: the fact `routes` says where a namespace no peer owns is reached — a router. The first time the engine reads a node of such a namespace, the seat makes a peer for it
 //!   and starts `graphlink-bridge connect <router> --seek <namespace> --seek-ttl <n>` (built from the route's own numbers): the router fronts the namespace and forwards to its owner, directly or through
 //!   another router. The owner, and the graph, never see a router. Every number in a route is the owner's; there are no defaults.
@@ -19,12 +19,12 @@ use std::time::{Duration, Instant};
 use graphlink_core::coalesce::{Owner, OwnerLimits, State};
 use graphlink_core::frame::{Op, Target, V2, VERSION};
 use graphlink_core::link::{Event, Link, Me};
-use graphlink_core::replica::{Change, ReaderLimits, Replica};
+use graphlink_core::replica::{Change, ReaderLimits, Replica, Seen};
 use graphlink_core::transport::Transport;
 use graphlink_shm::{cells::{CellState, Cells, CellsReader, Reclaim}, Shm};
 use serde_json::{json, Map, Value as J};
 
-/// The subscriptions of a peer, by what they name (`Peer::sub_index`).
+/// The subscriptions of a version 1 peer, by what they name.
 struct SubIndex<'a> { ids: HashMap<&'a str, Vec<&'a Option<Vec<String>>>>, prefixes: Vec<(&'a str, &'a Option<Vec<String>>)> }
 impl<'a> SubIndex<'a> {
     fn new(subs: &'a [(Target, Option<Vec<String>>)]) -> SubIndex<'a> {
@@ -134,6 +134,10 @@ struct V2Run {
     revs: HashMap<String, f64>,
     /// what the replica changed since the engine was last told
     changes: Vec<Change>,
+    /// the number of the next round the seat commits (round 0 is the replay a peer gets when it joins)
+    round: u64,
+    /// the peer has been given everything the seat exports (`Owner::join`), once per link
+    joined: bool,
 }
 
 /// The seat's graph as the link sees it: its own entities only (a node another namespace owns is not the seat's to publish: a replica of the peer's own node would go straight back to it).
@@ -143,7 +147,8 @@ impl State for SeatState<'_> {
         if foreign(eid) { return None; }
         self.h.entity_props(eid).map(|p| (self.revs.get(eid).copied().unwrap_or(1.0), p))
     }
-    fn ids_under(&self, prefix: &str) -> Vec<String> { self.h.eids_with_prefix(prefix).into_iter().filter(|e| !foreign(e)).collect() }
+    fn is_exported(&self, eid: &str) -> bool { !foreign(eid) && self.h.is_exported(eid) }
+    fn exported_ids(&self) -> Vec<String> { self.h.exported_ids().into_iter().filter(|e| !foreign(e)).collect() }
 }
 fn foreign(eid: &str) -> bool { eid.split_once("::").map_or(false, |(ns, _)| ns != "membrane") }
 
@@ -518,7 +523,7 @@ impl Peers {
             if !p.gone && p.ctl.as_ref().map_or(true, |c| c.is_closed()) { p.go(h); }
             if !p.gone && p.run2.is_some() { p.publish_v2(h); }
             else if !p.gone && (!p.subs.is_empty() || p.holds_cells()) { p.publish(h); }
-            if !p.gone && p.link.is_open() { p.ask(&self.wanted); if p.run2.is_some() { p.follow_v2(h); } else { p.follow(h); } }
+            if !p.gone && p.link.is_open() { p.ask(h, &self.wanted); if p.run2.is_some() { p.follow_v2(h); } else { p.follow(h); } }
             if !p.gone && p.link.is_open() { p.push_signals(h); }
             // a turn that took frames says what it has taken (the peer's window and its stalled-reader rule read `ack`). The LINK's own rule (`ack_due`: a non-empty frame taken beyond what this
             // side has carried as `ack`), not a `received && sent_now == 0` guess: a frame that arrived in a turn where this side ALSO published (its piggyback already carried an EARLIER ack) must
@@ -636,14 +641,14 @@ impl Peer {
                 self.settle_version();
             }
             Event::Closed { .. } | Event::Failed { .. } => self.go(h),
+            // a version 2 link has no subscription (the seat pushes everything its packs EXPORT); the `sub` of a peer is kept for the authored feed (`changes`) and for a version 1 link's cells
             Event::Op(Op::Sub { target, props, .. }) => {
                 self.subs.retain(|(t, _)| *t != target);   // the same target again replaces the props it named
-                if let Some(r) = self.run2.as_mut() { r.owner.unsub(&target); r.owner.sub(target.clone(), props.clone(), &SeatState { h, revs: &r.revs }); }
                 self.subs.push((target, props));
             }
-            Event::Op(Op::Unsub { target }) => { if let Some(r) = self.run2.as_mut() { r.owner.unsub(&target); } self.subs.retain(|(t, _)| *t != target) }
+            Event::Op(Op::Unsub { target }) => { self.subs.retain(|(t, _)| *t != target) }
             // version 2: what the peer owns, as events (the replica keeps it; the engine is told in `follow`), and the peer's request to be sent what it has not got (a resync)
-            Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. })) => { if let Some(r) = self.run2.as_mut() { let ch = r.replica.apply(&op); r.changes.extend(ch); } }
+            Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. } | Op::End { .. })) => { if let Some(r) = self.run2.as_mut() { let ch = r.replica.apply(&op); r.changes.extend(ch); } }
             Event::Op(Op::Resync { have }) => { if let Some(r) = self.run2.as_mut() { r.owner.resync(&have, &SeatState { h, revs: &r.revs }); } }
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
@@ -679,16 +684,32 @@ impl Peer {
         }
     }
 
-    /// Tell the peer what the engine reads of its namespace: a `sub` for each node (again when the props change), an `unsub` for a node nothing reads any more.
-    fn ask(&mut self, wanted: &BTreeMap<String, Vec<String>>) {
+    /// What the engine reads of the peer's namespace. A version 1 link: a `sub` for each node (again when the props change), an `unsub` for a node nothing reads any more. A version 2 link has no
+    /// subscription (the peer pushes every change of what it exports, into the replica): the engine is given what the replica holds of a node it begins to read, and told `Gone` for a node the
+    /// peer's state, once whole, does not have.
+    fn ask(&mut self, h: &Host, wanted: &BTreeMap<String, Vec<String>>) {
         let Some(ns) = self.ns.clone() else { return };
         let mine = |eid: &str| eid.split_once("::").map_or(false, |(n, _)| n == ns);
+        if self.run2.is_some() {
+            for (eid, props) in wanted.iter().filter(|(e, _)| mine(e)) {
+                if self.asked.get(eid) == Some(props) { continue; }
+                self.asked.insert(eid.clone(), props.clone());
+                self.told_down.remove(eid);
+                if let Some(r) = self.run2.as_ref() { if let Some(e) = r.replica.get(eid) {
+                    let m: Map<String, J> = props.iter().filter_map(|k| e.props.get(k).map(|v| (k.clone(), v.clone()))).collect();
+                    if !m.is_empty() { h.feed_val(eid, LinkVal::Props(m), e.r); }
+                } }
+            }
+            let dropped: Vec<String> = self.asked.keys().filter(|e| !wanted.contains_key(*e)).cloned().collect();
+            for eid in dropped { self.asked.remove(&eid); self.told_down.remove(&eid); }
+            return;
+        }
         let mut ops = vec![];
         for (eid, props) in wanted.iter().filter(|(e, _)| mine(e)) {
             if self.asked.get(eid) != Some(props) { ops.push(Op::Sub { target: Target::Id(eid.clone()), props: Some(props.clone()), limit: None }); self.asked.insert(eid.clone(), props.clone()); }
         }
         let dropped: Vec<String> = self.asked.keys().filter(|e| !wanted.contains_key(*e)).cloned().collect();
-        for eid in dropped { ops.push(Op::Unsub { target: Target::Id(eid.clone()) }); if let Some(r) = self.run2.as_mut() { r.replica.unsub(&Target::Id(eid.clone())); } self.asked.remove(&eid); self.seen.retain(|k, _| !k.starts_with(&format!("{eid}\u{1}"))); self.told_down.remove(&eid); }
+        for eid in dropped { ops.push(Op::Unsub { target: Target::Id(eid.clone()) }); self.asked.remove(&eid); self.seen.retain(|k, _| !k.starts_with(&format!("{eid}\u{1}"))); self.told_down.remove(&eid); }
         if !ops.is_empty() { if let Ok(f) = self.link.send(ops) { self.say(&f); } }
     }
 
@@ -740,7 +761,7 @@ impl Peer {
             let limits = OwnerLimits { queue_bytes: d.queue_bytes, window: d.window, stall_s: d.stall_s, frame_limit: self.ctl.as_ref().map_or(0, |c| c.frame_limit()) };
             let now = self.clock0.elapsed().as_secs_f64();
             self.subs.clear();
-            self.run2 = Some(V2Run { owner: Owner::new(limits, self.link.version(), now), replica: Replica::new(ReaderLimits { reassembly_bytes: d.reassembly_bytes }), snap: HashMap::new(), revs: HashMap::new(), changes: vec![] });
+            self.run2 = Some(V2Run { owner: Owner::new(limits, self.link.version(), now), replica: Replica::new(ReaderLimits { reassembly_bytes: d.reassembly_bytes }), snap: HashMap::new(), revs: HashMap::new(), changes: vec![], round: 1, joined: false });
             return;
         }
         self.run2 = None;
@@ -760,42 +781,36 @@ impl Peer {
         }
     }
 
-    /// Version 2, the seat as the OWNER: every entity the peer subscribed to whose values (the props it named) differ from what the seat last saw is dirty; one `val` per dirty entity goes out with its
-    /// current values, while the transport's queue is under the owner's bound and the window of unacknowledged frames is not full (what does not go stays dirty and is read again at its turn); a
-    /// reader whose `ack` stands still for the owner's time is dropped as `overloaded` (it reconnects and the values are replayed).
+    /// Version 2, the seat as the OWNER (graphlink docs/events-v2.md): the peer is given everything the seat's packs EXPORT (`Owner::join`), then every change of it, with no subscription. Each turn the
+    /// exported entities whose props differ from what the seat last saw are dirty, and what changed in the turn is committed as one round (`Owner::commit`: its `val`s are followed by `end`); the frames
+    /// go out while the transport's queue is under the owner's bound and the window of unacknowledged frames is not full (what does not go stays dirty and is read again at its turn); a reader whose
+    /// `ack` stands still for the owner's time is dropped as `overloaded` (it reconnects and the values are replayed).
     fn publish_v2(&mut self, h: &Host) {
         let Some(mut r) = self.run2.take() else { return };
         let now = self.clock0.elapsed().as_secs_f64();
-        let mut eids: Vec<String> = vec![];
-        for (t, _) in &self.subs { match t { Target::Id(e) => eids.push(e.clone()), Target::Prefix(p) => eids.extend(h.eids_with_prefix(p)) } }
-        eids.sort();
-        eids.dedup();
-        let index = self.sub_index();
-        let mut seen: HashSet<String> = HashSet::new();
-        for eid in eids {
-            if foreign(&eid) { continue; }
-            let wanted = index.wanted(&eid);
-            match h.entity_props(&eid) {
-                None => { if r.snap.remove(&eid).is_some() { r.revs.remove(&eid); r.owner.changed(&eid); } }
-                Some(props) => {
-                    let cur: Map<String, J> = props.into_iter().filter(|(k, _)| wanted.as_ref().map_or(true, |w| w.contains(k))).collect();
-                    if r.snap.get(&eid) != Some(&cur) {
-                        let rev = r.revs.get(&eid).map_or(1.0, |x| x + 1.0);
-                        r.revs.insert(eid.clone(), rev);
-                        r.snap.insert(eid.clone(), cur);
-                        r.owner.changed(&eid);
-                    }
-                }
+        if !r.joined { r.owner.join(&SeatState { h, revs: &r.revs }); r.joined = true; }
+        let state = SeatState { h, revs: &r.revs };
+        let ids = state.exported_ids();
+        let listed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut changed: Vec<(String, Option<Map<String, J>>)> = vec![];
+        for eid in &ids {
+            match h.entity_props(eid) {
+                None => { if r.snap.contains_key(eid) { changed.push((eid.clone(), None)); } }
+                Some(cur) => { if r.snap.get(eid) != Some(&cur) { changed.push((eid.clone(), Some(cur))); } }
             }
-            seen.insert(eid);
         }
-        // what was seen before and is not listed now: retired (the peer is told it is gone), no longer covered by a subscription (nothing is said: the owner dropped it with the `unsub`), or only not loaded (kept)
-        let missing: Vec<String> = r.snap.keys().filter(|e| !seen.contains(*e)).cloned().collect();
-        for eid in missing {
-            let covered = self.subs.iter().any(|(t, _)| match t { Target::Id(x) => *x == eid, Target::Prefix(pf) => eid.starts_with(pf.as_str()) });
-            if !covered { r.snap.remove(&eid); r.revs.remove(&eid); }
-            else if h.entity_props(&eid).is_none() { r.snap.remove(&eid); r.revs.remove(&eid); r.owner.changed(&eid); }
+        // what was seen before and is not listed now: retired (the peer is told it is gone), or only not exported any more / not loaded (the peer is told it is gone: it is not shown it)
+        for eid in r.snap.keys().filter(|e| !listed.contains(e.as_str())) { changed.push((eid.clone(), None)); }
+        for (eid, cur) in changed {
+            match cur {
+                None => { r.snap.remove(&eid); r.revs.remove(&eid); }
+                Some(cur) => { let rev = r.revs.get(&eid).map_or(1.0, |x| x + 1.0); r.revs.insert(eid.clone(), rev); r.snap.insert(eid.clone(), cur); }
+            }
+            r.owner.changed(&eid);
         }
+        let round = r.round;
+        r.owner.commit(round);
+        r.round += 1;
         let frames = r.owner.pump(&SeatState { h, revs: &r.revs }, &mut self.link, self.ctl.as_ref().map_or(0, |c| c.pending_bytes()), now);
         for f in frames { self.say(&f); }
         if let Some(f) = r.owner.check_stall(&mut self.link, now) {
@@ -808,21 +823,26 @@ impl Peer {
         self.run2 = Some(r);
     }
 
-    /// Version 2, the seat as the REPLICA: tell the engine what the peer's `val`s changed (`feed_val`: a replica, never stored). A peer's entity that went away is `Gone` to the engine.
+    /// Version 2, the seat as the REPLICA: tell the engine what the peer's `val`s changed, for the nodes it reads (`feed_val`: a replica, never stored). A peer's entity that went away is `Gone` to the
+    /// engine, and so is a node the engine reads that the peer's state, once whole (its first round ended), does not have.
     fn follow_v2(&mut self, h: &Host) {
         let Some(r) = self.run2.as_mut() else { return };
         for c in std::mem::take(&mut r.changes) {
             match c {
                 Change::Value { eid, props } => {
+                    let Some(asked) = self.asked.get(&eid) else { continue };
                     if let Some(e) = r.replica.get(&eid) {
-                        let m: Map<String, J> = props.iter().filter_map(|k| e.props.get(k).map(|v| (k.clone(), v.clone()))).collect();
+                        let m: Map<String, J> = props.iter().filter(|k| asked.contains(k)).filter_map(|k| e.props.get(k).map(|v| (k.clone(), v.clone()))).collect();
+                        self.told_down.remove(&eid);
                         if !m.is_empty() { h.feed_val(&eid, LinkVal::Props(m), e.r); }
                     }
                 }
-                Change::Gone { eid } => h.feed_val(&eid, LinkVal::Gone, 0.0),
-                Change::Refused { eid, why } => h.feed_val(&eid, LinkVal::Refused(why), 0.0),
+                Change::Gone { eid } => { if self.asked.contains_key(&eid) && self.told_down.insert(eid.clone()) { h.feed_val(&eid, LinkVal::Gone, 0.0); } }
+                Change::Refused { eid, why } => { if self.asked.contains_key(&eid) && self.told_down.insert(eid.clone()) { h.feed_val(&eid, LinkVal::Refused(why), 0.0); } }
             }
         }
+        let absent: Vec<String> = self.asked.keys().filter(|e| matches!(r.replica.read(e), Seen::Absent) && !self.told_down.contains(*e)).cloned().collect();
+        for eid in absent { self.told_down.insert(eid.clone()); h.feed_val(&eid, LinkVal::Gone, 0.0); }
     }
 
     /// A write the peer asks for: it becomes a `LinkWrite` (a question), the c1f verdict decides (packs/link.c1f, the fact `peer_writes`), and the seat applies an accepted one as an ordinary outside
@@ -890,9 +910,6 @@ impl Peer {
         stale.sort();
         for k in stale { self.cell(&k, CellState::Gone, json!(null)); }
     }
-
-    /// The subscriptions indexed for one turn: a node is looked up, not compared with every subscription.
-    fn sub_index(&self) -> SubIndex<'_> { SubIndex::new(&self.subs) }
 
     /// Cells that are still Live or waiting for a slot: they need a turn of `publish` even when the peer has no subscription left.
     fn holds_cells(&self) -> bool { !self.pending.is_empty() || self.published.values().any(|(_, _, st)| *st == CellState::Live) }

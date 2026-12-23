@@ -11,13 +11,16 @@ use cliffvm::fields::LinkVal;
 use cliffvm::host::{Host, Options};
 use cliffvm::peers::Peers;
 use graphlink_core::coalesce::{Owner, OwnerLimits, State};
-use graphlink_core::frame::{Op, Target, ValBody, V2, VERSION};
+use graphlink_core::frame::{Op, ValBody, V2, VERSION};
 use graphlink_core::link::{Event, Link, Me};
 use graphlink_core::replica::{Change, Replica, ReaderLimits};
 use graphlink_core::transport::Transport;
 use graphlink_shm::cells::CellsReader;
 use graphlink_shm::Shm;
 use serde_json::{json, Map, Value as J};
+
+/// what the seat shows a peer: the classes its pack EXPORTs (no subscription: the peer is given all of them, and every change)
+const EXPORTS: &str = "PACK ex 1\nEXPORT Req\nEXPORT Msg\nEXPORT Doc\nReq.k getter: 1\nMsg.k getter: 1\nDoc.k getter: 1\n";
 
 fn props(v: i64) -> Map<String, J> { let mut m = Map::new(); m.insert("v".into(), json!(v)); m }
 
@@ -26,13 +29,14 @@ fn props(v: i64) -> Map<String, J> { let mut m = Map::new(); m.insert("v".into()
 struct PeerGraph(BTreeMap<String, (f64, Map<String, J>)>);
 impl State for PeerGraph {
     fn entity(&self, eid: &str) -> Option<(f64, Map<String, J>)> { self.0.get(eid).cloned() }
-    fn ids_under(&self, prefix: &str) -> Vec<String> { self.0.keys().filter(|k| k.starts_with(prefix)).cloned().collect() }
+    fn is_exported(&self, eid: &str) -> bool { self.0.contains_key(eid) }
+    fn exported_ids(&self) -> Vec<String> { self.0.keys().cloned().collect() }
 }
 
 struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, old_table: bool, support: Vec<u32> }
 impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, old_table: false, support: vec![VERSION, V2] } } }
 
-struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J> }
+struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, round: u64, joined: bool, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J> }
 
 fn entry(name: &str, c: &Cfg) -> J {
     let mut e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
@@ -42,7 +46,7 @@ fn entry(name: &str, c: &Cfg) -> J {
 fn fresh_name() -> String { format!("v{}x{}", std::process::id() % 100000, common::unique().rsplit('-').next().unwrap()) }
 
 impl World {
-    fn start(c: Cfg) -> World { World::start_with(c, None) }
+    fn start(c: Cfg) -> World { World::start_with(c, Some(("ex", EXPORTS))) }
     fn start_with(c: Cfg, pack: Option<(&str, &str)>) -> World {
         let name = fresh_name();
         let mut o = Options::new(None); o.effects = false;
@@ -52,7 +56,7 @@ impl World {
         let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: c.support.clone(), initiator: false });
-        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![] };
+        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], round: 1, joined: false, got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![] };
         let limits = OwnerLimits { queue_bytes: c.queue as usize, window: c.window, stall_s: c.stall, frame_limit: w.ctl.frame_limit() };
         w.owner = Some(Owner::new(limits, V2, 0.0));
         for _ in 0..50 { w.turn(); if w.link.is_open() { break; } }
@@ -71,9 +75,7 @@ impl World {
             for ev in events {
                 match ev {
                     Event::Opened { .. } => sent_hello = true,
-                    Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. })) => { let ch = self.replica.apply(&op); self.changes.extend(ch); }
-                    Event::Op(Op::Sub { target, props, .. }) => { if let Some(o) = self.owner.as_mut() { o.sub(target, props, &self.graph); } }
-                    Event::Op(Op::Unsub { target }) => { if let Some(o) = self.owner.as_mut() { o.unsub(&target); } }
+                    Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. } | Op::End { .. })) => { let ch = self.replica.apply(&op); self.changes.extend(ch); }
                     Event::Op(Op::Signal { seq, eid, cls, prop, value, by }) => self.sig.push(json!({"seq": seq, "eid": eid, "cls": cls, "prop": prop, "value": value, "by": by})),
                     Event::Op(Op::Bye { why }) => self.got_bye = Some(why),
                     Event::Closed { .. } | Event::Failed { .. } => { if self.got_bye.is_none() { self.got_bye = Some("closed".into()); } }
@@ -86,6 +88,8 @@ impl World {
         let mut sent = 0;
         if self.link.version() >= V2 {
             if let Some(o) = self.owner.as_mut() {
+                if !self.joined { o.join(&self.graph); self.joined = true; }
+                o.commit(self.round); self.round += 1;
                 let now = self.t0.elapsed().as_secs_f64();
                 let frames = o.pump(&self.graph, &mut self.link, self.ctl.pending_bytes(), now);
                 sent = frames.len();
@@ -96,11 +100,6 @@ impl World {
     }
     fn turns(&mut self, n: usize) { for _ in 0..n { self.turn(); } }
     fn wait(&mut self, what: &str, ok: impl Fn(&World) -> bool) { for _ in 0..3000 { self.turn(); if ok(self) { return; } } panic!("{what}"); }
-    /// the peer subscribes to a prefix of the seat's graph
-    fn subscribe(&mut self, prefix: &str) {
-        let f = self.link.send(vec![Op::Sub { target: Target::Prefix(prefix.into()), props: None, limit: None }]).unwrap();
-        self.ctl.send(&f).unwrap();
-    }
     /// the peer subscribes to the seat's SIGNAL channel from `since` (docs/signals.md)
     fn watch_signals(&mut self, since: f64) { let f = self.link.send(vec![Op::Signals { since }]).unwrap(); self.ctl.send(&f).unwrap(); }
     /// the peer acks consuming signals up to `seq`
@@ -127,7 +126,6 @@ fn a_v2_link_makes_no_cell_region() {
 #[test]
 fn what_a_v2_peer_subscribed_to_arrives_as_vals_changes_and_gone() {
     let mut w = World::start(Cfg::new());
-    w.subscribe("membrane::Req:");
     w.h.born("membrane::Req:a", "Req", props(1), "t");
     w.wait("the new entity never reached the peer's replica", |w| w.replica.get("membrane::Req:a").map_or(false, |e| e.props.get("v") == Some(&json!(1))));
     w.h.write("membrane::Req:a", "v", json!(2), "t");
@@ -175,7 +173,6 @@ fn a_peers_last_frame_is_acknowledged_so_an_idle_link_never_stalls() {
 fn entities_born_and_retired_round_after_round_never_meet_a_limit() {
     // far more entities than the old 16-slot table of the same peer could ever hold at once, and each is retired
     let mut w = World::start(Cfg::new());
-    w.subscribe("membrane::Req:");
     for round in 0..40 {
         let ids: Vec<String> = (0..25).map(|i| format!("membrane::Req:r{round}e{i}")).collect();
         for (i, id) in ids.iter().enumerate() { w.h.born(id, "Req", props(i as i64), "t"); }
@@ -191,7 +188,6 @@ fn entities_born_and_retired_round_after_round_never_meet_a_limit() {
 fn ten_thousand_long_lived_entities_arrive_whole_and_keep_changing() {
     let mut c = Cfg::new(); c.ring = 1 << 20; c.window = 256; c.queue = 1 << 20;
     let mut w = World::start(c);
-    w.subscribe("membrane::Msg:");
     for i in 0..10_000 { let mut m = Map::new(); m.insert("text".into(), json!(format!("message {i}"))); m.insert("sent_by".into(), json!("p")); m.insert("delivered".into(), json!(false)); w.h.born(&format!("membrane::Msg:{i:05}"), "Msg", m, "t"); }
     w.wait("the ten thousand never all reached the replica", |w| w.replica.len() == 10_000);
     assert_eq!(w.replica.get("membrane::Msg:09999").unwrap().props.get("text"), Some(&json!("message 9999")));
@@ -204,7 +200,6 @@ fn ten_thousand_long_lived_entities_arrive_whole_and_keep_changing() {
 fn a_value_larger_than_the_ring_arrives_whole_in_pieces() {
     let mut c = Cfg::new(); c.ring = 8192;
     let mut w = World::start(c);
-    w.subscribe("membrane::Doc:");
     let big = "x".repeat(60_000);
     let mut m = Map::new(); m.insert("body".into(), json!(big.clone())); m.insert("small".into(), json!(1));
     w.h.born("membrane::Doc:a", "Doc", m, "t");
@@ -216,7 +211,6 @@ fn a_value_larger_than_the_ring_arrives_whole_in_pieces() {
 fn a_reader_that_never_acknowledges_is_dropped_as_overloaded() {
     let mut c = Cfg::new(); c.window = 4; c.stall = 0.3;
     let mut w = World::start(c);
-    w.subscribe("membrane::Req:");
     w.turns(3);
     w.acks = false;   // the peer reads and says nothing: its frames carry no ack
     for i in 0..200 { w.h.born(&format!("membrane::Req:s{i}"), "Req", props(i), "t"); }
@@ -306,4 +300,26 @@ fn the_seat_pushes_signals_to_a_subscribed_peer_and_resends_un_acked_ones() {
     w.watch_signals(top);
     w.turns(3);
     assert_eq!(w.sig.len(), n, "once acked, the signals are not sent again");
+}
+
+#[test]
+fn the_peer_is_shown_what_the_packs_export_and_nothing_else_with_no_subscription() {
+    let mut w = World::start(Cfg::new());
+    w.h.born("membrane::Req:a", "Req", props(1), "t");
+    w.h.born("membrane::Secret:a", "Secret", props(9), "t");   // a class no pack exports
+    w.wait("the exported entity never reached the replica", |w| w.replica.get("membrane::Req:a").is_some());
+    w.turns(20);
+    assert!(w.replica.get("membrane::Secret:a").is_none(), "an entity of a class nobody exports is not shown");
+    // a peer that joins later is replayed everything exported (the round 0 `join`)
+    w.h.born("membrane::Req:b", "Req", props(2), "t");
+    w.wait("a second exported entity never arrived", |w| w.replica.get("membrane::Req:b").is_some());
+}
+
+#[test]
+fn a_node_the_engine_reads_that_the_peer_does_not_have_is_gone_once_the_peers_state_is_whole() {
+    let pack = "PACK la 1\nLight.title getter: str(why(tester::Thing:none.n))\n";
+    let mut w = World::start_with(Cfg::new(), Some(("la", pack)));
+    w.peer_changes("tester::Thing:t", { let mut m = Map::new(); m.insert("n".into(), json!(5)); m });   // the peer exports something, so its first round ends
+    w.h.born("Light:a", "Light", Map::new(), "t");
+    w.wait("the read of an entity the peer does not have never ended", |w| w.h.get("Light:a", "title").as_str().map_or(false, |t| t.contains("absent")));
 }
