@@ -1253,6 +1253,8 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "dot" => { argn(2)?; let (x, y) = (vec_of(&a[0])?, vec_of(&a[1])?); if x.len() != y.len() { return Err(format!("dot: the vectors do not line up, have {} and {} numbers", x.len(), y.len())); } Ok(V::Float(x.iter().zip(&y).map(|(p, q)| p * q).sum())) }
         "norm" => { argn(1)?; Ok(V::Float(norm(&vec_of(&a[0])?))) }
         "distance" => { argn(2)?; Ok(V::Float(dist(&vec_of(&a[0])?, &vec_of(&a[1])?))) }
+        // recall(ask): the whole recall pipeline for a text, read where it is needed (docs/recall-tool.md in membrane; src/recall.rs)
+        "recall" => crate::recall::run(&a, w),
         "unit" => { argn(1)?; let x = vec_of(&a[0])?; let n = norm(&x); Ok(floats(if n > 1e-12 { x.iter().map(|v| v / n).collect() } else { x })) }
         // vsum(vectors, weights?) (#1143, operator 2026-11-15): the weighted sum of a list of vectors, in f32, in list order (weights default to 1)
         "vsum" => {

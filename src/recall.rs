@@ -121,3 +121,138 @@ pub fn merge(rows: &[Row], dup_share: f64) -> Vec<Row> {
     }
     kept.into_iter().map(|i| rows[i].clone()).collect()
 }
+
+// ---- the builtin `recall(ask)`: the whole pipeline, read where it is needed (docs/recall-tool.md in membrane) ----
+// The numbers the c1f keeps as getters of SemText (packs/mentions.c1f), with the values they have there: the window's ratio and length, the vote's depth and the voters' weights.
+pub const WINDOW: usize = 6;
+pub const RATIO: f64 = 0.5;
+pub const VOTE_DEPTH: usize = 20;
+pub const W_EDGE: f64 = 0.125;
+pub const W_COSINE: f64 = 0.125;
+pub const W_MOVELOG: f64 = 2.0;
+pub const W_ENTITY: f64 = 0.75;
+
+use crate::expr::{World, V};
+
+fn s_of(v: &V) -> Option<String> { match v { V::Str(s) | V::Ent(s) => Some(s.clone()), _ => None } }
+fn f_of(v: &V) -> Option<f64> { match v { V::Int(n) => Some(*n as f64), V::Float(f) => Some(*f), _ => None } }
+fn list_of(v: V) -> Vec<V> { match v { V::List(l) => l, _ => vec![] } }
+fn dial(w: &dyn World, p: &str) -> V { w.attr(DIALS, p) }
+
+/// A chat text's place: its message's eid (`<chat>:message:<key>`), when the text is `<message>:body`.
+fn msg_of(eid: &str) -> Option<String> {
+    if !(eid.starts_with("membrane::Chat:") && eid.contains(":message:") && eid.ends_with(":body")) { return None; }
+    let (a, b) = eid.split_once(":message:")?;
+    Some(format!("{a}:message:{}", b.split(':').next().unwrap_or("")))
+}
+
+/// The window: (text, weight) for the ask and the texts before it in the chat's order (the ask 1, then x RATIO each), through `<message>.prev`; any other text is a window of itself alone.
+fn window(w: &dyn World, ask: &str) -> Vec<(String, f64)> {
+    let Some(m0) = msg_of(ask) else { return vec![(ask.to_string(), 1.0)] };
+    let mine = format!("{m0}{}", if ask.ends_with(":turn:response:body") { " 1" } else { " 0" });
+    let mut ms = vec![m0.clone()];
+    while ms.len() <= WINDOW { match s_of(&w.attr(ms.last().unwrap(), "prev")) { Some(p) => ms.push(p), None => break } }
+    let mut seq: Vec<(String, String)> = ms.iter().flat_map(|m| [(format!("{m}:turn:response:body"), format!("{m} 1")), (format!("{m}:body"), format!("{m} 0"))]).collect();
+    seq.sort_by(|a, b| b.1.cmp(&a.1));
+    let have: Vec<(String, String)> = seq.into_iter().filter(|(t, s)| *s <= mine && !crate::expr::nullish(&w.attr(t, "text"))).take(WINDOW).collect();
+    have.into_iter().enumerate().map(|(i, (t, _))| (t, RATIO.powi(i as i32))).collect()
+}
+
+fn sentences(w: &dyn World, eid: &str) -> Vec<(i64, String)> {   // (start, text): a text's `sentences` are dicts {start, end, text}
+    list_of(w.attr(eid, "sentences")).into_iter().filter_map(|s| match s {
+        V::Dict(d) => { let get = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()); Some((f_of(&get("start")?)? as i64, s_of(&get("text")?)?)) }
+        _ => None,
+    }).collect()
+}
+
+fn vector(w: &dyn World, text: &str, start: i64) -> Option<Vec<f64>> {
+    match w.attr(&format!("Vector:of:{}:s:{}", text.replace("::", "/"), start), "v") { V::List(l) if !l.is_empty() => l.iter().map(f_of).collect(), _ => None }
+}
+
+/// The query of the cosine lane: the window's texts' vectors, each the unit of the sum of its sentence vectors, summed with the window's weights. None while no text has a vector.
+fn query(w: &dyn World, win: &[(String, f64)]) -> Option<Vec<f64>> {
+    let mut acc: Option<Vec<f64>> = None;
+    for (t, wt) in win {
+        let vs: Vec<Vec<f64>> = sentences(w, t).iter().filter_map(|(st, _)| vector(w, t, *st)).collect();
+        if vs.is_empty() { continue; }
+        let mut sum = vec![0.0; vs[0].len()];
+        for v in &vs { if v.len() == sum.len() { for (a, b) in sum.iter_mut().zip(v) { *a += b; } } }
+        let n = sum.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let unit: Vec<f64> = if n > 1e-12 { sum.iter().map(|x| x / n).collect() } else { sum };
+        let a = acc.get_or_insert_with(|| vec![0.0; unit.len()]);
+        if a.len() == unit.len() { for (x, u) in a.iter_mut().zip(&unit) { *x += wt * u; } }
+    }
+    acc
+}
+
+/// The cosine lane: the `pool` sentences nearest the query, the ask's own left out, ranked from 1.
+fn cosine(w: &dyn World, ask: &str, q: &[f64], pool: i64) -> Vec<Ballot> {
+    let args = [V::List(q.iter().map(|x| V::Float(*x)).collect()), V::Str("Vector".into()), V::Int(pool)];
+    let Some(Ok(V::List(hits))) = w.host("near", &args) else { return vec![] };
+    let mut out: Vec<Ballot> = vec![];
+    for h in hits {
+        let V::Dict(d) = h else { continue };
+        let get = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let (Some(eid), Some(score)) = (get("eid").and_then(|v| s_of(&v)), get("score").and_then(|v| f_of(&v))) else { continue };
+        let (Some(of), Some(start)) = (s_of(&w.attr(&eid, "of")), f_of(&w.attr(&eid, "start"))) else { continue };
+        if of == ask { continue; }
+        let text = sentences(w, &of).into_iter().find(|s| s.0 == start as i64).map(|s| s.1).unwrap_or_default();
+        out.push(Ballot { key: format!("{of}#{}", start as i64), of, text, rank: Some(out.len() + 1), sim: score, ov: 0.0 });
+    }
+    out
+}
+
+/// The edge lane: the sentences that mention the entities of the window's texts; a shared entity adds (the window text's weight) x 1 / (the sentences that mention it); at most `entity_pool_max`.
+fn edge(w: &dyn World, ask: &str, win: &[(String, f64)], pool: usize) -> Vec<Ballot> {
+    let mut groups: std::collections::HashMap<String, (f64, f64, String, usize)> = std::collections::HashMap::new();
+    for (t, wt) in win {
+        for m in list_of(w.attr(t, "mentions")).iter().filter_map(|m| s_of(m)) {
+            let rows = list_of(w.attr(&m, "mentioned_in"));
+            if rows.is_empty() || (m.starts_with("Word:") && matches!(w.attr(&m, "grammar"), V::Bool(true))) { continue; }
+            let p = wt * (1.0 / rows.len() as f64);
+            for r in rows {
+                let V::Dict(d) = r else { continue };
+                let get = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+                let (Some(text), Some(sent)) = (get("text").and_then(|v| s_of(&v)), get("sentence").and_then(|v| f_of(&v))) else { continue };
+                let g = groups.entry(format!("{text}#{}", sent as i64)).or_insert((0.0, 0.0, text.clone(), sent as usize));
+                g.0 += p; if *t == ask { g.1 += 1.0; }
+            }
+        }
+    }
+    let mut best: Vec<(String, (f64, f64, String, usize))> = groups.into_iter().collect();
+    best.sort_by(|a, b| a.0.cmp(&b.0));
+    best.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+    best.truncate(pool + sentences(w, ask).len());
+    let n = list_of(w.attr(ask, "mentions")).len() as f64;
+    let mut out: Vec<Ballot> = vec![];
+    for (_, (_, d, text, sent)) in best.into_iter().filter(|(_, g)| g.2 != ask).take(pool) {
+        let ss = sentences(w, &text);
+        let Some((start, stext)) = ss.get(sent).cloned() else { continue };
+        out.push(Ballot { key: format!("{text}#{start}"), of: text, text: stext, rank: Some(out.len() + 1), sim: 0.0, ov: if n > 0.0 { d / n } else { 0.0 } });
+    }
+    out
+}
+
+/// `recall(ask)`: the hits for the text `ask` (an eid), best first, as `{semtext, start, text, score, sim, overlap}`. The two voters of the field (move log, entity recall) are not in it yet.
+pub fn run(a: &[V], w: &dyn World) -> Result<V, String> {
+    let Some(ask) = a.first().and_then(s_of).filter(|_| a.len() == 1) else { return Err("recall(ask): the eid of a text".into()) };
+    if crate::expr::nullish(&w.attr(&ask, "text")) { return Err(format!("recall: {ask} has no text")); }
+    let pool = f_of(&dial(w, "pool")).unwrap_or(50.0) as i64;
+    let epool = f_of(&dial(w, "entity_pool_max")).unwrap_or(24.0) as usize;
+    let win = window(w, &ask);
+    let cos = match query(w, &win) { Some(q) => cosine(w, &ask, &q, pool), None => vec![] };
+    let edg = edge(w, &ask, &win, epool);
+    let d = Dials { depth: VOTE_DEPTH, edge_w: W_EDGE, cos_w: W_COSINE, ml_w: W_MOVELOG, ent_w: W_ENTITY, dup_share: f_of(&dial(w, "dup_share")).unwrap_or(0.8), rerank_top: 0 };
+    let voted = vote(&ask, &edg, &cos, &[], &[], &d);
+    let rn = if matches!(dial(w, "rerank"), V::Bool(false)) { 0 } else { f_of(&dial(w, "rerank_top")).unwrap_or(20.0) as usize };
+    let legacy = match dial(w, "weights") { V::Dict(ws) => ws.into_iter().find(|(k, _)| k == "legacy").map(|(_, v)| v), _ => None };
+    let num = |k: &str| match &legacy { Some(V::Dict(l)) => l.iter().find(|(n, _)| n == k).and_then(|(_, v)| f_of(v)), _ => None };
+    let ranked = match (num("bias"), num("sim"), num("inv_rank"), num("overlap")) {
+        (Some(bias), Some(sim), Some(inv_rank), Some(overlap)) => rerank(&voted, &Weights { bias, sim, inv_rank, overlap }, rn),
+        _ => voted,
+    };
+    Ok(V::List(merge(&ranked, d.dup_share).into_iter().map(|r| {
+        let start = r.key.rsplit_once('#').and_then(|x| x.1.parse::<i64>().ok()).unwrap_or(0);
+        V::Dict(vec![("semtext".into(), V::Str(r.of)), ("start".into(), V::Int(start)), ("text".into(), V::Str(r.text)), ("score".into(), V::Float(r.score)), ("sim".into(), V::Float(r.sim)), ("overlap".into(), V::Float(r.ov))])
+    }).collect()))
+}
