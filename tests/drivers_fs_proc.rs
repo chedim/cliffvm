@@ -283,3 +283,31 @@ fn a_handed_over_value_shorter_than_16_characters_is_not_masked_it_is_no_credent
         assert_eq!(cd.contains("***"), masked, "{value} chunks: {cd}");
     }
 }
+
+#[test]
+fn a_path_is_folded_by_its_text_dots_doubled_slashes_and_all() {
+    use cliffvm::drivers::resolve;
+    use std::path::{Path, PathBuf};
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let s = Path::new("/seat");
+    assert_eq!(resolve(s, "a/./b/../c//d"), PathBuf::from("/seat/a/c/d"));
+    assert_eq!(resolve(s, "../x"), PathBuf::from("/x"));
+    assert_eq!(resolve(s, "/../../x/"), PathBuf::from("/x"), "above the top of the disk stays at the top; a trailing slash goes");
+    assert_eq!(resolve(s, "/a/b/.."), PathBuf::from("/a"));
+    assert_eq!(resolve(s, "~"), home);
+    assert_eq!(resolve(s, "~/a/../b"), home.join("b"));
+    assert_eq!(resolve(s, "~//./b"), home.join("b"));
+    assert_eq!(resolve(s, "."), PathBuf::from("/seat"));
+}
+
+#[test]
+fn a_file_is_read_through_a_path_that_goes_down_and_back_up() {
+    let d = dir();
+    std::fs::write(d.join("a.txt"), "hello").unwrap();
+    let (mut c, mut f) = world(&d);
+    c.load("File:a".into(), "File".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
+    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
+    put(&mut c, &mut f, "File:a", "path", json!("nowhere/../a.txt"), "person");   // nowhere is no folder: only the folded path is there
+    land(&mut c, &mut f);
+    assert_eq!(c.docs["File:a"].props["text"], json!("hello"));
+}

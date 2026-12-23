@@ -71,12 +71,22 @@ pub fn num_json(n: f64) -> J { if n.fract() == 0.0 && n.abs() < 1e15 { json!(n a
 
 pub const HEAD_CHARS: usize = 4000;     // a receipt's `head` (#956's receipt shape); the full output is kept beside it
 
-/// `~` is the home folder; a relative path is the seat's folder.
+/// `~` is the home folder; a relative path is the seat's folder. `.`, `..` and doubled or trailing slashes are folded out by the TEXT of the
+/// path (a link is not followed first), so every spelling of one place is one path; `..` above the top of the disk stays at the top.
 pub fn resolve(dir: &Path, p: &str) -> PathBuf {
-    if p == "~" { return home(); }
-    if let Some(rest) = p.strip_prefix("~/") { return home().join(rest); }
-    let q = Path::new(p);
-    if q.is_absolute() { q.to_path_buf() } else { dir.join(q) }
+    let joined = if p == "~" { home() } else if let Some(rest) = p.strip_prefix("~/") { home().join(rest.trim_start_matches('/')) } else {
+        let q = Path::new(p);
+        if q.is_absolute() { q.to_path_buf() } else { dir.join(q) }
+    };
+    let mut out = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { if out.file_name().is_some() { out.pop(); } else if !out.has_root() { out.push(".."); } }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 fn home() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default() }
 
