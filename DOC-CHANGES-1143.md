@@ -21,3 +21,16 @@ and `sql(...)` (reads, not verbs) stay.
   cliffvm until a peer models inbound HTTP; `Store.run` stays (the seat's own store).
 - Packs that still write these verbs (`proc.c1f`, `cron.c1f`, `sql.c1f`, `llm.c1f`, `embed.c1f`, `edit.c1f`...) must move to the peers' graphs
   (graphlink-os Process/Channel, graphlink-cron, graphlink-http Fetch, graphlink-sql SqlQuery) BEFORE the seat takes this cliffvm.
+
+## 2. Foreign reads (cliffvm commit "tests: a read of another graph's entity ends with the owner's answer", tests/foreign_pending_1143.rs)
+
+No engine change was needed for the FIRST read: a getter that returns null while a foreign value is `pending` is read again when the owner's answer arrives
+(`Host::feed_val` marks the readers), and what depends on it (a setter, a door's `Request.reply` -> `respond`) runs then; with no answer the host's pending time
+(`set_pending_s`, default 30 s) turns the read into `refused: timeout: ...`, and the same chain answers. The tests build the door's own `entity_read` chain
+(`mc_r_spec`..`mc_r_text`, `reply` -> `respond`) and show it.
+- membrane `door_tools.c1f` `mc_r_text`: the line `ELSE WHEN this.mc_r_meta == None and startswith(str(why(this.mc_r_meta)), 'pending'): 'pending: ... (ask again)'`
+  and its comment ("Holding here deadlocked every goals:: read") can be replaced by `: None` (hold); the cliffvm tests show no deadlock in the engine. If the live seat
+  still deadlocks with the hold, the cause is outside the engine's getter rules (the subscription notice, `peers.rs`), to be found with a peer test, not by a rule.
+- docs/entity-api.md "Not built yet / Reads": the first read of another graph's entity needs no new mechanism (a getter that holds is re-read on arrival).
+- What is NOT done (needs a design decision, see the report): the NAMED PROPS of `entity_read` print `name = null: pending: ...` at once when `wait` is 0 (a getter
+  that turns a pending read into text is not held by the engine: `why(x)` is how a pack asks for the pending).
