@@ -1614,6 +1614,7 @@ impl Fields {
         let mut ins: Vec<(String, String)> = reads.into_iter().filter(|(e, p)| !(e == eid && *p == g.prop)).collect();
         if reads_clock { ins.push((CLOCK.into(), String::new())); }
         ins.sort(); ins.dedup();
+        for (e, p) in &ins { crate::stats::note_getter_read(e, p); }   // a read of `Activity:main`'s data is its consumer signal (stats.rs)
         if ins.iter().all(|(e, _)| e.starts_with('\u{0}') || e.is_empty()) { core.getter_reads.remove(&key2); } else { core.getter_reads.insert(key2.clone(), ins.iter().filter(|(e, _)| !e.starts_with('\u{0}') && !e.is_empty()).cloned().collect()); }
         for k in &ins { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } self.deps.entry(k.clone()).or_default().insert(key.clone()); }
         if ins.is_empty() {
@@ -2209,8 +2210,9 @@ impl Fields {
     pub fn link_drain(&mut self) -> (Vec<J>, Vec<J>, Option<f64>) { let (s, u) = self.link.drain(); (s, u, self.link.due()) }
     /// A reconnect: every live subscription is announced again by the next drain.
     pub fn link_reset(&mut self) { self.link.announced.clear(); }
-    /// Whether any getter instance reads a prop of `eid` (the engine's own input records): the consumer signal of a published entity (stats.rs, `Activity:main`).
-    pub fn reads_entity(&self, eid: &str) -> bool { self.deps.keys().any(|(e, _)| e == eid) }
+    /// Whether any getter instance reads one of `props` of `eid` (the engine's own input records): the consumer signal of a published entity (stats.rs, `Activity:main`).
+    /// A read of the entity's IDENTITY (`eid`, `cls`, `parents`: what a class check or a listing reads of every entity) is not a read of what it holds, so the caller names the props that are.
+    pub fn reads_props_of(&self, eid: &str, props: &[&str]) -> bool { self.deps.keys().any(|(e, p)| e == eid && props.contains(&p.as_str())) }
     /// The keys now subscribed, as (eid, prop): for the tests and for `hello`.
     pub fn link_keys(&self) -> Vec<(String, String)> { self.link.engaged.keys().cloned().collect() }
     /// Retire a namespace (`Vm:<ns>` went): its replicas, notes and subscriptions are forgotten. The entities themselves are the caller's (`remove`).

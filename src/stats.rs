@@ -20,7 +20,7 @@
 //! table is full and a new key arrives, the LEAST ACTIVE half is folded into `other` (its true runs and time added there, the keys leave the table), so
 //! the busiest keys stay with their true counts; a key that was folded and comes back starts a fresh row (its earlier runs stay in `other`, never lost).
 //! IT PAUSES WHEN NOTHING CONSUMES IT. The consumer signal is the READ itself: a read of `Activity:main` marks it consumed now. The reads the host can
-//! see are (1) a getter or a pack that reads one of its props (the engine's own input records: `Fields::reads_entity`), (2) a peer subscribed to it
+//! see are (1) a getter or a pack that reads one of its props (noted when the getter's evaluation records the read, `note_getter_read`, so a request that is gone before the tick still counts, and sampled from the getters that stand at the tick, `Fields::reads_props_of`; a read of its identity, `eid`, `cls` or `parents`, which a class check or a listing makes of every entity, is not a read of what it holds), (2) a peer subscribed to it
 //! (`link_keys`), (3) `Host::get` / `Host::entity_props` of it (the door's and the entity route's outside reads). While the last read is within `ACT_HOLD_S`
 //! (5 s: a PROPOSAL, not approved) the table counts and the host publishes every window; after it the counting STOPS (the hot path pays ONE flag test per run,
 //! no insert, no hash) and nothing is published (the entity keeps its last values: `at` says how old they are); the next read resumes it, and the FIRST
@@ -289,6 +289,20 @@ pub const ENTITY: &str = "Stats:eval";
 /// The entity the activity window is told to (the class `Activity`, declared by the pack `activity`; written like `Stats:eval`).
 #[cfg(feature = "store")]
 pub const ACTIVITY: &str = "Activity:main";
+#[cfg(feature = "store")]
+/// The props `Activity:main` holds (what it publishes): a getter that reads one of these is a reader of it. Its identity (`eid`, `cls`, `parents`) is not: a class check or a listing reads that of every entity.
+pub const ACT_PROPS: [&str; 6] = ["window_s", "rows", "other", "total_calls", "total_ms", "at"];
+/// A getter's evaluation read `prop` of `eid`: if that is a data prop of `Activity:main`, that is a read of it NOW (one length compare for any other entity). A request that reads the rows
+/// while it is answered is gone before the host's next tick, so the signal is taken here, not only sampled from the getters that stand at the tick.
+#[cfg(feature = "store")]
+#[inline]
+pub(crate) fn note_getter_read(eid: &str, prop: &str) {
+    if eid.len() == ACTIVITY.len() && eid == ACTIVITY && ACT_PROPS.contains(&prop) { ACT_READ.store(true, Ordering::Relaxed); }
+}
+/// (the browser build has no host and no `Activity:main`: nothing to note)
+#[cfg(not(feature = "store"))]
+#[inline]
+pub(crate) fn note_getter_read(_eid: &str, _prop: &str) {}
 /// (when this window began, who reads it): the activity window's own state.
 #[cfg(feature = "store")]
 static ACT_STATE: Mutex<Option<(f64, Consumer)>> = Mutex::new(None);
@@ -318,6 +332,7 @@ impl crate::host::Host {
     pub fn enable_activity(&self) {
         let now = self.now();
         *ACT_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, Consumer::default()));
+        ACT_READ.store(false, Ordering::Relaxed);   // a fresh start is unread: a read noted before it is not this entity's
         let props = json!({"window_s": 0.0, "rows": [], "other": {"n": 0, "ms": 0.0}, "total_calls": 0, "total_ms": 0.0, "at": now});
         self.inject_born(now, ACTIVITY, "Activity", props.as_object().cloned().unwrap_or_default(), WRITER, WRITER, None);
     }
@@ -328,7 +343,7 @@ impl crate::host::Host {
         let mut st = ACT_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some((since, cons)) = st.as_mut() else { return };
         let now = self.now();
-        let read_by_engine = { let g = self.engine().lock().unwrap_or_else(|e| e.into_inner()); g.1.reads_entity(ACTIVITY) || g.1.link_keys().iter().any(|(e, _)| e == ACTIVITY) };
+        let read_by_engine = { let g = self.engine().lock().unwrap_or_else(|e| e.into_inner()); g.1.reads_props_of(ACTIVITY, &ACT_PROPS) || g.1.link_keys().iter().any(|(e, _)| e == ACTIVITY) };
         if ACT_READ.swap(false, Ordering::Relaxed) || read_by_engine { cons.read(now); }
         if !cons.active(now) {
             if is_activity_on() { set_activity_on(false); let _ = global_activity_take(); }   // paused: what was counted is dropped, the resume starts clean

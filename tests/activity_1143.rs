@@ -163,8 +163,22 @@ fn a_getter_that_reads_an_entity_is_a_consumer_of_it() {
     let mut seq = 0;
     f.rebuild(&mut c, 1.0, &mut seq);
     assert_eq!(c.docs["ActR:rd"].props["d"], json!(4), "the getter ran and read the entity");
-    assert!(f.reads_entity("ActR:src"), "something reads it");
-    assert!(!f.reads_entity("ActR:none"));
+    assert!(f.reads_props_of("ActR:src", &["w"]), "something reads its data");
+    assert!(!f.reads_props_of("ActR:none", &["w"]));
+}
+
+// ... but a read of the IDENTITY (`eid`, `cls`, `parents`: what a class check or a listing reads of every entity) is not a read of what it holds.
+#[test]
+fn a_getter_that_reads_only_the_identity_of_an_entity_is_not_a_consumer_of_its_data() {
+    let pack = "PACK am 1\nActM.c getter: ${this.up}['cls']\nActM.p getter: ${this.up}['parents']\nActM.i getter: ${this.up}['eid']\n";
+    let mut f = Fields::goalgraph();
+    f.set_pack("am", pack).unwrap();
+    let mut c = Core::new();
+    c.load("ActM:src".into(), "ActM".into(), json!({"w": 3}).as_object().unwrap().clone(), None, 0.0);
+    c.load("ActM:rd".into(), "ActM".into(), json!({"up": {"$ref": "ActM:src"}}).as_object().unwrap().clone(), None, 0.0);
+    let mut seq = 0;
+    f.rebuild(&mut c, 1.0, &mut seq);
+    assert!(!f.reads_props_of("ActM:src", &["w"]), "its identity was read, not its data");
 }
 
 #[test]
