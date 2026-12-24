@@ -689,7 +689,8 @@ impl Peer {
                 self.told_down.remove(eid);
                 if let Some(r) = self.run2.as_ref() { if let Some(e) = r.replica.get(eid) {
                     let m: Map<String, J> = props.iter().filter_map(|k| e.props.get(k).map(|v| (k.clone(), v.clone()))).collect();
-                    if !m.is_empty() { h.feed_val(eid, LinkVal::Props(m), e.r); }
+                    // an entity that is there answers a read of its `eid` or `cls` with no prop at all: it is live (a read of a prop it has not stays pending, the owner may publish it)
+                    if !m.is_empty() || props.iter().all(|k| graphlink_core::is_special(k)) { h.feed_val(eid, LinkVal::Props(m), e.r); }
                 } }
             }
             let dropped: Vec<String> = self.asked.keys().filter(|e| !wanted.contains_key(*e)).cloned().collect();
@@ -737,7 +738,7 @@ impl Peer {
                     Err(e) => { if self.reported.insert(key.clone()) { eprintln!("cliffvm: peer {}: cell {key:?}: {e}", self.name); } }
                 }
             }
-            if !map.is_empty() { feed.push((eid.clone(), LinkVal::Props(map), rev)); }
+            if !map.is_empty() || (!props.is_empty() && props.iter().all(|k| graphlink_core::is_special(k)) && matches!(reader.get(&ekey, spins, depth), Ok(Some(c)) if c.state == CellState::Live)) { feed.push((eid.clone(), LinkVal::Props(map), rev)); }
         }
         for (eid, val, rev) in feed { h.feed_val(&eid, val, rev); }
         // what was asked has been read, the removals up to the count read first are seen: say so in the seat's table, and free the slots the peer has acknowledged
@@ -826,7 +827,7 @@ impl Peer {
                     if let Some(e) = r.replica.get(&eid) {
                         let m: Map<String, J> = props.iter().filter(|k| asked.contains(k)).filter_map(|k| e.props.get(k).map(|v| (k.clone(), v.clone()))).collect();
                         self.told_down.remove(&eid);
-                        if !m.is_empty() { h.feed_val(&eid, LinkVal::Props(m), e.r); }
+                        if !m.is_empty() || asked.iter().all(|k| graphlink_core::is_special(k)) { h.feed_val(&eid, LinkVal::Props(m), e.r); }
                     }
                 }
                 Change::Gone { eid } => { if self.asked.contains_key(&eid) && self.told_down.insert(eid.clone()) { h.feed_val(&eid, LinkVal::Gone, 0.0); } }

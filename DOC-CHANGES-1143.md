@@ -62,3 +62,17 @@ null with the reason `pending` instead (vm.rs `Traced::settle`). So `why(x)` of 
 - `door_tools.c1f` `mc_r_text` can drop its `'pending: ... ask again'` line: a named-props `entity_read` waits until the owner's values are in (tests/foreign_pending_1143.rs).
 - Any pack getter that tested `why(x)` for pending text, or used `foreign or 'fallback'`, now reads null until the owner answers. entity_reasons test: `why(foreign).cls` is null while pending.
 - docs/cliffvm.md "Dirty-marked getters": the line "a plain `lazy getter` ... gets `pending` every other time" is replaced by this rule; docs/entity-api.md "Not built yet / Reads" is built.
+
+## 5. 0.7.1: a read of `eid`/`cls` of a peer's entity is answered (the door's `entity_write` of a foreign entity)
+
+`${spec}['eid']` (and `cls`, `position`, `updated`, `touched`, `pinned`) of an entity another graph owns is now a read the owner answers, like any other: the entity there (live), or absent. Before, no read of a special prop was ever noticed, so on a v2 link `Request.mc_w_id` of `entity_write {spec:'os::Process:x'}` stayed `pending` for ever, the write was never made and the door held behind it. A prop the entity has not published still reads `pending` until the owner publishes it (or the owner's `pending_s`, if set).
+Not changed: `run_cliff`'s `eval` runs once in a setter (`cl_start`); a read in it of a foreign entity not yet held reads `pending` that one time (the second call answers). A pack that wants the owner's answer reads it in a getter, as `mc_write` does.
+
+## 6. 0.7.2: a peer that exports nothing yet (fs with no file attached)
+
+On a v2 link a read of an entity is `pending` until the owner's first round ends. A peer with nothing to show sent no round, so every read of it (`fs::File:x` `exists`, `eid`) stayed pending for ever and the door held. graphlink-core `Owner::join` and graphlink-shm `Side::new` now end the first round even when empty (graphlink 0.3.3 after 0.3.2; peers must be rebuilt with it): a read of a file not attached then says `absent: fs::File:x does not exist`. cliffvm needs no change for it; its test `the_fs_peer_answers_a_read_and_a_write_of_a_file_it_has_not_attached` (set `GRAPHLINK_FS` to the peer binary) holds it.
+
+## 7. 0.7.3: a list or a dict made from a read that waits is made
+
+Rule of section 4 refined: a SCALAR made of a pending foreign read is pending (text, `or 0`, arithmetic cannot hide it); a LIST or DICT is made, and the pending read is a pending null inside it. Before, `LlmRequest.answer` (llm_peer.c1f: `{'text':..., 'tool_calls': ${reply}['tool_calls'], 'error': ...}`) stayed pending for ever whenever the model published no `tool_calls`/`error`, so the chat never got its answer (the model had answered). A version 1 link also answers a read of `eid`/`cls` of a node that exists (`follow`), and asks the peer for it. Tested with the real membrama program's turn code and a stub generator on a version 1 link against a scratch seat; the unit test is `a_structure_with_a_pending_part_is_made_...` in tests/peers_v2_1143.rs.
+Known, a peer fact not an engine one: a version 1 peer built on graphlink 0.1 never says a node it does not have is absent (no entity cell), so a read of one (a `Reply` not yet published, a file not made) waits for the owner for ever (no `pending_s`); only a version 2 peer ends its first round and answers absent.

@@ -585,8 +585,8 @@ pub const CLASS_READ: &str = "\u{0}class";
 impl<'a> Traced<'a> {
     /// A read of another namespace that answered pending: what this evaluation makes of it is not final.
     fn note_waiting(&self, v: &V) { if matches!(v, V::Nil(Reason::Ent(t)) if t.starts_with("Pending:")) { self.waiting.set(self.waiting.get() + 1); } }
-    /// A value made from a read that is still waiting for its owner is itself waiting, whatever it built around it (a getter cannot hide a pending read behind text): null with the reason `pending`.
-    fn settle(&self, v: V) -> V { if self.waiting.get() > 0 && !matches!(v, V::None | V::Nil(_) | V::Error(_)) { V::pending("a read of another graph's entity has not been answered by its owner") } else { v } }
+    /// A value made from a read that is still waiting for its owner is itself waiting, whatever it built around it (a getter cannot hide a pending read behind text): null with the reason `pending`. A list or a dict is made, the pending read is a pending null inside it (a reply with an optional part that is not there yet is still a reply).
+    fn settle(&self, v: V) -> V { if self.waiting.get() > 0 && !matches!(v, V::None | V::Nil(_) | V::Error(_) | V::List(_) | V::Dict(_)) { V::pending("a read of another graph's entity has not been answered by its owner") } else { v } }
 }
 
 impl<'a> expr::World for Traced<'a> {
@@ -898,7 +898,7 @@ impl Core {
         let rep = self.replicas.get(eid);
         if rep.is_none() && self.docs.contains_key(eid) { return None; }   // a local entity that has a foreign-looking id: not a replica, no subscription
         let special = crate::link::is_special(attr);
-        if !special { self.foreign_reads.borrow_mut().insert((eid.to_string(), attr.to_string())); }
+        self.foreign_reads.borrow_mut().insert((eid.to_string(), attr.to_string()));   // a special one too (`eid`, `cls`): the owner answers it, by the entity or by its absence
         match rep.map(|r| &r.state) {
             Some(crate::link::ReplicaState::Gone) => Some(V::Nil(Reason::Ent(format!("Absent:{eid} does not exist")))),
             Some(crate::link::ReplicaState::Refused(why)) => Some(V::refused(why)),
