@@ -1485,7 +1485,7 @@ impl Fields {
     /// A read that found a stored entity missing loads it and the whole getter is evaluated again (as the evaluator did per expression before).
     fn compute(&mut self, core: &mut Core, host: Option<&dyn Host>, eid: &str, gi: usize, now: f64, seq: &mut i64) -> Option<J> {
         let g = self.getters[gi].clone();
-        let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);   // eval accounting (stats.rs): this run, counted when it ends
+        let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack, eid);   // eval accounting (stats.rs): this run, counted when it ends
         let mut tries = 0;
         let ev = loop {
             let ev = self.evaluate(core, host, eid, gi, now);
@@ -1570,7 +1570,7 @@ impl Fields {
             if i >= cand.len() { break; }
             let (_, e, gi) = &cand[i];
             let g = &me.getters[*gi];
-            let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);
+            let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack, e);
             let ev = me.evaluate(corer, Some(host), e, *gi, now);
             *out[i].lock().unwrap_or_else(|x| x.into_inner()) = Some(ev);
         } crate::vm::PAR.with(|p| p.set(false)); };
@@ -1614,6 +1614,7 @@ impl Fields {
         let mut ins: Vec<(String, String)> = reads.into_iter().filter(|(e, p)| !(e == eid && *p == g.prop)).collect();
         if reads_clock { ins.push((CLOCK.into(), String::new())); }
         ins.sort(); ins.dedup();
+        for (e, p) in &ins { crate::stats::note_getter_read(e, p); }   // a read of `Activity:main`'s data is its consumer signal (stats.rs)
         if ins.iter().all(|(e, _)| e.starts_with('\u{0}') || e.is_empty()) { core.getter_reads.remove(&key2); } else { core.getter_reads.insert(key2.clone(), ins.iter().filter(|(e, _)| !e.starts_with('\u{0}') && !e.is_empty()).cloned().collect()); }
         for k in &ins { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } self.deps.entry(k.clone()).or_default().insert(key.clone()); }
         if ins.is_empty() {
@@ -2209,6 +2210,9 @@ impl Fields {
     pub fn link_drain(&mut self) -> (Vec<J>, Vec<J>, Option<f64>) { let (s, u) = self.link.drain(); (s, u, self.link.due()) }
     /// A reconnect: every live subscription is announced again by the next drain.
     pub fn link_reset(&mut self) { self.link.announced.clear(); }
+    /// Whether any getter instance reads one of `props` of `eid` (the engine's own input records): the consumer signal of a published entity (stats.rs, `Activity:main`).
+    /// A read of the entity's IDENTITY (`eid`, `cls`, `parents`: what a class check or a listing reads of every entity) is not a read of what it holds, so the caller names the props that are.
+    pub fn reads_props_of(&self, eid: &str, props: &[&str]) -> bool { self.deps.keys().any(|(e, p)| e == eid && props.contains(&p.as_str())) }
     /// The keys now subscribed, as (eid, prop): for the tests and for `hello`.
     pub fn link_keys(&self) -> Vec<(String, String)> { self.link.engaged.keys().cloned().collect() }
     /// Retire a namespace (`Vm:<ns>` went): its replicas, notes and subscriptions are forgotten. The entities themselves are the caller's (`remove`).
@@ -2464,7 +2468,7 @@ impl Fields {
             let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
-                let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &self.setters[i].prop, &self.setters[i].pack);   // eval accounting (stats.rs)
+                let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &w.prop, &self.setters[i].pack, &w.eid);   // eval accounting (stats.rs)
                 let name = self.setters[i].name.clone();
                 let st_now = self.setters[i].clone();
                 if self.record_setters { core.rec_begin(); self.rec_writes = Some(vec![]); }   // the read and write sets of THIS run (docs/waves.md, 5c)

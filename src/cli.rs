@@ -178,7 +178,9 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     h.rebuild();
     // the eval accounting (stats.rs): on unless `--fact eval_stats=false`; `Stats:eval` is told every `eval_stats_window_s` (default stats::DEFAULT_WINDOW_S); needs the shipped pack `stats`
     let has_pack = h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("stats");   // the pack that declares the class
-    if has_pack && fact("eval_stats") != Some(&json!(false)) { h.enable_stats(fact("eval_stats_window_s").and_then(|v| v.as_f64()).filter(|w| *w > 0.0).unwrap_or(crate::stats::DEFAULT_WINDOW_S)); }
+    if has_pack && fact("eval_stats") != Some(&json!(false)) { h.enable_stats(fact("eval_stats_window_s").and_then(|v| v.as_f64()).filter(|w| *w > 0.0).unwrap_or(crate::stats::DEFAULT_WINDOW_S));
+        if h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("activity") { h.enable_activity(); }   // `Activity:main`: the same window, per entity (stats.rs)
+    }
     // THE BOOT PLAN (plan.rs): boot.json's steps in the order boot.c1f says. This host runs none of them itself (they are the Python
     // seat's steps: nothing here to run), so each is `skipped`; what the plan decides is when the boot is over. Then `started`.
     // the plan lives with the first app: its folder, or the folder a pack file is in
