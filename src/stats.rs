@@ -6,6 +6,18 @@
 //! The table is a fixed `Vec` of `SLOTS` entries, open addressing on an FNV hash of the key: a key's strings are copied once, when its slot is first taken;
 //! an evaluation of a known key allocates nothing. When `FULL` slots are taken, a new key is counted in the one `(other)` row (nothing is lost, nothing grows).
 //! Each entry has a WINDOW count (what the host takes and clears every window) and a LIFETIME count (kept until `clear`).
+//!
+//! ACTIVITY (#1143, operator 2026-12-24: the graph shows REAL getter and setter activity): the same scopes also count, per WINDOW, the runs of each
+//! (kind, ENTITY, property) in the second bounded table `ActTable`; the host tells it to the read-only entity `Activity:main` (class `Activity`,
+//! RESIDENT, declared by the pack `activity`; everything on it is a getter's plain data, no verb) every window, the SAME window `Stats:eval` uses:
+//!   `rows`  [{kind: 'getter'|'setter', eid, prop, n, ms}]  the busiest keys, most runs first (`n` runs, `ms` self time as in `Stats:eval`)
+//!   `other` {n, ms}   the runs and the time of every key that was cut: the TRUE totals of what is not in `rows`
+//!   `total_calls`, `total_ms`   everything the window counted: `sum(rows.n) + other.n == total_calls`, nothing is hidden, only collapsed
+//!   `window_s`, `at`   the length of the window that ended and when
+//! Only a RUN counts: a getter read that hits its cache runs nothing and is not seen (a getter is seen when it is recomputed). The counts are the engine's
+//! own: nothing is sampled and nothing is made up. THE CUTOFF: at most `ACT_FULL` keys are held at once (1024: a PROPOSAL, not approved). When the
+//! table is full and a new key arrives, the LEAST ACTIVE half is folded into `other` (its true runs and time added there, the keys leave the table), so
+//! the busiest keys stay with their true counts; a key that was folded and comes back starts a fresh row (its earlier runs stay in `other`, never lost).
 use crate::expr;
 use serde_json::{json, Value as J};
 use std::cell::Cell;
@@ -41,7 +53,7 @@ impl Entry {
     }
 }
 
-pub struct Table { slots: Vec<Option<Entry>>, taken: usize, other: Entry }
+pub struct Table { slots: Vec<Option<Entry>>, taken: usize, other: Entry, act: ActTable }
 /// A key's place in the table: a slot, or the `(other)` row.
 #[derive(Clone, Copy, Debug)]
 pub struct Slot(usize);
@@ -60,7 +72,7 @@ impl Default for Table { fn default() -> Table { Table::new() } }
 impl Table {
     pub fn new() -> Table {
         Table { slots: (0..SLOTS).map(|_| None).collect(), taken: 0,
-                other: Entry { kind: 0, cls: OTHER.into(), prop: "".into(), pack: "".into(), win: Acc::default(), life: Acc::default() } }
+                other: Entry { kind: 0, cls: OTHER.into(), prop: "".into(), pack: "".into(), win: Acc::default(), life: Acc::default() }, act: ActTable::new() }
     }
     /// The slot of a key (taking one the first time). No allocation for a key already in.
     pub fn intern(&mut self, kind: &str, cls: &str, prop: &str, pack: &str) -> Slot {
@@ -113,6 +125,83 @@ pub fn rows_json(rows: &[Row], n: usize) -> J {
     J::Array(v.into_iter().take(n).map(|r| json!({"class": r.cls, "prop": r.prop, "pack": r.pack, "kind": r.kind, "calls": r.calls, "ms": ms(r.ns), "wait_ms": ms(r.wait_ns), "steps": r.steps, "slow": r.slow})).collect())
 }
 
+// ---- the activity table: per window, per (kind, ENTITY, property) --------------------------------------------------------------
+/// Keys the activity table holds at once, and the bound of `Activity:main.rows`: a PROPOSAL, not approved (the Memo seat has ~1000 entities).
+pub const ACT_FULL: usize = 1024;
+const ACT_SLOTS: usize = 2 * ACT_FULL;
+
+/// One key's runs in the window: `calls` runs and `ns` of SELF time (as `Stats:eval` counts it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActRow { pub kind: String, pub eid: String, pub prop: String, pub calls: u64, pub ns: u64 }
+/// What a window counted: the kept rows (most runs first), the true totals of the keys that were folded away, and everything counted.
+/// `rows` runs plus `other_calls` is always `total_calls` (and the same for the time): nothing is hidden, only collapsed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActWindow { pub rows: Vec<ActRow>, pub other_calls: u64, pub other_ns: u64, pub total_calls: u64, pub total_ns: u64 }
+
+struct ActEntry { kind: u8, eid: Box<str>, prop: Box<str>, calls: u64, ns: u64 }
+pub struct ActTable { slots: Vec<Option<ActEntry>>, taken: usize, other_calls: u64, other_ns: u64, total_calls: u64, total_ns: u64 }
+
+fn act_hash(kind: u8, eid: &str, prop: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut eat = |b: u8| { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); };
+    eat(kind);
+    for s in [eid, prop] { for &b in s.as_bytes() { eat(b); } eat(0xff); }
+    h
+}
+
+impl Default for ActTable { fn default() -> ActTable { ActTable::new() } }
+impl ActTable {
+    pub fn new() -> ActTable { ActTable { slots: (0..ACT_SLOTS).map(|_| None).collect(), taken: 0, other_calls: 0, other_ns: 0, total_calls: 0, total_ns: 0 } }
+    /// The slot a key is in, or the empty one it would take. Never allocates.
+    fn probe(&self, k: u8, eid: &str, prop: &str) -> usize {
+        let mut i = (act_hash(k, eid, prop) as usize) % ACT_SLOTS;
+        loop {
+            match &self.slots[i] {
+                Some(e) if e.kind == k && &*e.eid == eid && &*e.prop == prop => return i,
+                Some(_) => i = (i + 1) % ACT_SLOTS,
+                None => return i,
+            }
+        }
+    }
+    /// One run of (kind, eid, prop) that took `ns` of self time. A key already in allocates nothing. A new key into a full table first folds the
+    /// least active half into `other` (their true runs and time), so the busiest keys stay with their true counts.
+    pub fn record(&mut self, kind: &str, eid: &str, prop: &str, ns: u64) {
+        self.total_calls += 1; self.total_ns = self.total_ns.saturating_add(ns);
+        let k = kind_code(kind);
+        let mut i = self.probe(k, eid, prop);
+        if self.slots[i].is_none() {
+            if self.taken >= ACT_FULL { self.fold_least_active(); i = self.probe(k, eid, prop); }
+            self.slots[i] = Some(ActEntry { kind: k, eid: eid.into(), prop: prop.into(), calls: 0, ns: 0 });
+            self.taken += 1;
+        }
+        if let Some(e) = self.slots[i].as_mut() { e.calls += 1; e.ns = e.ns.saturating_add(ns); }
+    }
+    /// Keep the busiest half (most runs, then most time, then the key), fold the rest into `other`, and lay the kept ones out again.
+    fn fold_least_active(&mut self) {
+        let mut all: Vec<ActEntry> = self.slots.iter_mut().filter_map(|s| s.take()).collect();
+        all.sort_by(|a, b| b.calls.cmp(&a.calls).then(b.ns.cmp(&a.ns)).then(a.eid.cmp(&b.eid)).then(a.prop.cmp(&b.prop)));
+        let keep = ACT_FULL / 2;
+        for e in all.drain(keep.min(all.len())..) { self.other_calls += e.calls; self.other_ns = self.other_ns.saturating_add(e.ns); }
+        self.taken = all.len();
+        for e in all { let i = self.probe(e.kind, &e.eid, &e.prop); self.slots[i] = Some(e); }
+    }
+    /// What the window counted, most runs first, cleared: the next window starts at zero.
+    pub fn take_window(&mut self) -> ActWindow {
+        let mut rows: Vec<ActRow> = self.slots.iter_mut().filter_map(|s| s.take())
+            .map(|e| ActRow { kind: (if e.kind == 0 { KIND_GETTER } else { KIND_SETTER }).into(), eid: e.eid.to_string(), prop: e.prop.to_string(), calls: e.calls, ns: e.ns }).collect();
+        rows.sort_by(|a, b| b.calls.cmp(&a.calls).then(b.ns.cmp(&a.ns)).then(a.eid.cmp(&b.eid)).then(a.prop.cmp(&b.prop)));
+        let w = ActWindow { rows, other_calls: self.other_calls, other_ns: self.other_ns, total_calls: self.total_calls, total_ns: self.total_ns };
+        self.taken = 0; self.other_calls = 0; self.other_ns = 0; self.total_calls = 0; self.total_ns = 0;
+        w
+    }
+}
+
+/// `Activity:main.rows`: {kind, eid, prop, n, ms}.
+pub fn act_rows_json(rows: &[ActRow]) -> J {
+    let ms = |ns: u64| (ns as f64 / 1e6 * 1000.0).round() / 1000.0;
+    J::Array(rows.iter().map(|r| json!({"kind": r.kind, "eid": r.eid, "prop": r.prop, "n": r.calls, "ms": ms(r.ns)})).collect())
+}
+
 // ---- the process's one table, and the guard the field's evaluations take --------------------------------------------------------
 static ON: AtomicBool = AtomicBool::new(false);
 static GLOBAL: OnceLock<Mutex<Table>> = OnceLock::new();
@@ -123,6 +212,8 @@ pub fn is_on() -> bool { ON.load(Ordering::Relaxed) }
 pub fn global_lifetime() -> Vec<Row> { table().lifetime() }
 pub fn global_take_window() -> Vec<Row> { table().take_window() }
 pub fn global_clear() { table().clear(); }
+/// What the activity table counted since the last take, cleared (the host's window).
+pub fn global_activity_take() -> ActWindow { table().act.take_window() }
 
 thread_local! {
     /// the steps every evaluation on this thread has taken (`expr::eval` adds its own when it ends)
@@ -134,20 +225,24 @@ thread_local! {
 pub fn add_steps(n: u64) { STEPS.with(|s| s.set(s.get().wrapping_add(n))); }
 
 /// The guard of one getter or setter run: counts it when dropped.
-pub struct Scope { slot: Slot, t0: u64, w0: u64, s0: u64, saved: (u64, u64, u64) }
-pub fn scope(kind: &'static str, cls: &str, prop: &str, pack: &str) -> Option<Scope> {
+pub struct Scope<'a> { slot: Slot, t0: u64, w0: u64, s0: u64, saved: (u64, u64, u64), kind: &'static str, eid: &'a str, prop: &'a str }
+/// `eid` and `prop` name the entity and the property the run is for: the activity table counts them (the stats table counts class and property).
+pub fn scope<'a>(kind: &'static str, cls: &str, prop: &'a str, pack: &str, eid: &'a str) -> Option<Scope<'a>> {
     if !is_on() { return None; }
     let slot = table().intern(kind, cls, prop, pack);
     let saved = CHILD.with(|c| c.replace((0, 0, 0)));
-    Some(Scope { slot, t0: expr::clock_ns(), w0: expr::waited_ns(), s0: STEPS.with(|s| s.get()), saved })
+    Some(Scope { slot, t0: expr::clock_ns(), w0: expr::waited_ns(), s0: STEPS.with(|s| s.get()), saved, kind, eid, prop })
 }
-impl Drop for Scope {
+impl Drop for Scope<'_> {
     fn drop(&mut self) {
         let tot = (expr::clock_ns().saturating_sub(self.t0), expr::waited_ns().saturating_sub(self.w0), STEPS.with(|s| s.get()).wrapping_sub(self.s0));
         let kids = CHILD.with(|c| c.get());
         let own = (tot.0.saturating_sub(kids.0), tot.1.saturating_sub(kids.1), tot.2.saturating_sub(kids.2));
         CHILD.with(|c| c.set((self.saved.0 + tot.0, self.saved.1 + tot.1, self.saved.2 + tot.2)));
-        table().add(self.slot, own.0.saturating_sub(own.1), own.1, own.2);
+        let self_ns = own.0.saturating_sub(own.1);
+        let mut t = table();   // ONE lock for both tables
+        t.add(self.slot, self_ns, own.1, own.2);
+        t.act.record(self.kind, self.eid, self.prop, self_ns);
     }
 }
 
@@ -158,6 +253,11 @@ pub const DEFAULT_WINDOW_S: f64 = 10.0;
 /// The entity the accounting is told to, and the writer of its writes (an outside-style stamp, never journalled: like an unload, not part of a replay).
 #[cfg(feature = "store")]
 pub const ENTITY: &str = "Stats:eval";
+/// The entity the activity window is told to (the class `Activity`, declared by the pack `activity`; written like `Stats:eval`).
+#[cfg(feature = "store")]
+pub const ACTIVITY: &str = "Activity:main";
+#[cfg(feature = "store")]
+static ACTIVITY_ON: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "store")]
 const WRITER: &str = "host:stats";
 #[cfg(feature = "store")]
@@ -175,6 +275,14 @@ impl crate::host::Host {
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((window_s, now));
         let props = json!({"window_s": 0.0, "top": [], "total_calls": 0, "total_ms": 0.0, "top_total": [], "life_calls": 0, "life_ms": 0.0, "reset": false, "at": now});
         self.inject_born(now, ENTITY, "Stats", props.as_object().cloned().unwrap_or_default(), WRITER, WRITER, None);
+    }
+
+    /// Tell the per-entity activity window to `Activity:main` every window (the same window as `Stats:eval`: `enable_stats` first). The pack `activity` must be loaded.
+    pub fn enable_activity(&self) {
+        ACTIVITY_ON.store(true, Ordering::Relaxed);
+        let now = self.now();
+        let props = json!({"window_s": 0.0, "rows": [], "other": {"n": 0, "ms": 0.0}, "total_calls": 0, "total_ms": 0.0, "at": now});
+        self.inject_born(now, ACTIVITY, "Activity", props.as_object().cloned().unwrap_or_default(), WRITER, WRITER, None);
     }
 
     /// On the host's tick: a reset asked for (`Stats:eval.reset = true`) clears the table and the flag; a window that is over is published and starts again.
@@ -198,6 +306,16 @@ impl crate::host::Host {
         put("life_ms", json!(ms(sum(&life, |r| r.ns))));
         put("at", json!(now));
         if reset { put("reset", json!(false)); }
+        let aw = global_activity_take();
+        if ACTIVITY_ON.load(Ordering::Relaxed) {
+            let puta = |p: &str, v: J| self.inject_write(now, ACTIVITY, p, v, WRITER, WRITER);
+            puta("window_s", json!(now - since));
+            puta("rows", act_rows_json(&aw.rows));
+            puta("other", json!({"n": aw.other_calls, "ms": ms(aw.other_ns)}));
+            puta("total_calls", json!(aw.total_calls));
+            puta("total_ms", json!(ms(aw.total_ns)));
+            puta("at", json!(now));
+        }
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((window_s, now));
     }
 }

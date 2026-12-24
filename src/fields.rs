@@ -1485,7 +1485,7 @@ impl Fields {
     /// A read that found a stored entity missing loads it and the whole getter is evaluated again (as the evaluator did per expression before).
     fn compute(&mut self, core: &mut Core, host: Option<&dyn Host>, eid: &str, gi: usize, now: f64, seq: &mut i64) -> Option<J> {
         let g = self.getters[gi].clone();
-        let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);   // eval accounting (stats.rs): this run, counted when it ends
+        let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack, eid);   // eval accounting (stats.rs): this run, counted when it ends
         let mut tries = 0;
         let ev = loop {
             let ev = self.evaluate(core, host, eid, gi, now);
@@ -1570,7 +1570,7 @@ impl Fields {
             if i >= cand.len() { break; }
             let (_, e, gi) = &cand[i];
             let g = &me.getters[*gi];
-            let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack);
+            let _count = crate::stats::scope(crate::stats::KIND_GETTER, &g.cls, &g.prop, &g.pack, e);
             let ev = me.evaluate(corer, Some(host), e, *gi, now);
             *out[i].lock().unwrap_or_else(|x| x.into_inner()) = Some(ev);
         } crate::vm::PAR.with(|p| p.set(false)); };
@@ -2464,7 +2464,7 @@ impl Fields {
             let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
-                let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &self.setters[i].prop, &self.setters[i].pack);   // eval accounting (stats.rs)
+                let _count = crate::stats::scope(crate::stats::KIND_SETTER, &self.setters[i].cls, &w.prop, &self.setters[i].pack, &w.eid);   // eval accounting (stats.rs)
                 let name = self.setters[i].name.clone();
                 let st_now = self.setters[i].clone();
                 if self.record_setters { core.rec_begin(); self.rec_writes = Some(vec![]); }   // the read and write sets of THIS run (docs/waves.md, 5c)
