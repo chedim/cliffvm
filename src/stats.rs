@@ -9,15 +9,22 @@
 //!
 //! ACTIVITY (#1143, operator 2026-12-24: the graph shows REAL getter and setter activity): the same scopes also count, per WINDOW, the runs of each
 //! (kind, ENTITY, property) in the second bounded table `ActTable`; the host tells it to the read-only entity `Activity:main` (class `Activity`,
-//! RESIDENT, declared by the pack `activity`; everything on it is a getter's plain data, no verb) every window, the SAME window `Stats:eval` uses:
-//!   `rows`  [{kind: 'getter'|'setter', eid, prop, n, ms}]  the busiest keys, most runs first (`n` runs, `ms` self time as in `Stats:eval`)
-//!   `other` {n, ms}   the runs and the time of every key that was cut: the TRUE totals of what is not in `rows`
+//! RESIDENT, declared by the pack `activity`; everything on it is a getter's plain data, no verb):
+//!   `rows`  [{kind: 'getter'|'setter', eid, prop, n, ms}]  the busiest keys, most runs first (`n` runs, `ms` self time as in `Stats:eval`), AT MOST `ACT_PUBLISH` (200: a PROPOSAL, not approved)
+//!   `other` {n, ms}   the runs and the time of every key that is not in `rows`: the TRUE totals, whether it was cut by the table's bound or by `ACT_PUBLISH`
 //!   `total_calls`, `total_ms`   everything the window counted: `sum(rows.n) + other.n == total_calls`, nothing is hidden, only collapsed
 //!   `window_s`, `at`   the length of the window that ended and when
+//! THE WINDOW is its own: `ACT_WINDOW_S` = 1 s (the operator's choice, 2026-12-24: pulses on a graph need a short window; `Stats:eval` keeps its 10 s).
 //! Only a RUN counts: a getter read that hits its cache runs nothing and is not seen (a getter is seen when it is recomputed). The counts are the engine's
 //! own: nothing is sampled and nothing is made up. THE CUTOFF: at most `ACT_FULL` keys are held at once (1024: a PROPOSAL, not approved). When the
 //! table is full and a new key arrives, the LEAST ACTIVE half is folded into `other` (its true runs and time added there, the keys leave the table), so
 //! the busiest keys stay with their true counts; a key that was folded and comes back starts a fresh row (its earlier runs stay in `other`, never lost).
+//! IT PAUSES WHEN NOTHING CONSUMES IT. The consumer signal is the READ itself: a read of `Activity:main` marks it consumed now. The reads the host can
+//! see are (1) a getter or a pack that reads one of its props (the engine's own input records: `Fields::reads_entity`), (2) a peer subscribed to it
+//! (`link_keys`), (3) `Host::get` / `Host::entity_props` of it (the door's and the entity route's outside reads). While the last read is within `ACT_HOLD_S`
+//! (5 s: a PROPOSAL, not approved) the table counts and the host publishes every window; after it the counting STOPS (the hot path pays ONE flag test per run,
+//! no insert, no hash) and nothing is published (the entity keeps its last values: `at` says how old they are); the next read resumes it, and the FIRST
+//! window after a resume is empty or short (it counts from the resume). A library user with no host sets it with `set_activity_on`.
 use crate::expr;
 use serde_json::{json, Value as J};
 use std::cell::Cell;
@@ -129,6 +136,12 @@ pub fn rows_json(rows: &[Row], n: usize) -> J {
 /// Keys the activity table holds at once, and the bound of `Activity:main.rows`: a PROPOSAL, not approved (the Memo seat has ~1000 entities).
 pub const ACT_FULL: usize = 1024;
 const ACT_SLOTS: usize = 2 * ACT_FULL;
+/// The rows `Activity:main.rows` publishes (the rest folds into `other`): a PROPOSAL, not approved.
+pub const ACT_PUBLISH: usize = 200;
+/// The activity window, in seconds: the operator's choice (2026-12-24), its own, shorter than `Stats:eval`'s.
+pub const ACT_WINDOW_S: f64 = 1.0;
+/// How long after the last read of `Activity:main` it goes on counting and publishing: a PROPOSAL, not approved.
+pub const ACT_HOLD_S: f64 = 5.0;
 
 /// One key's runs in the window: `calls` runs and `ns` of SELF time (as `Stats:eval` counts it).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -137,6 +150,22 @@ pub struct ActRow { pub kind: String, pub eid: String, pub prop: String, pub cal
 /// `rows` runs plus `other_calls` is always `total_calls` (and the same for the time): nothing is hidden, only collapsed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActWindow { pub rows: Vec<ActRow>, pub other_calls: u64, pub other_ns: u64, pub total_calls: u64, pub total_ns: u64 }
+
+impl ActWindow {
+    /// Keep the `n` busiest rows; the rest go into `other` with their true runs and time (so rows + other is still the total).
+    pub fn cut(&mut self, n: usize) {
+        if self.rows.len() <= n { return; }
+        for r in self.rows.drain(n..) { self.other_calls += r.calls; self.other_ns = self.other_ns.saturating_add(r.ns); }
+    }
+}
+
+/// Whether anything is reading `Activity:main`: the time of the last read, and whether that is within the hold time.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Consumer { last: Option<f64> }
+impl Consumer {
+    pub fn read(&mut self, now: f64) { self.last = Some(now); }
+    pub fn active(&self, now: f64) -> bool { self.last.map_or(false, |t| now - t <= ACT_HOLD_S) }
+}
 
 struct ActEntry { kind: u8, eid: Box<str>, prop: Box<str>, calls: u64, ns: u64 }
 pub struct ActTable { slots: Vec<Option<ActEntry>>, taken: usize, other_calls: u64, other_ns: u64, total_calls: u64, total_ns: u64 }
@@ -204,6 +233,10 @@ pub fn act_rows_json(rows: &[ActRow]) -> J {
 
 // ---- the process's one table, and the guard the field's evaluations take --------------------------------------------------------
 static ON: AtomicBool = AtomicBool::new(false);
+static ACT_ON: AtomicBool = AtomicBool::new(false);
+/// Count the activity table (or stop): the host turns it on while something reads `Activity:main`; a library user sets it. Off, a run pays one flag test.
+pub fn set_activity_on(on: bool) { ACT_ON.store(on, Ordering::Relaxed); }
+pub fn is_activity_on() -> bool { ACT_ON.load(Ordering::Relaxed) }
 static GLOBAL: OnceLock<Mutex<Table>> = OnceLock::new();
 fn table() -> std::sync::MutexGuard<'static, Table> { GLOBAL.get_or_init(|| Mutex::new(Table::new())).lock().unwrap_or_else(|e| e.into_inner()) }
 /// Count (or stop counting). Off by default for a library user; the host turns it on unless the boot fact `eval_stats` is false.
@@ -242,7 +275,7 @@ impl Drop for Scope<'_> {
         let self_ns = own.0.saturating_sub(own.1);
         let mut t = table();   // ONE lock for both tables
         t.add(self.slot, self_ns, own.1, own.2);
-        t.act.record(self.kind, self.eid, self.prop, self_ns);
+        if is_activity_on() { t.act.record(self.kind, self.eid, self.prop, self_ns); }
     }
 }
 
@@ -256,8 +289,12 @@ pub const ENTITY: &str = "Stats:eval";
 /// The entity the activity window is told to (the class `Activity`, declared by the pack `activity`; written like `Stats:eval`).
 #[cfg(feature = "store")]
 pub const ACTIVITY: &str = "Activity:main";
+/// (when this window began, who reads it): the activity window's own state.
 #[cfg(feature = "store")]
-static ACTIVITY_ON: AtomicBool = AtomicBool::new(false);
+static ACT_STATE: Mutex<Option<(f64, Consumer)>> = Mutex::new(None);
+/// Set by `Host::get` / `Host::entity_props` of `Activity:main`: an outside read; the tick turns it into the time of the last read.
+#[cfg(feature = "store")]
+pub(crate) static ACT_READ: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "store")]
 const WRITER: &str = "host:stats";
 #[cfg(feature = "store")]
@@ -279,10 +316,38 @@ impl crate::host::Host {
 
     /// Tell the per-entity activity window to `Activity:main` every window (the same window as `Stats:eval`: `enable_stats` first). The pack `activity` must be loaded.
     pub fn enable_activity(&self) {
-        ACTIVITY_ON.store(true, Ordering::Relaxed);
         let now = self.now();
+        *ACT_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, Consumer::default()));
         let props = json!({"window_s": 0.0, "rows": [], "other": {"n": 0, "ms": 0.0}, "total_calls": 0, "total_ms": 0.0, "at": now});
         self.inject_born(now, ACTIVITY, "Activity", props.as_object().cloned().unwrap_or_default(), WRITER, WRITER, None);
+    }
+
+    /// On the host's tick: the activity window. A read of `Activity:main` (a getter that reads it, a peer subscribed to it, an outside `get`) marks it consumed;
+    /// while it is, the table counts and each window (`ACT_WINDOW_S`) is published; past the hold time counting stops and nothing is published.
+    pub(crate) fn activity_tick(&self) {
+        let mut st = ACT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((since, cons)) = st.as_mut() else { return };
+        let now = self.now();
+        let read_by_engine = { let g = self.engine().lock().unwrap_or_else(|e| e.into_inner()); g.1.reads_entity(ACTIVITY) || g.1.link_keys().iter().any(|(e, _)| e == ACTIVITY) };
+        if ACT_READ.swap(false, Ordering::Relaxed) || read_by_engine { cons.read(now); }
+        if !cons.active(now) {
+            if is_activity_on() { set_activity_on(false); let _ = global_activity_take(); }   // paused: what was counted is dropped, the resume starts clean
+            *since = now;
+            return;
+        }
+        if !is_activity_on() { set_activity_on(true); *since = now; return; }   // resumed: the first window counts from here
+        if now - *since < ACT_WINDOW_S { return; }
+        let mut aw = global_activity_take();
+        aw.cut(ACT_PUBLISH);
+        let ms = |ns: u64| (ns as f64 / 1e6 * 1000.0).round() / 1000.0;
+        let puta = |p: &str, v: J| self.inject_write(now, ACTIVITY, p, v, WRITER, WRITER);
+        puta("window_s", json!(now - *since));
+        puta("rows", act_rows_json(&aw.rows));
+        puta("other", json!({"n": aw.other_calls, "ms": ms(aw.other_ns)}));
+        puta("total_calls", json!(aw.total_calls));
+        puta("total_ms", json!(ms(aw.total_ns)));
+        puta("at", json!(now));
+        *since = now;
     }
 
     /// On the host's tick: a reset asked for (`Stats:eval.reset = true`) clears the table and the flag; a window that is over is published and starts again.
@@ -306,16 +371,6 @@ impl crate::host::Host {
         put("life_ms", json!(ms(sum(&life, |r| r.ns))));
         put("at", json!(now));
         if reset { put("reset", json!(false)); }
-        let aw = global_activity_take();
-        if ACTIVITY_ON.load(Ordering::Relaxed) {
-            let puta = |p: &str, v: J| self.inject_write(now, ACTIVITY, p, v, WRITER, WRITER);
-            puta("window_s", json!(now - since));
-            puta("rows", act_rows_json(&aw.rows));
-            puta("other", json!({"n": aw.other_calls, "ms": ms(aw.other_ns)}));
-            puta("total_calls", json!(aw.total_calls));
-            puta("total_ms", json!(ms(aw.total_ns)));
-            puta("at", json!(now));
-        }
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((window_s, now));
     }
 }

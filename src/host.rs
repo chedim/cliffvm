@@ -748,6 +748,7 @@ impl Host {
             self.drain_apply();
         }
         self.stats_tick();     // the eval accounting's window (stats.rs): publishes `Stats:eval` when due
+        self.activity_tick();  // the activity window (stats.rs): `Activity:main`, while something reads it
         self.trim_wal();       // after the round's transaction has committed: a checkpoint cannot run inside one
     }
 
@@ -1518,6 +1519,7 @@ impl Host {
     // ---- reading -----------------------------------------------------------------------------------------------------
     /// One property of an entity as the engine holds it (null when it has none). A stored entity that is not loaded (a lazy class) is a REFERENCE like any other: it loads first.
     pub fn get(&self, eid: &str, prop: &str) -> J {
+        if eid.len() == crate::stats::ACTIVITY.len() && eid == crate::stats::ACTIVITY { crate::stats::ACT_READ.store(true, Ordering::Relaxed); }   // a read of it is the consumer signal (stats.rs)
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
         if let Some(v) = self.eng().0.docs.get(eid).and_then(|e| e.props.get(prop).cloned()) { return v; }
         if let Some(v) = self.eng().0.engine_values.get(eid).and_then(|m| m.get(prop)).cloned() { return v; }   // an engine-provided port value (docs/field-as-derivation.md)
@@ -1525,6 +1527,7 @@ impl Host {
     }
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
     pub fn entity_props(&self, eid: &str) -> Option<Map<String, J>> {
+        if eid.len() == crate::stats::ACTIVITY.len() && eid == crate::stats::ACTIVITY { crate::stats::ACT_READ.store(true, Ordering::Relaxed); }
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
         let g = self.eng();
         let mut p = g.0.docs.get(eid).map(|e| e.props.clone());

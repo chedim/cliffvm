@@ -2209,6 +2209,8 @@ impl Fields {
     pub fn link_drain(&mut self) -> (Vec<J>, Vec<J>, Option<f64>) { let (s, u) = self.link.drain(); (s, u, self.link.due()) }
     /// A reconnect: every live subscription is announced again by the next drain.
     pub fn link_reset(&mut self) { self.link.announced.clear(); }
+    /// Whether any getter instance reads a prop of `eid` (the engine's own input records): the consumer signal of a published entity (stats.rs, `Activity:main`).
+    pub fn reads_entity(&self, eid: &str) -> bool { self.deps.keys().any(|(e, _)| e == eid) }
     /// The keys now subscribed, as (eid, prop): for the tests and for `hello`.
     pub fn link_keys(&self) -> Vec<(String, String)> { self.link.engaged.keys().cloned().collect() }
     /// Retire a namespace (`Vm:<ns>` went): its replicas, notes and subscriptions are forgotten. The entities themselves are the caller's (`remove`).
