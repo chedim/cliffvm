@@ -88,3 +88,9 @@ Int or a Float (`exp('e')`, `exp(True)`, `exp([1])`) and on a result that is not
 (`exp(-104)` and below) is 0.0; a null gives a null. One step. Typed `Float`. Reserved. Tests: `cliffvm:tests/exp_1143.rs`. First use: the voice head's softmax
 (`membrane/packs/voice_presence.c1f`).
 
+## 10. 0.7.6: a read refused before its link came up is pending again once the link is up
+
+A read of another namespace's entity made while no link to that namespace is up is refused (`refused: <ns> is not connected`) so that nothing waits for ever. Until 0.7.5 that refusal stayed after the link came
+up for every entity the owner did not answer for (a node a restarted peer no longer has, a read made while the peer was still starting), while `Vm:<ns>.link` said `up`. Now, when the link is up, the seat's own
+refusal is dropped: the read is pending again (the owner may publish it) and its readers run (`Fields::unrefuse`, called from `Host::refuse_unlinked_reads`). The owner's own refusal (`Refused` with another text) is
+left alone. Tests: `cliffvm:tests/foreign_read_1143.rs`, `a_read_refused_before_the_link_came_up_is_pending_again_once_it_is_up_not_refused_for_ever`. Nothing for the docs of the membrane repository.

@@ -129,3 +129,14 @@ fn the_owners_names_list_a_property_whose_value_has_not_come_yet() {
     assert_eq!(h.get("Box:a", "names"), json!(["view", "n"]), "the owner names `view`: it is on its way, and reads pending");
     assert!(h.get("Box:a", "why").is_null(), "{}", h.get("Box:a", "why"));
 }
+
+#[test]
+fn a_read_refused_before_the_link_came_up_is_pending_again_once_it_is_up_not_refused_for_ever() {
+    // the seat read the entity while its owner was still starting (`refused: <ns> is not connected`); the link comes up and the owner has not answered for that entity (a peer that restarted has no such node):
+    // the read waits for its owner (pending), it does not keep saying the owner is not connected while `Vm.link` says up
+    let h = seat_with(false);
+    assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("not connected"), "no link: {}", h.get("Box:a", "why"));
+    h.set_linked("p7a1b2c3d", true);
+    h.pump();
+    assert!(!h.get("Box:a", "why").as_str().unwrap_or("").contains("not connected"), "the link is up: {}", h.get("Box:a", "why"));
+}
