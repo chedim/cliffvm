@@ -99,3 +99,33 @@ fn a_constructor_is_typed_as_its_class() {
     assert_eq!(infer_src("Voice(kind: 1 + 'a')", &[]).unwrap().1.len(), 1, "its arguments are typed for findings");
 }
 
+
+/// A class a pack declares with getters ONLY (no setter, no prop) is a class: a constructor of it makes the entity, whether the target's prefix is the class (`Queue:q`) or not (`Embed:queue = EmbedQueue(...)`,
+/// membrane's sentence-vector queue); a constructor that makes nothing is never silent.
+fn getters_only(target: &str) -> (Core, Fields) {
+    let pack = format!("PACK t 1\nEmbedQueue.kind getter: 'queue'\nEmbedQueue.shown getter: this.eid\nBox.go on-setter t:\n  ALWAYS:\n    {target} = EmbedQueue(name: 'p')\n");
+    run_with(&pack, json!({}), &[])
+}
+#[test]
+fn a_constructor_of_a_getters_only_class_makes_the_entity_with_the_class_prefix() {
+    let (c, f) = getters_only("EmbedQueue:q");
+    assert!(c.docs.contains_key("EmbedQueue:q"), "nothing made; refusals {:?}", f.refusals);
+    assert_eq!(p(&c, "EmbedQueue:q")["name"], json!("p"));
+}
+#[test]
+fn a_constructor_of_a_getters_only_class_makes_the_entity_under_another_prefix() {
+    let (c, f) = getters_only("Embed:queue");
+    assert!(c.docs.contains_key("Embed:queue"), "nothing made; refusals {:?}", f.refusals);
+    assert_eq!(c.docs["Embed:queue"].cls, "Embed", "the entity is the class its eid names; the constructor class is the stamp");
+    assert_eq!(p(&c, "Embed:queue")["parents"], json!(["cls:embed", "cls:embedqueue"]));
+    assert_eq!(p(&c, "Embed:queue")["name"], json!("p"));
+}
+
+/// A getter of the made entity that fails (here: a sql read with no store) is the GETTER's receipt (`the value is null`, on the entity); it is not a failure of the setter that made the entity, and the birth stays.
+#[test]
+fn a_getter_of_the_made_entity_that_fails_does_not_undo_the_birth() {
+    let pack = "PACK t 1\nQueue.rows getter: sql('SELECT 1')\nQueue.kind getter: 'queue'\nBox.go on-setter t:\n  ALWAYS:\n    Queue:q = Queue(name: 'p')\n";
+    let (c, f) = run_with(pack, json!({}), &[]);
+    assert!(c.docs.contains_key("Queue:q"), "the birth was undone; refusals {:?}", f.refusals);
+    assert_eq!(p(&c, "Queue:q")["name"], json!("p"));
+}

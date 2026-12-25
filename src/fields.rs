@@ -1969,7 +1969,7 @@ impl Fields {
     fn receipt(&mut self, core: &mut Core, eid: &str, writer: &str, reason: String, refused: J, seq: &mut i64, now: f64) {
         self.last = Some(Err(reason.clone()));
         self.refusals.push(json!({"eid": eid, "prop": "", "refused": refused, "writer": writer, "reason": reason}));
-        self.receipt_n += 1;
+        if !writer.starts_with("getter:") { self.receipt_n += 1; }   // a getter's failure (`the value is null`) is the getter's, not a refusal of the setter run that made its entity
         self.refused_by.insert(eid.to_string(), (writer.to_string(), reason.clone()));
         *seq += 1;
         let r = Write { eid: eid.into(), prop: "refused".into(), new: json!(reason), old: J::Null, writer: "field:setter-error".into(), chain: json!({}), seq: *seq };
