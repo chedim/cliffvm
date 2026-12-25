@@ -416,7 +416,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -1316,6 +1316,14 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let x = match &a[0] { V::Int(i) => *i as f64, V::Float(x) => *x, v => return Err(format!("log(x): x is a number, got a {}", kind_of(v))) };
             if !(x > 0.0) || !x.is_finite() { return Err(format!("log(x): x is a positive number, got {}", py_str(&a[0]))); }
             Ok(V::Float(x.ln() as f32 as f64))
+        }
+        // exp(x) (#1143, operator 2026-12-24): e to the x, the f64 exp rounded to f32 (as `log`); x a number; a result that is not a finite f32 is an Error (the engine takes no inf, no NaN), a very negative x is 0.0
+        "exp" => {
+            argn(1)?;
+            let x = match &a[0] { V::Int(i) => *i as f64, V::Float(x) => *x, v => return Err(format!("exp(x): x is a number, got a {}", kind_of(v))) };
+            let r = x.exp() as f32;
+            if !r.is_finite() { return Err(format!("exp(x): the result is too large for a number, x is {}", py_str(&a[0]))); }
+            Ok(V::Float(r as f64))
         }
         "abs" => { argn(1)?; match &a[0] { V::Int(i) => Ok(V::Int(i.abs())), V::Float(x) => Ok(V::Float(x.abs())), V::Bool(b) => Ok(V::Int(*b as i64)), v => Err(format!("abs(x) takes a number, got a {}", kind_word(v))) } }
         "min" => { if a.is_empty() { return Err("min(xs) takes a list (or several values): min([a, b]) or min(a, b)".into()); } extreme(&a, std::cmp::Ordering::Less) }

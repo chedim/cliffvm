@@ -80,3 +80,11 @@ Known, a peer fact not an engine one: a version 1 peer built on graphlink 0.1 ne
 ## 8. 0.7.4: the activity window, `Activity:main`
 
 A read-only entity `Activity:main` (class `Activity`, RESIDENT; the host births it only when a pack declares `RESIDENT Activity`, as the membrane pack `activity` does) tells which entity's getter was recomputed and which entity's setter fired, per (kind, entity, property), in its own 1 second window (`ACT_WINDOW_S`, the operator's choice; `Stats:eval` keeps its 10 s). Getters only: `rows` (the busiest keys, most runs first, at most 200), `other` (the runs and time of every key not in `rows`: the true totals), `total_calls`, `at`, `window_s`. A cache hit is not counted. It PAUSES when nothing reads it: counting and publishing stop 5 s (`ACT_HOLD_S`) after the last read of its data props (`rows`, `other`, totals); a read of its identity (`eid`, `cls`, `parents`) is not a consumer. The bounds (the table of 1024 keys, the 200 published rows, the 5 s) are proposals, not approved. Nothing else changes: a seat whose packs do not declare `RESIDENT Activity` runs as on 0.7.3. docs/cliffvm.md of the membrane repository: the section "Activity" says what the code does since this release (drop its "NEEDS THE CLIFFVM RELEASE AFTER 0.7.3" line).
+
+## 9. 0.7.5: `exp(x)`
+
+The natural exponential, next to `log(x)`: the f64 exp rounded to f32 (two devices whose math libraries differ in the last bits of an f64 agree). An Error with its reason on anything that is not an
+Int or a Float (`exp('e')`, `exp(True)`, `exp([1])`) and on a result that is not a finite f32 (`exp(89)` and above: "the result is too large"; the engine takes no inf and no NaN); a very negative x
+(`exp(-104)` and below) is 0.0; a null gives a null. One step. Typed `Float`. Reserved. Tests: `cliffvm:tests/exp_1143.rs`. First use: the voice head's softmax
+(`membrane/packs/voice_presence.c1f`).
+
