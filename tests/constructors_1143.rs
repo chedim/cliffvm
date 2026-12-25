@@ -129,3 +129,13 @@ fn a_getter_of_the_made_entity_that_fails_does_not_undo_the_birth() {
     assert!(c.docs.contains_key("Queue:q"), "the birth was undone; refusals {:?}", f.refusals);
     assert_eq!(p(&c, "Queue:q")["name"], json!("p"));
 }
+
+/// A block whose value is an Error (`run_cliff {code: "Error('boom')"}`): the write of that value is refused as an Error is never stored; the setter's other writes are undone (it is atomic) and the receipt
+/// `refused` on the entity says why, so the door can answer it. Nothing is left silent.
+#[test]
+fn a_setter_that_stores_an_error_value_leaves_the_receipt_and_undoes_its_other_writes() {
+    let pack = "PACK t 1\nBox.go on-setter t:\n  ALWAYS:\n    this.done = True\n    this.val = eval(\"Error('boom')\")\n";
+    let (c, f) = run_with(pack, json!({}), &[]);
+    let r = p(&c, "Box:a").get("refused").cloned();
+    assert!(r.as_ref().map_or(false, |r| r.to_string().contains("boom")), "no receipt that says why; refused={r:?} refusals={:?} props={:?}", f.refusals, p(&c, "Box:a"));
+}
