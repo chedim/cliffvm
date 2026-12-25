@@ -802,12 +802,14 @@ impl Host {
         let live: std::collections::HashSet<&String> = keys.iter().map(|(e, _)| e).collect();
         done.retain(|e| live.contains(e));
         let mut todo: Vec<(String, String)> = vec![];
+        let mut up: Vec<String> = vec![];
         for (eid, _) in &keys {
             let ns = eid.split_once("::").map_or("", |x| x.0);
-            if linked.contains(ns) { done.remove(eid); continue }
+            if linked.contains(ns) { if done.remove(eid) { up.push(eid.clone()); } continue }
             if done.insert(eid.clone()) { todo.push((eid.clone(), ns.to_string())); }
         }
         drop(done);
+        for eid in up { let now = self.now(); let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.unrefuse(core, &NullHost, &eid, now, &mut s); *seq = s; }
         let any = !todo.is_empty();
         for (eid, ns) in todo { let rev = self.fwd_next.fetch_add(1, Ordering::SeqCst) as f64; self.feed_val(&eid, crate::fields::LinkVal::Refused(format!("{ns} is not connected")), rev); }
         any

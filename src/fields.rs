@@ -2224,6 +2224,14 @@ impl Fields {
         self.mark(eid, prop);
         self.settle(core, host, now, seq);
     }
+    /// The link of `eid`'s namespace came up and the owner has not answered for it: a refusal the seat made itself (`<ns> is not connected`) is dropped, the read is pending again (the owner may publish it) and its readers run.
+    pub fn unrefuse(&mut self, core: &mut Core, host: &dyn Host, eid: &str, now: f64, seq: &mut i64) {
+        let ours = matches!(core.replicas.get(eid).map(|r| &r.state), Some(crate::link::ReplicaState::Refused(why)) if why.ends_with(" is not connected"));
+        if !ours { return; }
+        core.replicas.remove(eid);
+        for p in self.link.props_of(eid) { self.mark(eid, &p); }
+        self.settle(core, host, now, seq);
+    }
     pub fn apply_val(&mut self, core: &mut Core, host: &dyn Host, eid: &str, rev: f64, val: LinkVal, now: f64, seq: &mut i64) {
         use crate::link::{Replica, ReplicaState};
         let waking = self.link.props_of(eid);   // what is waiting on this entity (pending, absent, refused) wakes on any change of its state
