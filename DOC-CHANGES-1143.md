@@ -144,3 +144,12 @@ docs/cliffvm.md, the MAPPED paragraph: add that `near` is the exact scan of ever
 `vector_index_from`, `vector_index_m`, `vector_index_ef_build`, `vector_index_ef` (all four or none; no default: the numbers are proposals awaiting the operator).
 A class of at least `vector_index_from` vectors is then answered from an in-RAM HNSW graph (approximate: `tests/vecindex_1143.rs` prints the recall against the scan); smaller classes keep the exact scan.
 Nothing on disk changes. Add the four facts to the Boot facts table.
+
+## Cost visible by default: `Stats:eval` is already always on; the getter budget `Stats:over` (cliffvm `src/stats.rs`, `src/cli.rs`), #1143
+
+- `Stats:eval` (the top spenders by (kind, class, prop, pack): calls, self ms) is ALREADY a standing entity: on by default (`--fact eval_stats=false` turns it off), its cost measured at about 125 ns per evaluation
+  (`overhead_report`, `cliffvm:tests/eval_stats_1143.rs`); nothing to flip. docs/cliffvm.md "Eval accounting" keeps saying so.
+- NEW, owner-set, unset = off: the boot fact `eval_budget_ms` (a number of milliseconds). The window is the one the owner already sets, `eval_stats_window_s`. At the end of every window, each GETTER key whose total self time in
+  that window passed the budget is named on the entity `Stats:over` (class `Stats`, declared by the pack `stats` like `Stats:eval`, born by the host only when the budget is set; written by `host:stats`, heard, not journalled):
+  `rows` (`[{class, prop, pack, kind, calls, ms}]`, the keys over the budget, the most ms first; `[]` when none), `budget_ms`, `window_s`, `at`. A window with no key over writes `rows = []`, so the entity says the last window was clean.
+  Setters are counted in `Stats:eval` but have no budget (the budget is for getters, a setter's time is its reaction's work). Test: `cliffvm:tests/stats_over_1143.rs`.
