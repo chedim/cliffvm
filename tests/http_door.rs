@@ -135,6 +135,27 @@ fn the_door_verifies_the_token_and_a_pack_reads_who() {
 }
 
 #[test]
+fn a_verified_token_keeps_its_subject_as_a_label_and_the_rights_stay_the_admins() {
+    std::env::set_var("DOOR_TEST_SECRET", "0123456789abcdef0123456789abcdef");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let secret = b"0123456789abcdef0123456789abcdef";
+    let tok = |sub: &str| cliffvm::jwt::mint(secret, sub, "A Name", 600.0, now).unwrap();
+    let (mut c, mut f) = world();
+    put(&mut c, &mut f, "listen", json!({"id": "l1", "port": 0, "secret_env": "DOOR_TEST_SECRET"}));
+    pump(&mut c, &mut f, |c| c.docs["Http:door"].props.get("listen_result").is_some());
+    let port = c.docs["Http:door"].props["listen_result"]["port"].as_u64().unwrap();
+    let subs = ["claude-code", "admin", "seat:internal", "peer:kitchen"];
+    let rx: Vec<_> = subs.iter().enumerate().map(|(i, s)| ask(port, format!("GET /t{i} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {}\r\n\r\n", tok(s)))).collect();
+    let mut got: Vec<Option<String>> = vec![None; subs.len()];
+    pump(&mut c, &mut f, |_| { for (i, r) in rx.iter().enumerate() { if got[i].is_none() { got[i] = r.try_recv().ok(); } } got.iter().all(|g| g.is_some()) });
+    let claims = |i: usize| c.docs.values().find(|e| e.props.get("path") == Some(&json!(format!("/t{i}")))).map(|e| e.props["claims"].clone()).unwrap();
+    let one = claims(0);
+    assert_eq!(one["label"], json!("claude-code"), "the token's own subject reaches the request as a label");
+    assert_eq!((one["sub"].clone(), one["name"].clone()), (json!("admin"), json!("admin")), "rights unchanged: sub and name are still the admin");
+    for i in 1..subs.len() { assert!(claims(i).get("label").is_none(), "{} is no label", subs[i]); assert_eq!(claims(i)["sub"], json!("admin")); }
+}
+
+#[test]
 fn the_secret_may_be_a_file_the_launcher_names() {
     let dir = std::env::temp_dir().join(format!("door-secret-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
