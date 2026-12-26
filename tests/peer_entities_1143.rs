@@ -9,14 +9,14 @@ use cliffvm::peers::Peers;
 use serde_json::{json, Map, Value as J};
 
 fn name(tag: &str) -> String { format!("pe{}{}{}", std::process::id() % 10000, tag, common::unique().rsplit('-').next().unwrap()) }
-fn entry(n: &str, ring: u64) -> J { json!({"name": n, "ring_bytes": ring, "slots": 8, "key_cap": 128, "val_cap": 256, "spins": 1000, "depth": 8}) }
+fn entry(n: &str, ring: u64) -> J { json!({"name": n, "ring_bytes": ring, "v2": {"queue_bytes": 65536, "window": 8, "reassembly_bytes": 65536, "stall_s": 30.0}}) }
 fn props(entry: J) -> Map<String, J> { let mut m = Map::new(); m.insert("entry".into(), entry); m }
 fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() }
 fn seat(fact: J) -> (Host, Peers) {
     let mut o = Options::new(None); o.effects = false;
     (Host::open(o).unwrap(), Peers::from_fact("membrane", &fact, None, None, now()).unwrap())
 }
-fn cleanup(names: &[&str]) { for n in names { for part in ["ctl", "sc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{n}-{part}")); } } }
+fn cleanup(names: &[&str]) { for n in names { let _ = graphlink_shm::remove_region(&format!("/gl-{n}-ctl")); } }
 
 #[test]
 fn an_entity_with_an_entry_makes_the_peer_and_a_retired_entity_stops_it() {
@@ -55,12 +55,12 @@ fn an_entry_the_seat_cannot_make_is_refused_on_the_entity_and_makes_no_peer() {
     let n = name("c");
     let (h, mut peers) = seat(json!([]));
     let mut bad = entry(&n, 65536);
-    bad.as_object_mut().unwrap().remove("slots");
+    bad.as_object_mut().unwrap().remove("v2");
     h.born(&format!("Peer:{n}"), "Peer", props(bad), "t");
     peers.pump(&h);
     assert!(peers.names().is_empty());
     let why = h.get(&format!("Peer:{n}"), "refused");
-    assert!(why.as_str().unwrap_or("").contains("slots"), "the reason names what is missing: {why}");
+    assert!(why.as_str().unwrap_or("").contains("v2"), "the reason names what is missing: {why}");
     peers.pump(&h);
     assert!(peers.names().is_empty(), "a refused entry is not tried again every turn");
     // the entry is mended: the peer is made

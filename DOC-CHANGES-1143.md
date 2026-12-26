@@ -94,3 +94,11 @@ A read of another namespace's entity made while no link to that namespace is up 
 up for every entity the owner did not answer for (a node a restarted peer no longer has, a read made while the peer was still starting), while `Vm:<ns>.link` said `up`. Now, when the link is up, the seat's own
 refusal is dropped: the read is pending again (the owner may publish it) and its readers run (`Fields::unrefuse`, called from `Host::refuse_unlinked_reads`). The owner's own refusal (`Refused` with another text) is
 left alone. Tests: `cliffvm:tests/foreign_read_1143.rs`, `a_read_refused_before_the_link_came_up_is_pending_again_once_it_is_up_not_refused_for_ever`. Nothing for the docs of the membrane repository.
+
+## 11. 0.8.0: protocol v1 is gone; every peer link is protocol v2 (events), graphlink 0.4.0
+
+The seat's peer link speaks protocol v2 only. The cell tables (`/gl-<name>-sc`, `/gl-<name>-pc`), slot reclaiming, the spill of a big value, and the v1 `follow`/`publish` are removed with the peers' v1 fallbacks; the seat makes the control rings `/gl-<name>-ctl` and nothing else.
+Every `peers` entry and every `routes` entry says `v2: {queue_bytes, window, reassembly_bytes, stall_s}` (the owner's numbers: required, no defaults) in place of `slots`, `key_cap`, `val_cap`, `spins`, `depth`; an entry without `v2` is an error that names the peer.
+The bridge a route starts gets `--queue-bytes --window --stall-s --reassembly-bytes` and no table flags. A peer that speaks only 1 fails the hello and never shows as `up`. Tests: `cliffvm:tests/peers_v2_1143.rs`
+(`a_peer_that_speaks_only_version_1_is_refused`, `an_entry_without_v2_is_an_error_that_names_it`), `cliffvm:tests/peers_grants_1143.rs`; the v1 tests (reclaim, spill, scale) are gone.
+For the docs of the membrane repository: `docs/graph-link.md` section 18 loses the cell table, `slots`/`key_cap`/`val_cap`/`spins`/`depth` and the v1 fallback, and names the `v2` object of an entry.
