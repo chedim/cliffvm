@@ -3,6 +3,18 @@
 //!
 //! CPU only: brute force, a fixed summation order, so one device gives the same answer for the same inputs (stable, which early cutoff needs); another device may differ in the
 //! last bits (no promise), and ties break by eid.
+//!
+//! WHAT `near` DOES. The exact scan: every row of the class is scored (cosine, four lanes in a fixed order) and the `k` best are kept, ties by eid. Its cost grows
+//! with the class (about 4,900 rows of 1024 numbers cost one pass over 10 MB per call, and a recall calls it many times).
+//!
+//! THE INDEX (#1143, opt-in, `vecindex.rs`; the boot facts below are PROPOSALS, not approved, and have no default). Four boot facts together turn it on:
+//! `vector_index_from` (a class with at least that many vectors is indexed; below it `near` stays the exact scan, unchanged), `vector_index_m` (the graph degree),
+//! `vector_index_ef_build` and `vector_index_ef` (how wide the build and the query search). With none of them the engine does what it did before; with only some it
+//! refuses to start (no value is guessed). The index is a hierarchical navigable small-world graph (HNSW) over the class's rows, kept in RAM beside the matrix
+//! (the matrix, `c_vectors` and the journal are untouched: a restart rebuilds the graph from the rows as they load). A put inserts, a removal unlinks, so vectors that
+//! land one by one and entities that are retired need no rebuild. `near` over an indexed class is APPROXIMATE (it returns the exact best among the candidates the
+//! graph reaches, scores computed as the scan computes them; the measured recall is in `tests/vecindex_1143.rs`); it is as deterministic as the scan (a node's level
+//! is a hash of its eid, no random numbers). Once built the index stays until the class is empty.
 use std::collections::{BTreeMap, HashMap};
 
 /// The compact form of a `v` in flight (a write, a journal line): `{"$f16": "<base64 of the f16 bytes, little endian>"}`.

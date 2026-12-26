@@ -137,3 +137,10 @@ docs/cliffvm.md (where `File:` reads are told), docs/c1f-stdlib.md (the host fun
 - Each range is its own read (the key holds the path, `from` and `len`): two ranges of one file are two answers.
 - `bytes(text)`: the number of UTF-8 bytes of a text (`len` counts characters), the number a reader adds to its offset.
 - Tests: `cliffvm:tests/drivers_fs_proc.rs` (`a_range_of_a_file_is_read_by_byte_offset_and_length`, `a_negative_offset_counts_from_the_end`, `a_range_past_the_end_or_of_no_length_is_the_empty_text`, `a_character_cut_by_the_range_is_dropped_not_replaced`, `a_whole_file_read_is_unchanged_and_bytes_counts_utf8`).
+
+## 5. The vector index (cliffvm commit "vecstore: near over a graph index, opt-in")
+
+docs/cliffvm.md, the MAPPED paragraph: add that `near` is the exact scan of every row (cost linear in the class), unless the owner sets the four boot facts
+`vector_index_from`, `vector_index_m`, `vector_index_ef_build`, `vector_index_ef` (all four or none; no default: the numbers are proposals awaiting the operator).
+A class of at least `vector_index_from` vectors is then answered from an in-RAM HNSW graph (approximate: `tests/vecindex_1143.rs` prints the recall against the scan); smaller classes keep the exact scan.
+Nothing on disk changes. Add the four facts to the Boot facts table.
