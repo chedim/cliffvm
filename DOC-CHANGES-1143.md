@@ -153,3 +153,14 @@ Nothing on disk changes. Add the four facts to the Boot facts table.
   that window passed the budget is named on the entity `Stats:over` (class `Stats`, declared by the pack `stats` like `Stats:eval`, born by the host only when the budget is set; written by `host:stats`, heard, not journalled):
   `rows` (`[{class, prop, pack, kind, calls, ms}]`, the keys over the budget, the most ms first; `[]` when none), `budget_ms`, `window_s`, `at`. A window with no key over writes `rows = []`, so the entity says the last window was clean.
   Setters are counted in `Stats:eval` but have no budget (the budget is for getters, a setter's time is its reaction's work). Test: `cliffvm:tests/stats_over_1143.rs`.
+
+## `on-load`: a setter that also hears the first value of a getter after a load (cliffvm `src/syntax.rs`, `src/fields.rs` `emit_getter`), #1143
+
+What the engine does, measured (`cliffvm:tests/setter_on_load_1143.rs`): an `on-setter` on a getter fires when the getter's value CHANGES. An entity born while the engine runs (`Host::born`, a setter's constructor) already fires it for the
+first value when its WHEN holds. An entity LOADED from the store (a restart, a return from eviction) does not: the first value a getter gets after a load is not a change (the row held it), so no setter hears it. That is by design
+(a restore runs no setter: `cron-boot`, every `Boot.started` effect would otherwise run again) and it is why the embed queue's `embed-gone` never fired for a queue made from the store (`embed.c1f`, membrane 066fd836).
+The default is NOT changed (every restart would re-run every setter whose WHEN holds). The opt-in is the setter's own header:
+
+- `<Class>.<prop> on-load <name>:` is an `on-setter` that ALSO runs once for the first value its getter takes after the entity is loaded (restart or return from eviction) when its WHEN holds. After that it is a plain `on-setter`.
+  The other setters on the property stay quiet at a load. `on-load` belongs on a getter's property (a property that is stored, not computed, has no "first value after a load"; the setter then is an ordinary one).
+- docs/cliffvm.md (setters) and docs/c1f-stdlib.md (the header forms) add the line; `embed.c1f` can then declare `EmbedQueue.gone on-load embed-gone:` and drop the `FOR a IN ... gone` seed in `embed-seed`.

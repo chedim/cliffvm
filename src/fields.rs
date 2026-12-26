@@ -35,6 +35,8 @@ pub struct OnSet {
     pub on_write: bool,
     /// `on-append`: it runs for `+=` only and `this.<prop>` is what is added; the getter is computed again after it
     pub on_append: bool,
+    /// `on-load`: an `on-setter` that also runs for the first value its getter takes after the entity is loaded (a restart, a return from eviction), when its WHEN holds; the plain ones stay quiet there
+    pub on_load: bool,
     /// `Class.prop[name] on-write`: the name the handler calls the written key ("" for a setter of the whole property)
     pub key: String,
 }
@@ -1941,6 +1943,11 @@ impl Fields {
         let changed_while_away = self.sleep_old.get(&skey).map_or(false, |old| *old != new);
         if changed_while_away { self.sleep_old.remove(&skey); }
         if !changed_while_away && self.quiet_load.contains(eid) && core.docs.get(eid).map_or(false, |d| !d.props.contains_key(prop)) {
+            // an `on-load` setter on the property hears this first value (and only it: the writer says it is a load's)
+            if core.docs.get(eid).map_or(false, |d| self.setters.iter().any(|s| s.on_load && s.prop == prop && (d.cls == s.cls || d.props.get("parents").and_then(|p| p.as_array()).map_or(false, |a| a.iter().any(|x| x.as_str() == Some(&format!("cls:{}", s.cls))))))) {
+                self.emit_as(core, work, eid, prop, new, &format!("{writer}:load"), seq, now, false);
+                return;
+            }
             let mut tmp = VecDeque::new();
             self.emit_as(core, &mut tmp, eid, prop, new.clone(), &writer, seq, now, false);
             self.mark(eid, prop);
@@ -2472,7 +2479,7 @@ impl Fields {
                 }
             }
             let hits: Vec<usize> = (0..self.setters.len())
-                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && self.setters[i].on_append == addition && self.setters[i].key.is_empty() == key.is_none()).collect();
+                .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && (self.setters[i].on_load || !w.writer.ends_with(":load")) && self.setters[i].on_append == addition && self.setters[i].key.is_empty() == key.is_none()).collect();
             let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
