@@ -929,7 +929,7 @@ impl Host {
             };
             if let Some(m) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.retain(|k, _| !gone(k)); }   // a retired row is not written back
             let doomed: Vec<String> = { crate::span!("retire_scan"); let mut g = self.eng(); crate::gauge!("docs", g.0.docs.len());
-                g.0.unloaded.retain(|k, _| !gone(k));   // a stored child that was never loaded is deleted with the rest, and does not wait to load
+                g.0.unloaded.retain(|k, _| !gone(k)); g.0.evicted.retain(|k, _| !gone(k));   // a stored child that was never loaded is deleted with the rest, and does not wait to load
                 g.0.docs.keys().filter(|k| gone(k)).cloned().collect() };
             let mut g = self.eng(); let (core, f, seq) = &mut *g; f.remove_many(core, &NullHost, &doomed, ts, seq);
         }

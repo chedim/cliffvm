@@ -164,3 +164,14 @@ The default is NOT changed (every restart would re-run every setter whose WHEN h
 - `<Class>.<prop> on-load <name>:` is an `on-setter` that ALSO runs once for the first value its getter takes after the entity is loaded (restart or return from eviction) when its WHEN holds. After that it is a plain `on-setter`.
   The other setters on the property stay quiet at a load. `on-load` belongs on a getter's property (a property that is stored, not computed, has no "first value after a load"; the setter then is an ordinary one).
 - docs/cliffvm.md (setters) and docs/c1f-stdlib.md (the header forms) add the line; `embed.c1f` can then declare `EmbedQueue.gone on-load embed-gone:` and drop the `FOR a IN ... gone` seed in `embed-seed`.
+
+## `instances`, `ordered`, `by_value`, `count_by` over entities the engine EVICTED (cliffvm `src/vm.rs` `Core::evicted`, `native_call`), #1143
+
+docs/cliffvm.md (LAZY LOAD, the `instances` paragraph) says "for a LAZY class only the entities that are LOADED". That was also true of an entity the memory policy had taken out (Eager unload): the pack could not tell why a class listed fewer
+entities than the store holds (membrane `ChatView.msgs = ordered('Chat','at',True,200)` answered 0 rows while the messages were evicted). What the engine does now:
+- An entity the engine UNLOADS (`Core::unload`) is remembered with its class and `parents` in `Core::evicted` until it loads again (a reference, a write, a read of it) or is deleted. `instances('<Class>')` (and so `ordered`, `by_value`,
+  `count_by`, the `MVia::Class` reads) lists the loaded entities AND the evicted ones whose eid class, or a kind in the `parents` they had, is `<Class>`. A read of a property of an evicted one is the lazy load that exists already (the getter
+  is evaluated again once the row is back), so `ordered('Chat', 'at', True, 200)` ends with the right 200: it loads the rows of the class it must compare, which the policy may evict again (a cost, not a wrong answer).
+- NOT changed: a stored entity that was never loaded in this run (a lazy class nobody referenced) is still listed only once loaded: nothing is known of its kinds without reading its row (`Core::unloaded` holds the eid class only);
+  declare the class RESIDENT or ask the store (`sql(...)`) for it. The root `instances('Entity')` stays the LOADED entities (the policy picks its coldest from it).
+- Tests: `cliffvm:tests/evicted_instances_1143.rs`.

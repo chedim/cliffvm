@@ -270,6 +270,9 @@ pub struct Core {
     /// the stored entities that are NOT loaded (a lazy class): eid -> its class. Loaded on first reference: a write loads the row at once (`Fields::ensure`), a read that
     /// finds nothing notes the eid in `wanted` and the host loads it between rounds (`Host::fault_wanted`); `instances` lists only `docs`.
     pub unloaded: HashMap<String, String>,
+    /// the entities the engine UNLOADED (`unload`): eid -> (its class, its `parents`), until they load again or are deleted. `instances` lists them with the loaded ones (an eviction is not the pack's business);
+    /// a row never loaded in this run is not here (nothing is known of it but its class)
+    pub evicted: HashMap<String, (String, Option<J>)>,
     pub wanted: crate::fastmap::Locked<std::collections::BTreeSet<String>>,
     /// THE SETTER READ LOG (docs/waves.md, section 5c): while `rec_on` is set, every read a `View` makes (an attribute, the references, a class test, a `meta`, `instances`) is appended here: `Fields::step` opens
     /// it around a setter when recording is on, and the setter's read set is what it holds. Off, it costs one flag test.
@@ -730,7 +733,7 @@ impl Core {
             props: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), evicted: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
@@ -1060,8 +1063,9 @@ impl Core {
     /// `unloaded` with its class, so the next reference loads it from its stored row. No value changes and nothing is written (the host's store is written through, so
     /// the row is already what the entity was). -> whether it was loaded.
     pub fn unload(&mut self, eid: &str) -> bool {
-        let Some(cls) = self.docs.get(eid).map(|e| e.cls.clone()) else { return false };
+        let Some((cls, parents, scratch)) = self.docs.get(eid).map(|e| (e.cls.clone(), e.props.get("parents").cloned(), e.props.get("scratch") == Some(&serde_json::Value::Bool(true)))) else { return false };
         self.remove(eid);
+        if !scratch { self.evicted.insert(eid.to_string(), (cls.clone(), parents)); }
         self.seen.remove(eid);
         self.state.remove(eid);
         let lo = (eid.to_string(), String::new());
@@ -1418,6 +1422,8 @@ impl Core {
                 Some(v) => v,
                 None => {
                     let mut ids: Vec<String> = self.docs.iter().filter(|(_, e)| (c.eq_ignore_ascii_case("Entity") || e.cls == *c || e.in_classes(c)) && e.props.get("scratch") != Some(&serde_json::Value::Bool(true))).map(|(k, _)| k.clone()).collect();
+                    // what the memory policy took out is still in the class (the root `Entity` is the loaded ones: the policy picks its coldest from it)
+                    if !c.eq_ignore_ascii_case("Entity") { ids.extend(self.evicted.iter().filter(|(_, (ec, ep))| ec == c || classes_hit(ec, ep.as_ref(), c)).map(|(k, _)| k.clone())); }
                     ids.sort();
                     let v = std::sync::Arc::new(ids);
                     self.inst_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1704,6 +1710,7 @@ impl Core {
     /// Load one stored entity that is not loaded: its row into `docs`, noted in `arrived` for the field to register. -> whether it loaded.
     pub fn fault_one(&mut self, eid: &str) -> bool {
         if self.unloaded.remove(eid).is_none() { return false; }
+        self.evicted.remove(eid);
         let Some(r) = self.loader.as_ref().and_then(|l| l(eid)) else { return false };
         self.updated.insert(eid.to_string(), r.updated);
         match r.born_by { Some(b) => { self.born_by.insert(eid.to_string(), b); } None => { self.born_by.remove(eid); } }
