@@ -237,6 +237,8 @@ pub struct Host {
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
     refusals: Mutex<std::collections::BTreeMap<String, String>>,
     packs_dirty: AtomicBool,
+    /// how many times `entity_props` ran
+    props_reads: std::sync::atomic::AtomicU64,
     /// the store's write-ahead log file (None in memory): folded back and truncated by `tick` once it is over WAL_LIMIT_BYTES
     wal: Option<std::path::PathBuf>,
     /// how many transactions are open (a nested `txn` joins the outer one) and how many commits the store has had (see `store_commits`)
@@ -463,7 +465,7 @@ impl Host {
         for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
         let pack_dir = o.store.as_ref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("packs"));   // the model's packs, as files (mirrored on write, loaded at boot): docs/field-as-derivation.md
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), pending_since: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), pending_since: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), props_reads: Default::default(), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -948,7 +950,7 @@ impl Host {
         for (req, list) in reactions { self.inject_write(ts, &req, "reactions", list, "reactions", &stamp_writer("reactions")); }
         // SIGNAL: a getter that BECAME uncovered (lost its last reader) at this drain's pack changes — its current value is now unhandled
         { let mut g = self.eng(); let (core, f, _) = &mut *g; f.flush_uncovered_signals(core); }
-        if self.packs_dirty.swap(false, Ordering::SeqCst) { self.refresh_packs(); self.load_new_residents(); return true; }
+        if self.packs_dirty.swap(false, Ordering::SeqCst) { self.eng().0.log.note(""); self.refresh_packs(); self.load_new_residents(); return true; }
         any
     }
 
@@ -1427,6 +1429,7 @@ impl Host {
             let mut g = self.eng();
             let (core, f, _) = &mut *g;
             core.engine_values.entry(eid.to_string()).or_default().insert(prop.to_string(), new.clone());
+            core.log.note(eid);
             f.register_engine_prop(prop);
             return;
         }
@@ -1529,6 +1532,7 @@ impl Host {
     }
     /// The props of one entity (a lazy one is loaded first), or None when there is no such entity: what the seat's peer driver publishes for a subscribed node.
     pub fn entity_props(&self, eid: &str) -> Option<Map<String, J>> {
+        self.props_reads.fetch_add(1, Ordering::Relaxed);
         if eid.len() == crate::stats::ACTIVITY.len() && eid == crate::stats::ACTIVITY { crate::stats::ACT_READ.store(true, Ordering::Relaxed); }
         if self.eng().0.unloaded.contains_key(eid) { self.ensure_loaded(eid, self.now()); self.settle_loaded(); }
         let g = self.eng();
@@ -1546,6 +1550,19 @@ impl Host {
         e.0.docs.get(eid).map(|d| d.cls.as_str()).or_else(|| e.0.unloaded.get(eid).map(String::as_str)).map_or(false, |c| e.1.is_exported_class(c))
     }
     /// Every exported entity, loaded or stored, in order.
+    /// A link begins to read the change log (changelog.rs): its reader id.
+    pub fn log_open(&self) -> u64 { self.eng().0.log.open() }
+    /// What changed since this reader last read, each entity once (the empty id: the exported set may have changed).
+    pub fn log_read(&self, reader: u64) -> Vec<String> { self.eng().0.log.read(reader) }
+    pub fn log_close(&self, reader: u64) { self.eng().0.log.close(reader) }
+    /// The entity's revision on the wire.
+    pub fn log_rev(&self, eid: &str) -> f64 { self.eng().0.log.rev(eid) }
+    /// (entries held, readers open): what the tests count.
+    pub fn log_len(&self) -> (usize, usize) { let g = self.eng(); (g.0.log.len(), g.0.log.readers()) }
+    /// How many times `entity_props` was called (a count of work, for the tests).
+    pub fn props_reads(&self) -> u64 { self.props_reads.load(Ordering::Relaxed) }
+    /// Whether the entity is stored and not loaded (it was evicted, or never referenced): its row is unchanged.
+    pub fn is_unloaded(&self, eid: &str) -> bool { let e = self.eng(); !e.0.docs.contains_key(eid) && e.0.unloaded.contains_key(eid) }
     pub fn exported_ids(&self) -> Vec<String> {
         let e = self.eng();
         let mut v: Vec<String> = e.0.docs.iter().map(|(k, d)| (k, d.cls.as_str())).chain(e.0.unloaded.iter().map(|(k, c)| (k, c.as_str()))).filter(|(_, c)| e.1.is_exported_class(c)).map(|(k, _)| k.clone()).collect();
@@ -1584,6 +1601,7 @@ impl Host {
         let mut g = self.eng();
         let (core, f, _) = &mut *g;
         core.engine_values.entry(eid.to_string()).or_default().insert(prop.to_string(), value);
+        core.log.note(eid);
         f.register_engine_prop(prop);
     }
     /// Whether the DERIVATION MODE is on (docs/field-as-derivation.md, the full rewrite).
@@ -1592,6 +1610,7 @@ impl Host {
     pub fn unprovide(&self, eid: &str, prop: &str) {
         let mut g = self.eng();
         if let Some(m) = g.0.engine_values.get_mut(eid) { m.remove(prop); if m.is_empty() { g.0.engine_values.remove(eid); } }
+        g.0.log.note(eid);
     }
     pub fn waiter(&self) -> Option<crate::store::Waiter> { self.waiter.clone() }
 }

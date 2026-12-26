@@ -293,6 +293,8 @@ pub struct Core {
     /// THE AUTHORED CHANGE FEED (#1143): the writes the seat DECIDED on - outside (person/host/driver/link) and a setter's - since the run began, as `{seq, eid, prop, new, by}`.
     /// RAM only (a ring, 4096), never journalled; a getter's recompute and a VIRTUAL entity are NOT changes. `changes(since)` reads it (the mind's window).
     pub changes: std::collections::VecDeque<serde_json::Value>,
+    /// THE CHANGE LOG the peer links read (changelog.rs): every entity whose properties changed, by id
+    pub log: crate::changelog::ChangeLog,
     pub loader: Option<Loader>,
     /// stored entities a read loaded in the middle of an evaluation (`fault_now`): in `docs` already, still to be registered with the field (`Fields::complete_arrivals`)
     pub arrived: Vec<String>,
@@ -728,7 +730,7 @@ impl Core {
             props: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
@@ -784,6 +786,7 @@ impl Core {
         let touched = std::sync::atomic::AtomicU64::new(self.bump());
         if let Some(o) = self.docs.get(&eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
         self.inst_touch(&cls, props.get("parents"));
+        self.log.note(&eid);
         self.docs.insert(eid, Ent { cls, props, pos, touched });
     }
 
@@ -799,6 +802,7 @@ impl Core {
         if let Some(o) = self.docs.get(&eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
         self.inst_touch(&cls, props.as_ref().and_then(|p| p.get("parents")).or_else(|| self.docs.get(&eid).and_then(|o| o.props.get("parents"))));
         self.bump_version();
+        self.log.note(&eid);
         match (self.docs.get_mut(&eid), props) {
             (Some(e), None) => { e.cls = cls; if !keep_pos { e.pos = pos; } }   // positions only (an `around` sweep)
             (Some(e), Some(props)) if keep_pos => { e.cls = cls; e.props = props; }
@@ -849,6 +853,7 @@ impl Core {
         self.born_by.remove(eid);
         if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
         self.bump_version();
+        self.log.note(eid);
         if let Some(e) = self.docs.remove(eid) {
             self.reindex_entity(eid, Some(&e.props), None);
             for k in e.props.keys() { self.set_refs(eid, k, None); }
@@ -1114,6 +1119,8 @@ impl Core {
             }
             self.bump_version();
             let e = self.docs.get_mut(&w.eid).unwrap();
+            // a write that sets what the entity already holds changes nothing: it is not logged (the peers are not told)
+            if w.prop != "position" && !e.props.get(&w.prop).map_or(newv.is_null(), |o| o == newv) { self.log.note(&w.eid); }
             if w.prop == "position" {
                 e.pos = match newv { J::Array(a) => Some(a.iter().map(f).collect()), _ => None };
             } else if newv.is_null() {
@@ -1134,10 +1141,11 @@ impl Core {
     }
 
     /// Drop an entity's mirror only (the learner's candidates): the class answers are made again.
-    pub fn drop_doc(&mut self, eid: &str) { self.bump_version(); if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); } self.docs.remove(eid); }
+    pub fn drop_doc(&mut self, eid: &str) { self.bump_version(); self.log.note(eid); if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); } self.docs.remove(eid); }
 
     pub fn set_cls(&mut self, eid: &str, cls: String) {
         self.bump_version();
+        self.log.note(eid);
         if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); self.inst_touch(&cls, o.props.get("parents")); }
         if let Some(e) = self.docs.get_mut(eid) { e.cls = cls; }
     }
@@ -1675,7 +1683,9 @@ impl Core {
         self.updated.insert(eid.to_string(), r.updated);
         match r.born_by { Some(b) => { self.born_by.insert(eid.to_string(), b); } None => { self.born_by.remove(eid); } }
         let now = self.last_now;
+        self.log.mute(true);   // the row is what the entity was when it was unloaded: no change for the links
         self.load(eid.to_string(), r.cls, r.props, None, now);
+        self.log.mute(false);
         self.arrived.push(eid.to_string());
         true
     }

@@ -23,6 +23,7 @@ pub mod peers;
 pub mod pagelink;
 pub mod translate;
 pub mod vm;
+pub mod changelog;
 pub mod fastmap;
 pub mod pool;
 pub mod plan;
