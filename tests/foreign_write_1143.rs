@@ -90,6 +90,23 @@ fn a_constructor_and_a_death_aimed_at_another_namespace_are_kept_for_its_owner()
     assert_eq!((death.1.as_str(), &death.2), ("", &J::Null), "a death is `prop: \"\"` with null");
 }
 
+const BORN_FROM_VALUES: &str = "PACK b 1\nNote.kind getter: 'note'\nBox.go on-setter b:\n  ALWAYS:\n    ('p7a1b2c3d::Note:x') = make('Note', {'text': 'hi', 'n': 2})\n";
+
+#[test]
+fn a_birth_from_values_goes_to_the_owner_as_one_write_with_every_property() {
+    let mut o = Options::new(None); o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("b", BORN_FROM_VALUES).unwrap();
+    h.set_linked("p7a1b2c3d", true);
+    h.born("Box:a", "Box", props(json!({"n": 1})), "person");
+    h.write("Box:a", "go", json!(1), "person");
+    h.pump();
+    assert!(!h.snapshot().contains_key("p7a1b2c3d::Note:x"));
+    let out = h.take_forwarded(&|ns| ns == "p7a1b2c3d");
+    assert_eq!(out.len(), 1, "ONE birth: {out:?}");
+    assert_eq!((out[0].0.as_str(), out[0].1.as_str(), &out[0].2["cls"], &out[0].2["props"]["text"], &out[0].2["props"]["n"]), ("p7a1b2c3d::Note:x", "", &json!("Note"), &json!("hi"), &json!(2)));
+}
+
 #[test]
 fn a_constructor_aimed_at_a_namespace_with_no_link_is_refused_on_the_writer() {
     let mut o = Options::new(None); o.effects = false;

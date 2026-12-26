@@ -139,3 +139,65 @@ fn a_setter_that_stores_an_error_value_leaves_the_receipt_and_undoes_its_other_w
     let r = p(&c, "Box:a").get("refused").cloned();
     assert!(r.as_ref().map_or(false, |r| r.to_string().contains("boom")), "no receipt that says why; refused={r:?} refusals={:?} props={:?}", f.refusals, p(&c, "Box:a"));
 }
+
+// ---- a constructor from VALUES: `<target> = make(cls, props)` (#1143): the class a text, the props a dict; the same path as `Class(name: value)` ------------------------------------------------------
+fn why(f: &Fields) -> Vec<String> { f.refusals.iter().map(|r| r["reason"].as_str().unwrap().to_string()).collect() }
+
+#[test]
+fn a_seat_class_is_born_from_a_text_and_a_dict() {
+    let (c, f) = run("    Thing:t1 = make('Thing', {'kind': 'in', 'n': this.n + 1, 'gone': None})\n", json!({"n": 4}));
+    assert_eq!(c.docs["Thing:t1"].cls, "Thing");
+    assert_eq!((p(&c, "Thing:t1")["kind"].clone(), p(&c, "Thing:t1")["n"].clone()), (json!("in"), json!(5)));
+    assert!(p(&c, "Thing:t1").get("gone").map_or(true, |g| g.is_null()), "a null value is not stored, as in the static form");
+    assert_eq!(born(&f), ["Thing:t1"], "born once, though the setter ran twice");
+}
+
+#[test]
+fn the_class_and_the_dict_can_be_values_read_at_run_time() {
+    let (c, _) = run("    Thing:t1 = make(this.cls, this.props)\n", json!({"cls": "Thing", "props": {"kind": "dyn", "n": 2}}));
+    assert_eq!((p(&c, "Thing:t1")["kind"].clone(), p(&c, "Thing:t1")["n"].clone()), (json!("dyn"), json!(2)));
+}
+
+#[test]
+fn a_class_no_pack_owns_is_refused_from_a_dict_as_from_names() {
+    let (c, f) = run("    Thing:t1 = make('Nope', {'kind': 'in'})\n", json!({}));
+    assert!(!c.docs.contains_key("Thing:t1"));
+    assert!(why(&f).iter().any(|w| w.starts_with("error:") && w.contains("Nope")), "{:?}", why(&f));
+}
+
+#[test]
+fn props_that_are_not_a_dict_and_a_class_that_is_not_a_text_are_refused_with_a_reason() {
+    for (body, word) in [("make('Thing', [1, 2])", "dict"), ("make('Thing', 'x')", "dict"), ("make(3, {'a': 1})", "text")] {
+        let (c, f) = run(&format!("    Thing:t1 = {body}\n"), json!({}));
+        assert!(!c.docs.contains_key("Thing:t1"), "{body}: nothing is made");
+        assert!(why(&f).iter().any(|w| w.contains(word)), "{body}: {:?}", why(&f));
+    }
+}
+
+#[test]
+fn make_is_not_an_expression_anywhere_else() {
+    let (c, f) = run("    Box:a.out = make('Thing', {'kind': 'in'})\n", json!({}));
+    assert!(!c.docs.contains_key("Thing:t1"));
+    assert!(why(&f).iter().any(|w| w.contains("make")), "{:?}", why(&f));
+}
+
+#[test]
+fn the_static_form_still_works_beside_make() {
+    let (c, _) = run("    Thing:t1 = Thing(kind: 'in')\n    Thing:t2 = make('Thing', {'kind': 'out'})\n", json!({}));
+    assert_eq!((p(&c, "Thing:t1")["kind"].clone(), p(&c, "Thing:t2")["kind"].clone()), (json!("in"), json!("out")));
+}
+
+#[test]
+fn print_and_parse_round_trip_make() {
+    let src = "PACK t 1\nThing.shown getter: this.eid\nBox.go on-setter t:\n  ALWAYS:\n    Thing:t1 = make('Thing', {'kind': 'in'})\n";
+    let a = parse(src).unwrap();
+    assert_eq!(a, parse(&print(&a)).unwrap());
+    assert!(print(&a).contains("Thing:t1 = make('Thing', {'kind': 'in'})"), "{}", print(&a));
+}
+
+#[test]
+fn make_with_one_argument_is_a_pack_error_that_names_the_form() {
+    let mut f = Fields::goalgraph();
+    let e = f.set_pack("t", &format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    Thing:t1 = make('Thing')\n")).unwrap_err();
+    assert!(e.contains("make(cls, props)"), "{e}");
+}

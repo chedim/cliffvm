@@ -853,18 +853,22 @@ fn trailing(t: &Tok) -> String {
     }
 }
 
-/// A constructor's class and named arguments when `src` is exactly `Class(name: value, ...)`; the reason when it is not.
-pub fn parse_ctor(src: &str) -> Result<(String, Vec<(String, Node)>), String> {
+/// The constructor `src` is exactly: `Class(name: value, ...)` (a `Node::Ctor`) or `make(cls, props)` (a `Node::Call` named `make`: the class a text and the props a dict, both values read at run time); the reason when it is neither.
+pub fn parse_ctor(src: &str) -> Result<Node, String> {
     let toks = lex(src, false)?;
     let mut p = P { t: toks, i: 0, depth: 0, block: false, in_match: false };
-    let mut n = p.expr()?;
+    let n = p.expr()?;
     if *p.peek() != Tok::End { return Err(trailing(p.peek())); }
-    match &mut n {
-        Node::Ctor(c, a) => Ok((std::mem::take(c), std::mem::take(a))),
+    match &n {
+        Node::Ctor(..) => Ok(n),
+        Node::Call(f, a) if f == MAKE => if a.len() == 2 { Ok(n) } else { Err(format!("`{MAKE}` takes the class and the props: `{MAKE}(cls, props)` (a text and a dict), got {} argument(s)", a.len())) },
         Node::Call(f, _) => Err(format!("`{}(...)` takes named arguments to make an entity: `{}(name: value, ...)`", f, f)),
-        _ => Err("an entity on the left of `=` takes a constructor: `Class(name: value, ...)`".into()),
+        _ => Err("an entity on the left of `=` takes a constructor: `Class(name: value, ...)` or `make(cls, props)`".into()),
     }
 }
+
+/// The constructor from values: `<entity> = make(cls, props)`, the same constructor as `Class(name: value, ...)` with the class and the properties given as values.
+pub const MAKE: &str = "make";
 
 /// A plain expression (a setter's value or condition, a vector read): no blocks.
 pub fn parse(src: &str) -> Result<Node, Err> { parse_with(src, false) }

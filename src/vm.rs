@@ -1629,16 +1629,32 @@ impl Core {
         }
     }
 
-    /// A constructor `Class(name: value, ...)`: its class and its arguments' values (a null argument is `null`).
+    /// A constructor `Class(name: value, ...)` or `make(cls, props)`: its class and its arguments' values (a null argument is `null`).
     pub fn eval_ctor(&mut self, src: &str, vars: &[(&str, &str)], extra: &[(&str, J)]) -> Result<(String, Vec<(String, J)>), String> {
         let env = Self::env_of(vars, extra);
-        let (cls, args) = expr::parse_ctor(src)?;
+        let value = |what: &str, node: &Node| -> Result<V, String> {
+            let v = expr::eval(node, &env, &View { core: self }).map_err(|e| format!("{}: {}", what, e))?;
+            if let V::Error(r) = &v { return Err(format!("refused: {} is an Error ({}); an Error is never stored", what, r)); }
+            Ok(v)
+        };
+        let node = expr::parse_ctor(src)?;
+        let (cls, named): (String, Vec<(String, V)>) = match &node {
+            Node::Ctor(cls, args) => {
+                let mut out = vec![];
+                for (name, node) in args { out.push((name.clone(), value(&format!("{}({}: ...)", cls, name), node)?)); }
+                (cls.clone(), out)
+            }
+            Node::Call(_, a) => {
+                let cls = match value("make(cls, ...)", &a[0])? { V::Str(c) if !c.is_empty() => c, v => return Err(format!("make(cls, props): the class is a text (a class name), got {}", describe(&v))) };
+                match value(&format!("make({}, props)", cls), &a[1])? {
+                    V::Dict(d) => (cls, d),
+                    v => return Err(format!("make({}, props): the props are a dict, got {}", cls, describe(&v))),
+                }
+            }
+            _ => unreachable!("parse_ctor gives a constructor or a make"),
+        };
         let mut out = vec![];
-        for (name, node) in &args {
-            let v = expr::eval(node, &env, &View { core: self }).map_err(|e| format!("{}({}: ...): {}", cls, name, e))?;
-            if let V::Error(r) = &v { return Err(format!("refused: {}({}: ...) is an Error ({}); an Error is never stored", cls, name, r)); }
-            out.push((name.clone(), expr::to_json(&v).map_err(|e| format!("{}({}: ...): {}", cls, name, e))?));
-        }
+        for (name, v) in named { out.push((name.clone(), expr::to_json(&v).map_err(|e| format!("{}({}: ...): {}", cls, name, e))?)); }
         Ok((cls, out))
     }
 
@@ -2097,4 +2113,9 @@ impl Core {
 pub fn class_of_eid(eid: &str) -> String {
     let tail = eid.rsplit_once("::").map_or(eid, |(_, r)| r);
     tail.split(':').next().unwrap_or("").to_string()
+}
+
+/// What a value is, for a refusal that names it.
+fn describe(v: &V) -> &'static str {
+    match v { V::None | V::Nil(_) => "null", V::Error(_) => "an error", V::Bool(_) => "a bool", V::Int(_) | V::Float(_) => "a number", V::Str(_) => "a text", V::List(_) => "a list", V::Dict(_) => "a dict", V::Ent(_) => "an entity" }
 }

@@ -286,7 +286,7 @@ fn statement(s: &str, at: usize) -> Result<W, String> {
                 Ok(_) => return Ok((lhs.into(), CTOR.into(), rhs.into())),
                 // not a constructor: a value, which must be a plain None at run time (a death); a call with unnamed arguments is still the constructor's error
                 Err(e) => match crate::expr::parse(rhs) {
-                    Ok(n) if !matches!(&n, crate::expr::Node::Call(f, _) if f.chars().next().map_or(false, |c| c.is_uppercase())) => return Ok((lhs.into(), KILL.into(), rhs.into())),
+                    Ok(n) if !matches!(&n, crate::expr::Node::Call(f, _) if f == crate::expr::MAKE || f.chars().next().map_or(false, |c| c.is_uppercase())) => return Ok((lhs.into(), KILL.into(), rhs.into())),
                     _ => return Err(format!("line {}: `{}`: {}", at, lhs, e)),
                 },
             }
