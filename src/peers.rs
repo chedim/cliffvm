@@ -2,12 +2,11 @@
 //! seat makes the control rings, runs a `graphlink_core::Link` over them, and shows the peer as `Vm:<its namespace>` (a `link` of `up` or `gone`). It is driven from the loop's per-turn callback
 //! on the engine's thread (`Peers::pump`): it never waits, starts no thread, and every decision is the engine's.
 //!
-//! Two ways to share the graph with a peer, told apart by the owner's declaration and by what the hello settles on: - **Version 1, cells** (a peer with no `v2` in its entry): the seat also makes its cell table `/gl-<name>-sc` and reads the peer's `/gl-<name>-pc`; one cell per `(entity, prop)`, a fixed number of slots
-//!   (graphlink docs/shared-memory.md). The table exists from the declaration, because such a peer attaches it before it has read the seat's hello.
-//! - **Version 2, events** (an entry with `v2`: graphlink docs/events-v2.md): the seat offers 2 in its hello; when the link settles on 2 no cell region is made and there is NO subscription. The seat is the
-//!   OWNER of what its packs `EXPORT` (the peer is given all of it when it joins, then every change: a dirty set, one `val` per changed entity, a round closed by `end`, a bounded queue, the ack window, the
-//!   stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what the peer exports (its `val`s are kept in a replica; the engine is given, with `feed_val`, what it reads of it). A peer
-//!   declared `v2` that speaks only 1 gets its cell table when the hello settles on 1, if the entry names the table's numbers; otherwise it is refused (`refused: version`).
+//! The graph is shared with a peer as EVENTS (graphlink docs/events-v2.md; protocol v1 and its cell tables are gone): the seat offers 2 in its hello, and there is no subscription and no cell region. The seat is
+//! the OWNER of what its packs `EXPORT` (the peer is given all of it when it joins, then every change: a dirty set, one `val` per changed entity, a round closed by `end`, a bounded queue, the ack window, the
+//! stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what the peer exports (its `val`s are kept in a replica; the engine is given, with `feed_val`, what it reads of it). A peer
+//! that speaks only 1 fails the hello; an entry without `v2` is an error.
+//!
 //! - **Routes (the host resolver)**: the fact `routes` says where a namespace no peer owns is reached — a router. The first time the engine reads a node of such a namespace, the seat makes a peer for it
 //!   and starts `graphlink-bridge connect <router> --seek <namespace> --seek-ttl <n>` (built from the route's own numbers): the router fronts the namespace and forwards to its owner, directly or through
 //!   another router. The owner, and the graph, never see a router. Every number in a route is the owner's; there are no defaults.
@@ -17,34 +16,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use graphlink_core::coalesce::{Owner, OwnerLimits, State};
-use graphlink_core::frame::{Op, Target, V2, VERSION};
+use graphlink_core::frame::{Op, Target, V2};
 use graphlink_core::link::{Event, Link, Me};
 use graphlink_core::replica::{Change, ReaderLimits, Replica, Seen};
 use graphlink_core::transport::Transport;
-use graphlink_shm::{cells::{CellState, Cells, CellsReader, Reclaim}, Shm};
+use graphlink_shm::Shm;
 use serde_json::{json, Map, Value as J};
 
-/// The subscriptions of a version 1 peer, by what they name.
-struct SubIndex<'a> { ids: HashMap<&'a str, Vec<&'a Option<Vec<String>>>>, prefixes: Vec<(&'a str, &'a Option<Vec<String>>)> }
-impl<'a> SubIndex<'a> {
-    fn new(subs: &'a [(Target, Option<Vec<String>>)]) -> SubIndex<'a> {
-        let mut ids: HashMap<&str, Vec<&Option<Vec<String>>>> = HashMap::new();
-        let mut prefixes: Vec<(&str, &Option<Vec<String>>)> = vec![];
-        for (t, p) in subs { match t { Target::Id(e) => ids.entry(e.as_str()).or_default().push(p), Target::Prefix(pf) => prefixes.push((pf.as_str(), p)) } }
-        SubIndex { ids, prefixes }
-    }
-    /// Whether some subscription covers the node.
-    fn covers(&self, eid: &str) -> bool { self.ids.contains_key(eid) || self.prefixes.iter().any(|(p, _)| eid.starts_with(p)) }
-    /// The props the peer named for a node, over every subscription that covers it: `None` when one of them names none (all of them).
-    fn wanted(&self, eid: &str) -> Option<Vec<String>> {
-        let named = self.ids.get(eid).into_iter().flatten().copied().chain(self.prefixes.iter().filter(|(p, _)| eid.starts_with(p)).map(|(_, n)| *n));
-        let mut out: Vec<String> = vec![];
-        for n in named { match n { None => return None, Some(v) => out.extend(v.iter().cloned()) } }
-        Some(out)
-    }
-}
-
-fn clip_text(s: &str, n: usize) -> String { if s.len() <= n { return s.to_string(); } let mut e = n; while !s.is_char_boundary(e) { e -= 1; } s[..e].to_string() }
 
 use crate::fields::LinkVal;
 use crate::host::Host;
@@ -60,13 +38,8 @@ struct Peer {
     seat_ns: String,
     /// the process the owner declared for this peer, and the numbers for starting it again
     sup: Option<Supervisor>,
-    /// the seat's own cell table for this peer (the peer maps it read-only): one cell per `(eid, prop)` the peer subscribed to, and one per entity (`eid` and an empty prop). A version 1 link's: made when the
-    /// peer is declared, or, for a peer declared with `v2`, when its hello settles on 1; a v2 link has none
-    cells: Option<Cells>,
-    /// the numbers of the cell table (the owner's); `None` for a peer declared with `v2` and no table: it can only be spoken to in version 2
-    table: Option<Table>,
-    /// the owner's numbers for a version 2 link (`v2` in the fact); with them the seat offers 2 in its hello and makes no cell region unless the peer speaks only 1
-    v2: Option<V2Decl>,
+    /// the owner's numbers for the link (`v2` in the fact)
+    v2: V2Decl,
     /// the version 2 link of the peer now connected (events: the seat is the owner of what the peer subscribed to and the replica of what it follows)
     run2: Option<V2Run>,
     /// the seat's clock for the link's rules, in seconds
@@ -75,22 +48,10 @@ struct Peer {
     sent_now: u64,
     /// what the peer asked for: a node or a prefix, and the props it named (all when none)
     subs: Vec<(Target, Option<Vec<String>>)>,
-    /// what is in the cells now: key -> (revision, value, state); a cell is rewritten only when its value or state changes
-    published: HashMap<String, (f64, J, CellState)>,
-    /// cells that did not fit (the table was full): kept, and written again once slots are freed (key -> value, state)
-    pending: HashMap<String, (J, CellState)>,
-    /// the two halves of reclaiming slots (graphlink docs/shared-memory.md, 4b): what this end has acknowledged of the peer's removals
-    reclaim: Reclaim,
-    /// the peer's own cell table (it makes `/gl-<name>-pc`; mapped read-only once it exists), and the owner's numbers for reading it
-    reader: Option<CellsReader>,
     /// what the seat has asked this peer for: node -> the props named in the `sub` sent
     asked: HashMap<String, Vec<String>>,
-    /// the revision of each peer cell already given to the engine (key -> revision)
-    seen: HashMap<String, f64>,
     /// the nodes the engine was told are gone or refused (so it is told once)
     told_down: HashSet<String>,
-    /// cells that could not be read (reported once each)
-    reported: HashSet<String>,
     link: Link,
     /// the peer's namespace, from its hello
     ns: Option<String>,
@@ -98,8 +59,6 @@ struct Peer {
     /// with a door secret: the namespace the owner declared for this peer (its token says it), and the secret every hello is checked against
     declared: Option<String>,
     secret: Option<Vec<u8>>,
-    /// what the owner declared for this peer (`grants` in the fact, validated), minted into its token
-    declared_grants: Option<Vec<String>>,
     /// the `grants` claim of the verified hello (entity-id prefixes, `*` for all); empty without a door secret or a claim. The seat only carries it to the policy.
     grants: Vec<String>,
     /// a hello that failed its check: the link is closed and nothing the peer sends is taken
@@ -114,10 +73,6 @@ struct Peer {
     sig_sent: u64,
     sig_acked: u64,
 }
-
-/// The numbers of a version 1 peer's cell tables: all the owner's. `spins` and `depth` say how the seat reads the peer's table.
-#[derive(Clone, Copy)]
-struct Table { slots: u64, key_cap: u32, val_cap: u32, spins: u64, depth: usize }
 
 /// The owner's numbers for a version 2 link (graphlink docs/events-v2.md, section 3 and 8): no defaults.
 #[derive(Clone, Copy)]
@@ -240,11 +195,7 @@ struct Route {
     bridge: String,
     ttl: u32,
     ring: usize,
-    slots: u64,
-    key_cap: u64,
-    val_cap: u64,
-    spins: u64,
-    depth: usize,
+    v2: V2Decl,
     wait: f64,
     max: u64,
     reset: f64,
@@ -256,20 +207,20 @@ fn field(o: &Map<String, J>, name: &str, k: &str) -> Result<u64, String> {
 }
 
 /// `v2` of a peer: `{queue_bytes, window, reassembly_bytes, stall_s}`, every one the owner's number above zero (graphlink docs/events-v2.md, section 8).
-fn v2_decl(o: &Map<String, J>, name: &str) -> Result<Option<V2Decl>, String> {
-    let Some(v) = o.get("v2") else { return Ok(None) };
+fn v2_decl(o: &Map<String, J>, name: &str) -> Result<V2Decl, String> {
+    let Some(v) = o.get("v2") else { return Err(format!("peers: `v2` of {name:?} is required: {{queue_bytes, window, reassembly_bytes, stall_s}} (the owner's numbers: there is no default, and no other protocol)")) };
     let v = v.as_object().ok_or_else(|| format!("peers: `v2` of {name:?} must be {{queue_bytes, window, reassembly_bytes, stall_s}} (the owner's numbers for a version 2 link)"))?;
     let whole = |k: &str| v.get(k).and_then(J::as_u64).filter(|n| *n > 0).ok_or_else(|| format!("peers: `v2.{k}` of {name:?} must be a whole number above zero (the owner's number: there is no default)"));
     let stall_s = v.get("stall_s").and_then(J::as_f64).filter(|n| *n > 0.0 && n.is_finite()).ok_or_else(|| format!("peers: `v2.stall_s` of {name:?} must be a number of seconds above zero (the owner's number: there is no default)"))?;
-    Ok(Some(V2Decl { queue_bytes: usize::try_from(whole("queue_bytes")?).map_err(|_| "peers: `v2.queue_bytes` is too big")?, window: whole("window")?, reassembly_bytes: usize::try_from(whole("reassembly_bytes")?).map_err(|_| "peers: `v2.reassembly_bytes` is too big")?, stall_s }))
+    Ok(V2Decl { queue_bytes: usize::try_from(whole("queue_bytes")?).map_err(|_| "peers: `v2.queue_bytes` is too big")?, window: whole("window")?, reassembly_bytes: usize::try_from(whole("reassembly_bytes")?).map_err(|_| "peers: `v2.reassembly_bytes` is too big")?, stall_s })
 }
 
-/// the versions the seat offers in its hello: 2 only for a peer the owner declared `v2` numbers for
-fn supports(v2: bool) -> Vec<u32> { if v2 { vec![VERSION, V2] } else { vec![VERSION] } }
+/// the versions the seat offers in its hello
+fn supports() -> Vec<u32> { vec![V2] }
 
 fn epoch_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
-/// The fact `routes`: a list of `{prefix, router, bridge, ttl, ring_bytes, slots, key_cap, val_cap, spins, depth, restart_wait_s, max_restarts, reset_after_s, remote_token_file?}`. A `prefix`
+/// The fact `routes`: a list of `{prefix, router, bridge, ttl, ring_bytes, v2: {queue_bytes, window, reassembly_bytes, stall_s}, restart_wait_s, max_restarts, reset_after_s, remote_token_file?}`. A `prefix`
 /// (a namespace without `::`) names what a route reaches; the bridge (`bridge`) is started as `connect <router> --seek <prefix> --seek-ttl <ttl>` so the router fronts the namespace. Every number is the
 /// owner's; there are no defaults, and a bad route stops the start and names what is wrong.
 fn parse_routes(v: Option<&J>) -> Result<Vec<Route>, String> {
@@ -290,7 +241,7 @@ fn parse_routes(v: Option<&J>) -> Result<Vec<Route>, String> {
             bridge: text("bridge").ok_or("routes: a route needs `bridge` (the graphlink-bridge program to run)")?.to_string(),
             ttl: u32::try_from(ttl).map_err(|_| "routes: `ttl` is too big")?,
             ring: num("ring_bytes")? as usize,
-            slots: num("slots")?, key_cap: num("key_cap")?, val_cap: num("val_cap")?, spins: num("spins")?, depth: num("depth")? as usize,
+            v2: v2_decl(o, prefix)?,
             wait: secs("restart_wait_s")?,
             max: o.get("max_restarts").and_then(J::as_u64).ok_or("routes: a route needs `max_restarts` (a whole number; 0 means never start it again)")?,
             reset: secs("reset_after_s")?,
@@ -309,12 +260,11 @@ fn route_name(prefix: &str, taken: &dyn Fn(&str) -> bool) -> String {
 }
 
 /// The `peers`-entry an operator would have written for a routed namespace, synthesized from a route: the bridge `connect`s to the router and `seek`s the namespace, and the peer's usual numbers come from the route.
-fn route_entry(r: &Route, name: &str, epoch: u64, token_path: Option<&Path>) -> Map<String, J> {
+fn route_entry(r: &Route, name: &str, token_path: Option<&Path>) -> Map<String, J> {
     let mut argv: Vec<String> = vec![
         r.bridge.clone(), "connect".into(), r.router.clone(), "--seek".into(), r.prefix.clone(), "--seek-ttl".into(), r.ttl.to_string(),
         "--peer".into(), name.into(),
-        "--slots".into(), r.slots.to_string(), "--key-cap".into(), r.key_cap.to_string(), "--val-cap".into(), r.val_cap.to_string(),
-        "--epoch".into(), epoch.to_string(), "--spins".into(), r.spins.to_string(), "--depth".into(), r.depth.to_string(),
+        "--queue-bytes".into(), r.v2.queue_bytes.to_string(), "--window".into(), r.v2.window.to_string(), "--stall-s".into(), r.v2.stall_s.to_string(), "--reassembly-bytes".into(), r.v2.reassembly_bytes.to_string(),
     ];
     if let Some(tp) = token_path { argv.push("--token-file".into()); argv.push(tp.display().to_string()); }
     if let Some(rt) = &r.remote_token { argv.push("--remote-token-file".into()); argv.push(rt.clone()); }
@@ -328,27 +278,17 @@ fn route_entry(r: &Route, name: &str, epoch: u64, token_path: Option<&Path>) -> 
     o.insert("name".into(), json!(name));
     o.insert("ns".into(), json!(r.prefix));
     o.insert("ring_bytes".into(), json!(r.ring));
-    o.insert("slots".into(), json!(r.slots));
-    o.insert("key_cap".into(), json!(r.key_cap));
-    o.insert("val_cap".into(), json!(r.val_cap));
-    o.insert("spins".into(), json!(r.spins));
-    o.insert("depth".into(), json!(r.depth));
+    o.insert("v2".into(), json!({"queue_bytes": r.v2.queue_bytes, "window": r.v2.window, "reassembly_bytes": r.v2.reassembly_bytes, "stall_s": r.v2.stall_s}));
     o.insert("run".into(), J::Object(run));
     o
 }
 
-/// One declared (or route-synthesized) peer entry into a `Peer`: the rings, the link, the optional cell table and token. Shared by the fact `peers` and the resolver that makes a routed peer at run time.
+/// One declared (or route-synthesized) peer entry into a `Peer`: the rings, the link and the token. Shared by the fact `peers` and the resolver that makes a routed peer at run time.
 fn build_peer(seat_ns: &str, o: &Map<String, J>, auth: Option<&AuthBits>, now: f64, epoch: u64) -> Result<Peer, String> {
     let name = o.get("name").and_then(J::as_str).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("peers: `name` of a peer must be letters, digits, `-` and `_`")?;
     if format!("/gl-{name}-ctl").len() > 31 { return Err(format!("peers: the name {name:?} is too long (a region name is at most 31 bytes: /gl-<name>-ctl)")); }
     let ring = field(o, name, "ring_bytes")? as usize;
     let v2 = v2_decl(o, name)?;
-    // the numbers of a cell table: a peer with no `v2` is a version 1 peer and needs them; with `v2` they may be left out (a peer that speaks 2 needs no table) but not half given
-    let table = if v2.is_some() && ["slots", "key_cap", "val_cap", "spins", "depth"].iter().all(|k| o.get(*k).is_none()) { None } else {
-        let (slots, key_cap, val_cap) = (field(o, name, "slots")?, field(o, name, "key_cap")?, field(o, name, "val_cap")?);
-        let (spins, depth) = (field(o, name, "spins")?, field(o, name, "depth")? as usize);
-        Some(Table { slots, key_cap: u32::try_from(key_cap).map_err(|_| "peers: `key_cap` is too big")?, val_cap: u32::try_from(val_cap).map_err(|_| "peers: `val_cap` is too big")?, spins, depth })
-    };
     let sup = Supervisor::from_decl(name, o)?;
     let declared_grants = match o.get("grants") {
         None => None,
@@ -369,31 +309,25 @@ fn build_peer(seat_ns: &str, o: &Map<String, J>, auth: Option<&AuthBits>, now: f
         }
     };
     // the names are THIS seat's (the owner declared them for it, or a route named it): what a dead seat left behind under them is removed first
-    for part in ["ctl", "sc"] { graphlink_shm::remove_region(&format!("/gl-{name}-{part}")).map_err(|e| format!("peers: {name}: {e}"))?; }
+    graphlink_shm::remove_region(&format!("/gl-{name}-ctl")).map_err(|e| format!("peers: {name}: {e}"))?;
     let mut ctl = Shm::create(format!("/gl-{name}-ctl"), ring).map_err(|e| format!("peers: {name}: {e}"))?;
-    // a peer with no `v2` is spoken to in version 1 as before: its cell table exists from now. A peer declared with `v2` gets one only if its hello settles on 1 (a v2 link makes no cell region)
-    let cells = match (&v2, &table) {
-        (None, Some(t)) => Some(Cells::create(format!("/gl-{name}-sc"), t.slots, t.key_cap, t.val_cap, epoch).map_err(|e| format!("peers: {name}: {e}"))?),
-        _ => None,
-    };
-    let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(v2.is_some()), initiator: true });
+    let mut link = Link::new(Me { ns: seat_ns.into(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(), initiator: true });
     ctl.send(&link.open()).map_err(|e| format!("peers: {name}: {e}"))?;
-    Ok(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, cells, table, v2, run2: None, clock0: Instant::now(), sent_now: 0, pending: HashMap::new(), reclaim: Reclaim::new(), subs: vec![], published: HashMap::new(), reader: None, asked: HashMap::new(), seen: HashMap::new(), told_down: HashSet::new(), reported: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.map(|a| a.secret.clone()), declared_grants, grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1, sig_on: false, sig_sent: 0, sig_acked: 0 })
+    Ok(Peer { name: name.to_string(), ctl: Some(ctl), ring, seat_ns: seat_ns.to_string(), sup, v2, run2: None, clock0: Instant::now(), sent_now: 0, subs: vec![], asked: HashMap::new(), told_down: HashSet::new(), link, ns: None, gone: false, declared, secret: auth.map(|a| a.secret.clone()), grants: vec![], refused: false, waiting: HashMap::new(), next_wid: 1, sig_on: false, sig_sent: 0, sig_acked: 0 })
 }
 
 impl Peers {
     /// The fact `peers`: a list of `{name, ring_bytes, ...}`, each with an optional `grants` (a list of non-empty strings: entity-id prefixes the peer may write, `"*"` for every prefix; with a door secret it is minted into the peer's token as the `grants` claim, and a verified hello's claim reaches the write policy as the property `grants` of the `LinkWrite` question; no key, no claim, an empty list). Every number is the owner's; there are no defaults.
-    /// - A version 1 peer (no `v2`): `slots, key_cap, val_cap` size the seat's cell table and `spins, depth` say how the seat reads the peer's; the seat makes `/gl-<name>-ctl` (the control rings) and `/gl-<name>-sc` (its cell table).
-    /// - A peer with `v2: {queue_bytes, window, reassembly_bytes, stall_s}` is offered version 2 (events): `queue_bytes` is the most the transport may hold unsent before the seat stops encoding changes (they stay dirty and
+    /// - Every peer has `v2: {queue_bytes, window, reassembly_bytes, stall_s}` and is offered version 2 (events): `queue_bytes` is the most the transport may hold unsent before the seat stops encoding changes (they stay dirty and
     ///   are coalesced), `window` the most frames sent and not yet acknowledged, `reassembly_bytes` the most the seat holds of a value received in pieces, and `stall_s` how long (seconds) a reader's acknowledgements may stand
-    ///   still before the link is dropped as `overloaded`. The table's five numbers may then be left out (a peer that speaks 2 needs none) but not half given; with them, a peer that speaks only 1 still gets a table.
+    ///   still before the link is dropped as `overloaded`. The seat makes `/gl-<name>-ctl` (the control rings) and nothing else.
     pub fn from_fact(seat_ns: &str, v: &J, auth: Option<crate::admin::PeerAuth>, routes: Option<&J>, now: f64) -> Result<Peers, String> {
         let auth = auth.map(|a| AuthBits { secret: a.secret, dir: a.dir, ttl: a.ttl });
         let routes = parse_routes(routes)?;
-        let items = v.as_array().ok_or("peers: the fact must be a list of {name, ring_bytes, slots, key_cap, val_cap}")?;
+        let items = v.as_array().ok_or("peers: the fact must be a list of {name, ring_bytes, v2}")?;
         let mut list = vec![];
         for item in items {
-            let o = item.as_object().ok_or("peers: each peer is an object {name, ring_bytes, slots, key_cap, val_cap}")?;
+            let o = item.as_object().ok_or("peers: each peer is an object {name, ring_bytes, v2}")?;
             let peer = build_peer(seat_ns, o, auth.as_ref(), now, epoch_now())?;
             let name = peer.name.clone();
             list.push(peer);
@@ -419,7 +353,7 @@ impl Peers {
             let epoch = epoch_now();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
             let token_path = self.auth.as_ref().map(|a| a.dir.join(format!("{name}.token")));
-            let o = route_entry(&route, &name, epoch, token_path.as_deref());
+            let o = route_entry(&route, &name, token_path.as_deref());
             match build_peer(&self.seat_ns, &o, self.auth.as_ref(), now, epoch) {
                 Ok(mut peer) => {
                     let pname = peer.name.clone();
@@ -521,8 +455,7 @@ impl Peers {
             }
             if !p.gone && p.ctl.as_ref().map_or(true, |c| c.is_closed()) { p.go(h); }
             if !p.gone && p.run2.is_some() { p.publish_v2(h); }
-            else if !p.gone && (!p.subs.is_empty() || p.holds_cells()) { p.publish(h); }
-            if !p.gone && p.link.is_open() { p.ask(h, &self.wanted); if p.run2.is_some() { p.follow_v2(h); } else { p.follow(h); } }
+            if !p.gone && p.link.is_open() { p.ask(h, &self.wanted); if p.run2.is_some() { p.follow_v2(h); } }
             if !p.gone && p.link.is_open() { p.push_signals(h); }
             // a turn that took frames says what it has taken (the peer's window and its stalled-reader rule read `ack`). The LINK's own rule (`ack_due`: a non-empty frame taken beyond what this
             // side has carried as `ack`), not a `received && sent_now == 0` guess: a frame that arrived in a turn where this side ALSO published (its piggyback already carried an EARLIER ack) must
@@ -560,23 +493,19 @@ impl Peer {
     }
 
     /// New control rings and a new link for a process that starts again: the old rings belonged to the old process (the old end is dropped first: dropping it removes its name). What the old link had
-    /// asked, and what the engine was told, is forgotten; the seat's own cell table stays (it is the seat's).
+    /// asked, and what the engine was told, is forgotten; 
     fn fresh_rings(&mut self) -> Result<(), String> {
         self.ctl = None;
         graphlink_shm::remove_region(&format!("/gl-{}-ctl", self.name))?;
         let mut ctl = Shm::create(format!("/gl-{}-ctl", self.name), self.ring)?;
         let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut link = Link::new(Me { ns: self.seat_ns.clone(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(self.v2.is_some()), initiator: true });
+        let mut link = Link::new(Me { ns: self.seat_ns.clone(), build: format!("cliffvm {}", env!("CARGO_PKG_VERSION")), epoch: epoch as f64, support: supports(), initiator: true });
         ctl.send(&link.open())?;
         self.ctl = Some(ctl);
         self.link = link;
         self.subs.clear();
         self.asked.clear();
-        self.seen.clear();
         self.told_down.clear();
-        self.reader = None;
-        self.reclaim = Reclaim::new();
-        self.pending.clear();
         self.run2 = None;
         self.refused = false;
         self.sig_on = false; self.sig_sent = 0; self.sig_acked = 0;   // the signal channel: the peer re-subscribes with its own `since` after the reconnect
@@ -640,7 +569,7 @@ impl Peer {
                 self.settle_version();
             }
             Event::Closed { .. } | Event::Failed { .. } => self.go(h),
-            // a version 2 link has no subscription (the seat pushes everything its packs EXPORT); the `sub` of a peer is kept for the authored feed (`changes`) and for a version 1 link's cells
+            // a version 2 link has no subscription (the seat pushes everything its packs EXPORT); the `sub` of a peer is kept only for the authored feed (`changes`)
             Event::Op(Op::Sub { target, props, .. }) => {
                 self.subs.retain(|(t, _)| *t != target);   // the same target again replaces the props it named
                 self.subs.push((target, props));
@@ -676,7 +605,7 @@ impl Peer {
         }
     }
 
-    /// What the engine reads of the peer's namespace. A version 1 link: a `sub` for each node (again when the props change), an `unsub` for a node nothing reads any more. A version 2 link has no
+    /// What the engine reads of the peer's namespace. The link has no
     /// subscription (the peer pushes every change of what it exports, into the replica): the engine is given what the replica holds of a node it begins to read, and told `Gone` for a node the
     /// peer's state, once whole, does not have.
     fn ask(&mut self, h: &Host, wanted: &BTreeMap<String, Vec<String>>) {
@@ -697,81 +626,15 @@ impl Peer {
             for eid in dropped { self.asked.remove(&eid); self.told_down.remove(&eid); }
             return;
         }
-        let mut ops = vec![];
-        for (eid, props) in wanted.iter().filter(|(e, _)| mine(e)) {
-            if self.asked.get(eid) != Some(props) { ops.push(Op::Sub { target: Target::Id(eid.clone()), props: Some(props.clone()), limit: None }); self.asked.insert(eid.clone(), props.clone()); }
-        }
-        let dropped: Vec<String> = self.asked.keys().filter(|e| !wanted.contains_key(*e)).cloned().collect();
-        for eid in dropped { ops.push(Op::Unsub { target: Target::Id(eid.clone()) }); self.asked.remove(&eid); self.seen.retain(|k, _| !k.starts_with(&format!("{eid}\u{1}"))); self.told_down.remove(&eid); }
-        if !ops.is_empty() { if let Ok(f) = self.link.send(ops) { self.say(&f); } }
     }
 
-    /// Read the peer's cells for what was asked and give the engine every value whose revision is newer than the last one it was given (`feed_val`: a replica, never stored).
-    fn follow(&mut self, h: &Host) {
-        if self.reader.is_none() { self.reader = CellsReader::attach(format!("/gl-{}-pc", self.name)).ok(); }
-        let Some(reader) = self.reader.as_ref() else { return };
-        let Some(t) = self.table else { return };
-        let (spins, depth) = (t.spins, t.depth);
-        let seen_removals = Reclaim::before(reader);
-        let mut feed: Vec<(String, LinkVal, f64)> = vec![];
-        for (eid, props) in self.asked.iter() {
-            let ekey = format!("{eid}\u{1}");
-            match reader.get(&ekey, spins, depth) {
-                Ok(Some(c)) if c.state != CellState::Live => {
-                    if self.told_down.insert(eid.clone()) { feed.push((eid.clone(), if c.state == CellState::Gone { LinkVal::Gone } else { LinkVal::Refused(c.value.as_str().unwrap_or("refused").to_string()) }, c.rev)); }
-                    continue;
-                }
-                Ok(Some(_)) => { if self.told_down.remove(eid) { self.seen.retain(|k, _| !k.starts_with(&ekey)); } }   // back after being gone: everything is given again
-                Ok(None) => {}
-                Err(e) => { if self.reported.insert(ekey.clone()) { eprintln!("cliffvm: peer {}: cell {ekey:?}: {e}", self.name); } continue; }
-            }
-            let mut map = Map::new();
-            let mut rev = 0f64;
-            for prop in props {
-                let key = format!("{eid}\u{1}{prop}");
-                match reader.get(&key, spins, depth) {
-                    Ok(Some(c)) if c.state == CellState::Live => {
-                        if self.seen.get(&key).map_or(true, |r| c.rev > *r) { self.seen.insert(key, c.rev); rev = rev.max(c.rev); map.insert(prop.clone(), c.value); }
-                    }
-                    Ok(Some(c)) => { if self.reported.insert(key.clone()) { eprintln!("cliffvm: peer {}: cell {key:?} is {:?}: {}", self.name, c.state, c.value); } }
-                    Ok(None) => {}
-                    Err(e) => { if self.reported.insert(key.clone()) { eprintln!("cliffvm: peer {}: cell {key:?}: {e}", self.name); } }
-                }
-            }
-            if !map.is_empty() || (!props.is_empty() && props.iter().all(|k| graphlink_core::is_special(k)) && matches!(reader.get(&ekey, spins, depth), Ok(Some(c)) if c.state == CellState::Live)) { feed.push((eid.clone(), LinkVal::Props(map), rev)); }
-        }
-        for (eid, val, rev) in feed { h.feed_val(&eid, val, rev); }
-        // what was asked has been read, the removals up to the count read first are seen: say so in the seat's table, and free the slots the peer has acknowledged
-        let Some(cells) = self.cells.as_mut() else { return };
-        if let Err(e) = self.reclaim.after(seen_removals, reader, cells, spins, depth) { if self.reported.insert("reclaim".into()) { eprintln!("cliffvm: peer {}: reclaiming slots: {e}", self.name); } }
-    }
-
-    /// The hello has settled: a peer declared with `v2` and a link that settled on 2 is a version 2 link (events, no cell region); one that settled on 1 gets its cell table now, if the owner declared
-    /// the table's numbers (a peer that attaches the table before the hello cannot be declared `v2`: its table must exist at once, which is what a peer with no `v2` gets). A peer with no `v2` stays as it was.
+    /// The hello has settled: the link is version 2 (the seat offers no other; a peer that does not speak 2 fails the hello).
     fn settle_version(&mut self) {
-        let Some(d) = self.v2 else { return };
-        if self.link.version() >= V2 {
-            let limits = OwnerLimits { queue_bytes: d.queue_bytes, window: d.window, stall_s: d.stall_s, frame_limit: self.ctl.as_ref().map_or(0, |c| c.frame_limit()) };
-            let now = self.clock0.elapsed().as_secs_f64();
-            self.subs.clear();
-            self.run2 = Some(V2Run { owner: Owner::new(limits, self.link.version(), now), replica: Replica::new(ReaderLimits { reassembly_bytes: d.reassembly_bytes }), snap: HashMap::new(), revs: HashMap::new(), changes: vec![], round: 1, joined: false });
-            return;
-        }
-        self.run2 = None;
-        if self.cells.is_some() { return; }
-        let made = self.table.ok_or_else(|| format!("peers: {:?} speaks only version 1 and the fact names no cell table for it (slots, key_cap, val_cap, spins, depth)", self.name)).and_then(|t| {
-            let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            graphlink_shm::remove_region(&format!("/gl-{}-sc", self.name))?;
-            Cells::create(format!("/gl-{}-sc", self.name), t.slots, t.key_cap, t.val_cap, epoch).map_err(|e| format!("peers: {}: {e}", self.name))
-        });
-        match made {
-            Ok(c) => self.cells = Some(c),
-            Err(why) => {
-                eprintln!("cliffvm: {why}");
-                self.refused = true;
-                if let Ok(f) = self.link.send(vec![Op::Bye { why: "refused: version".into() }]) { self.say(&f); if let Some(c) = self.ctl.as_mut() { c.flush(); } }
-            }
-        }
+        let d = self.v2;
+        let limits = OwnerLimits { queue_bytes: d.queue_bytes, window: d.window, stall_s: d.stall_s, frame_limit: self.ctl.as_ref().map_or(0, |c| c.frame_limit()) };
+        let now = self.clock0.elapsed().as_secs_f64();
+        self.subs.clear();
+        self.run2 = Some(V2Run { owner: Owner::new(limits, self.link.version(), now), replica: Replica::new(ReaderLimits { reassembly_bytes: d.reassembly_bytes }), snap: HashMap::new(), revs: HashMap::new(), changes: vec![], round: 1, joined: false });
     }
 
     /// Version 2, the seat as the OWNER (graphlink docs/events-v2.md): the peer is given everything the seat's packs EXPORT (`Owner::join`), then every change of it, with no subscription. Each turn the
@@ -807,7 +670,7 @@ impl Peer {
         let frames = r.owner.pump(&SeatState { h, revs: &r.revs }, &mut self.link, self.ctl.as_ref().map_or(0, |c| c.pending_bytes()), now);
         for f in frames { self.say(&f); }
         if let Some(f) = r.owner.check_stall(&mut self.link, now) {
-            eprintln!("cliffvm: peer {}: its acknowledgements stopped for {} s (`v2.stall_s`): the link is dropped as overloaded", self.name, self.v2.map_or(0.0, |d| d.stall_s));
+            eprintln!("cliffvm: peer {}: its acknowledgements stopped for {} s (`v2.stall_s`): the link is dropped as overloaded", self.name, self.v2.stall_s);
             self.say(&f);
             if let Some(c) = self.ctl.as_mut() { c.flush(); }
             self.go(h);
@@ -862,87 +725,6 @@ impl Peer {
         if let Ok(f) = self.link.send(vec![Op::Res { wid, refused }]) { self.say(&f); }
     }
 
-    /// Write what the peer subscribed to into the seat's cell table: each node's cells, for the props it named (all when none), whose value changed since the last turn.
-    fn publish(&mut self, h: &Host) {
-        if !self.pending.is_empty() { self.retry(); }
-        let mut eids: Vec<String> = vec![];
-        for (t, _) in &self.subs {
-            match t { Target::Id(e) => eids.push(e.clone()), Target::Prefix(p) => eids.extend(h.eids_with_prefix(p)) }
-        }
-        eids.sort();
-        eids.dedup();
-        let subs = std::mem::take(&mut self.subs);   // out of self for the turn: the index borrows them while the cells are written
-        let index = SubIndex::new(&subs);
-        for eid in &eids {
-            // a node another namespace owns is not the seat's to publish (a replica of the peer's own node would go straight back to it)
-            if eid.split_once("::").map_or(false, |(ns, _)| ns != "membrane") { continue; }
-            let wanted = index.wanted(eid);
-            match h.entity_props(&eid) {
-                None => self.cell(&format!("{eid}\u{1}"), CellState::Gone, json!(null)),
-                Some(props) => {
-                    self.cell(&format!("{eid}\u{1}"), CellState::Live, json!(true));
-                    for (k, v) in props.iter().filter(|(k, _)| wanted.as_ref().map_or(true, |w| w.contains(k))) { self.cell(&format!("{eid}\u{1}{k}"), CellState::Live, v.clone()); }
-                }
-            }
-        }
-        // A cell the peer no longer has a claim to becomes Gone, so its slot can be reclaimed once the peer has seen it: the node was retired (its props too, not only its node cell), the peer
-        // unsubscribed it (no subscription covers it any more), or the peer no longer names the prop. A prefix lists the loaded entities, so one that is merely unloaded still has its props.
-        let mut exists: HashMap<String, bool> = HashMap::new();
-        let mut named: HashMap<String, Option<Vec<String>>> = HashMap::new();
-        let mut stale: Vec<String> = vec![];
-        for (k, (_, _, st)) in &self.published {
-            if *st != CellState::Live { continue; }
-            let Some((e, p)) = k.split_once('\u{1}') else { continue };
-            let covered = index.covers(e);
-            let there = *exists.entry(e.to_string()).or_insert_with(|| h.entity_props(e).is_some());
-            let gone = !covered || !there || (!p.is_empty() && named.entry(e.to_string()).or_insert_with(|| index.wanted(e)).as_ref().map_or(false, |w| !w.iter().any(|x| x == p)));
-            if gone { stale.push(k.clone()); }
-        }
-        drop(index);
-        self.subs = subs;
-        stale.sort();
-        for k in stale { self.cell(&k, CellState::Gone, json!(null)); }
-    }
-
-    /// Cells that are still Live or waiting for a slot: they need a turn of `publish` even when the peer has no subscription left.
-    fn holds_cells(&self) -> bool { !self.pending.is_empty() || self.published.values().any(|(_, _, st)| *st == CellState::Live) }
-
-    /// One cell: written when its value or state differs from what is there, at the next revision. A value larger than a slot is the table's business (graphlink-shm stores it in more slots), so what is
-    /// left to refuse is a key that cannot be named (a `Refused` cell that says why); a table with no room for it yet keeps the cell, and it is written once slots are freed.
-    fn cell(&mut self, key: &str, state: CellState, value: J) {
-        let (rev, same) = match self.published.get(key) { Some((r, v, st)) => (*r, *st == state && *v == value), None => (0.0, false) };
-        if same { return; }
-        let rev = rev + 1.0;
-        let Some(cells) = self.cells.as_mut() else { return };
-        let wrote = match state {
-            CellState::Live => cells.put(key, rev, &value),
-            CellState::Gone => cells.mark(key, rev, CellState::Gone, ""),
-            CellState::Refused => cells.mark(key, rev, CellState::Refused, value.as_str().unwrap_or("")),
-        };
-        match wrote {
-            Ok(()) => { self.published.insert(key.to_string(), (rev, value, state)); self.pending.remove(key); }
-            Err(why) if state == CellState::Live && !why.starts_with("the table is full") => {
-                // the value cannot be stored at all (the key is over its capacity): the cell says so, instead of keeping an old value. A table that is full is not this: room comes back (below)
-                let reason = json!(why);
-                // what is remembered is what was ASKED (a live value), so an unchanged value that does not fit is not written again every turn
-                if self.cells.as_mut().map_or(false, |c| c.mark(key, rev, CellState::Refused, &why).is_ok()) { self.published.insert(key.to_string(), (rev, value, state)); self.pending.remove(key); }
-                else { self.keep(key, value, state, &reason); }   // not even that fits: the table is full
-            }
-            Err(why) => self.keep(key, value, state, &json!(why)),
-        }
-    }
-
-    /// A cell that could not be written (the table is full): remember it, say so once, and write it again once the peer has acknowledged removals and slots are freed.
-    fn keep(&mut self, key: &str, value: J, state: CellState, why: &J) {
-        self.pending.insert(key.to_string(), (value, state));
-        // `retry` takes the whole `pending` map and writes each cell again, so "was it already waiting" cannot say whether the cell was reported: `reported` does
-        if self.reported.insert(format!("full\u{1}{key}")) { eprintln!("cliffvm: peer {}: cannot publish {key:?} yet: {why}", self.name); }
-    }
-
-    fn retry(&mut self) {
-        for (key, (value, state)) in std::mem::take(&mut self.pending) { self.cell(&key, state, value); }
-    }
-
     /// the peer is gone: its `Vm` stays (a peer is durable), its `link` says so
     fn go(&mut self, h: &Host) {
         self.gone = true;
@@ -958,7 +740,7 @@ mod routing_tests {
 
     fn route_fact() -> J {
         json!([{ "prefix": "kitchen", "router": "127.0.0.1:9", "bridge": "graphlink-bridge", "ttl": 8,
-                 "ring_bytes": 4096, "slots": 64, "key_cap": 128, "val_cap": 1024, "spins": 1000, "depth": 8,
+                 "ring_bytes": 4096, "v2": {"queue_bytes": 65536, "window": 8, "reassembly_bytes": 65536, "stall_s": 30.0},
                  "restart_wait_s": 1.0, "max_restarts": 0, "reset_after_s": 1.0 }])
     }
 
@@ -966,7 +748,7 @@ mod routing_tests {
     fn a_route_becomes_a_peer_entry_that_seeks_the_router() {
         let routes = parse_routes(Some(&route_fact())).unwrap();
         let name = route_name("kitchen", &|_| false);
-        let o = route_entry(&routes[0], &name, 7, Some(Path::new("/tmp/x.token")));
+        let o = route_entry(&routes[0], &name, Some(Path::new("/tmp/x.token")));
         let argv: Vec<&str> = o["run"]["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(argv.windows(2).any(|w| w[0] == "--seek" && w[1] == "kitchen"), "{argv:?}");
         assert!(argv.windows(2).any(|w| w[0] == "--seek-ttl" && w[1] == "8"), "{argv:?}");
@@ -996,7 +778,7 @@ mod routing_tests {
     fn a_wanted_foreign_namespace_with_a_route_makes_a_peer_once() {
         // `true` stands in for the bridge: the point here is that the peer is made (rings, link, a supervised process), not the wire
         let routes = json!([{ "prefix": "routedx", "router": "127.0.0.1:9", "bridge": "true", "ttl": 4,
-                              "ring_bytes": 4096, "slots": 8, "key_cap": 64, "val_cap": 64, "spins": 10, "depth": 4,
+                              "ring_bytes": 4096, "v2": {"queue_bytes": 65536, "window": 8, "reassembly_bytes": 65536, "stall_s": 30.0},
                               "restart_wait_s": 1.0, "max_restarts": 0, "reset_after_s": 1.0 }]);
         let mut peers = Peers::from_fact("membrane", &json!([]), None, Some(&routes), 0.0).unwrap();
         assert!(peers.list.is_empty(), "no peer is made until something reads the namespace");

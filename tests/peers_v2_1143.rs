@@ -1,21 +1,18 @@
-//! The seat's side of the peer link, protocol v2 (graphlink docs/events-v2.md, #1143): a peer declared with `v2` is spoken to in EVENTS, not cells. The seat is the OWNER of what the peer subscribed to
-//! (a dirty set, one `val` per changed entity, a bounded queue, the ack window, the stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what it follows (`feed_val` from the
-//! replica); no cell region is made for such a link. A peer that speaks only version 1 still works against the same declaration (its cell regions are made when the hello settles on 1), and an entry
-//! with no `v2` is the v1 link of before. The test plays the peer with graphlink-core and graphlink-shm, as any peer program would.
+//! The seat's side of the peer link, protocol v2 (graphlink docs/events-v2.md, #1143): every peer is spoken to in EVENTS. The seat is the OWNER of what its packs export (a dirty set, one `val` per changed
+//! entity, a bounded queue, the ack window, the stalled-reader rule, chunking of a value too big for a frame) and the REPLICA of what the peer exports (`feed_val` from the replica); no cell region exists.
+//! A peer that speaks only version 1 is refused and an entry with no `v2` is an error. The test plays the peer with graphlink-core and graphlink-shm, as any peer program would.
 #![cfg(all(unix, feature = "store"))]
 mod common;
 
 use std::collections::BTreeMap;
 
-use cliffvm::fields::LinkVal;
 use cliffvm::host::{Host, Options};
 use cliffvm::peers::Peers;
 use graphlink_core::coalesce::{Owner, OwnerLimits, State};
-use graphlink_core::frame::{Op, ValBody, V2, VERSION};
+use graphlink_core::frame::{Op, ValBody, V2};
 use graphlink_core::link::{Event, Link, Me};
 use graphlink_core::replica::{Change, Replica, ReaderLimits};
 use graphlink_core::transport::Transport;
-use graphlink_shm::cells::CellsReader;
 use graphlink_shm::Shm;
 use serde_json::{json, Map, Value as J};
 
@@ -33,14 +30,13 @@ impl State for PeerGraph {
     fn exported_ids(&self) -> Vec<String> { self.0.keys().cloned().collect() }
 }
 
-struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, old_table: bool, support: Vec<u32> }
-impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, old_table: false, support: vec![VERSION, V2] } } }
+struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, support: Vec<u32> }
+impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, support: vec![V2] } } }
 
 struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, round: u64, joined: bool, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J>, writes: Vec<(String, String, J)>, answer: bool }
 
 fn entry(name: &str, c: &Cfg) -> J {
-    let mut e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
-    if c.old_table { for (k, v) in [("slots", 16), ("key_cap", 128), ("val_cap", 256), ("spins", 1000), ("depth", 8)] { e[k] = json!(v); } }
+    let e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
     e
 }
 fn fresh_name() -> String { format!("v{}x{}", std::process::id() % 100000, common::unique().rsplit('-').next().unwrap()) }
@@ -114,15 +110,15 @@ impl World {
         self.owner.as_mut().unwrap().changed(eid);
     }
 }
-impl Drop for World { fn drop(&mut self) { for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{}-{part}", self.name)); } } }
+impl Drop for World { fn drop(&mut self) { let _ = graphlink_shm::remove_region(&format!("/gl-{}-ctl", self.name)); } }
 
 #[test]
-fn a_v2_link_makes_no_cell_region() {
+fn a_v2_link_makes_only_the_control_rings() {
     let mut w = World::start(Cfg::new());
     assert_eq!(w.link.version(), V2, "both sides speak 2: the link settles on it");
     w.turns(5);
-    assert!(CellsReader::attach(format!("/gl-{}-sc", w.name)).is_err(), "no seat table for a v2 link");
-    assert!(CellsReader::attach(format!("/gl-{}-pc", w.name)).is_err(), "and no peer table");
+    assert!(Shm::attach(format!("/gl-{}-sc", w.name)).is_err(), "no seat table");
+    assert!(Shm::attach(format!("/gl-{}-pc", w.name)).is_err(), "and no peer table");
 }
 
 #[test]
@@ -225,28 +221,35 @@ fn a_reader_that_never_acknowledges_is_dropped_as_overloaded() {
 }
 
 #[test]
-fn a_declared_v2_peer_that_speaks_only_version_1_gets_cells_once_the_hello_settles() {
+fn a_peer_that_speaks_only_version_1_is_refused() {
     let name = fresh_name();
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    let mut c = Cfg::new(); c.old_table = true; c.support = vec![VERSION];
+    let c = Cfg::new();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
     let mut peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
-    assert!(CellsReader::attach(format!("/gl-{name}-sc")).is_err(), "no table before the hello has settled");
     let mut ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
-    let mut link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: vec![VERSION], initiator: false });
-    for _ in 0..50 {
+    let mut link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: vec![1], initiator: false });
+    let mut bye = None;
+    for _ in 0..30 {
         peers.pump(&h);
         let mut hello = false;
-        while let Ok(Some(f)) = ctl.recv() { let (events, reply) = link.receive(f); if let Some(r) = reply { ctl.send(&r).unwrap(); } if events.iter().any(|e| matches!(e, Event::Opened { .. })) { hello = true; } }
+        while let Ok(Some(f)) = ctl.recv() {
+            let (events, reply) = link.receive(f);
+            if let Some(r) = reply { ctl.send(&r).unwrap(); }
+            for e in events { match e { Event::Opened { .. } => hello = true, Event::Op(Op::Bye { why }) => bye = Some(why), _ => {} } }
+        }
         if hello { let f = link.open(); ctl.send(&f).unwrap(); }
-        if link.is_open() { break; }
     }
-    assert!(link.is_open());
-    assert_eq!(link.version(), VERSION, "the seat offered 2, the peer speaks 1: the link is version 1");
-    for _ in 0..10 { peers.pump(&h); }
-    assert!(CellsReader::attach(format!("/gl-{name}-sc")).is_ok(), "now the seat's table exists, for a peer that attaches after the hello");
-    for part in ["ctl", "sc", "pc"] { let _ = graphlink_shm::remove_region(&format!("/gl-{name}-{part}")); }
+    assert!(!link.is_open(), "the seat speaks version 2 only: a peer that speaks 1 never gets a link ({bye:?})");
+    assert_ne!(h.get("Vm:tester", "link"), json!("up"), "and the peer is not shown as up");
+    let _ = graphlink_shm::remove_region(&format!("/gl-{name}-ctl"));
+}
+
+#[test]
+fn an_entry_without_v2_is_an_error_that_names_it() {
+    let e = Peers::from_fact("membrane", &json!([{"name": "nov2", "ring_bytes": 65536}]), None, None, 0.0).err().expect("no v2, no peer");
+    assert!(e.contains("v2") && e.contains("nov2"), "{e}");
 }
 
 #[test]
@@ -269,11 +272,6 @@ fn the_numbers_of_a_v2_declaration_are_the_owners_and_a_bad_one_is_named() {
     assert!(e.contains("stall_s"), "{e}");
     let e = ok(base(json!("yes"))).err().expect("v2 is an object");
     assert!(e.contains("v2"), "{e}");
-    // a v2 declaration may leave out the table's numbers (a v2-only peer needs none), but not name only some of them
-    let mut half = base(json!({"queue_bytes": 1024, "window": 64, "reassembly_bytes": 1024, "stall_s": 60}));
-    half["slots"] = json!(16);
-    let e = ok(half).err().expect("half a table");
-    assert!(e.contains("key_cap") || e.contains("val_cap"), "{e}");
     let _ = ValBody::Gone;
 }
 
