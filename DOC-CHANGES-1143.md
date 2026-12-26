@@ -116,3 +116,13 @@ docs/graph-link.md (the section on the seat as the owner of a v2 link) says what
 - An entity read back from its stored row after an eviction is not a change (nothing is logged, and a stored entity that is not loaded is not read for a link). The revision on the wire is shared: the number of changes the entity had while a reader was open, from 1.
 - The journal (`c_journal`) cannot be this log: it holds the OUTSIDE writes only, not what setters and getters wrote; and `Core::changes` (the authored feed, a ring of 4096) is for the mind's window, it drops the oldest and leaves out getter values the link publishes.
 - Not logged, by design: the transient value a setter's keyed/appended write holds while its handler runs (`fields.rs`); the entity's final value is.
+
+## A constructor from values: `<entity> = make(cls, props)` (cliffvm `src/expr.rs` `parse_ctor`, `src/vm.rs` `eval_ctor`), #1143
+
+docs/cliffvm.md (the section on constructors) adds one form beside `<entity> = Class(name: value, ...)`:
+
+- `<entity> = make(cls, props)`: `cls` is a TEXT (the class name, as `Class` is written in the static form) and `props` a DICT; both are values read at run time (`make(this.cls, this.props)`). It is the SAME constructor, not a second one:
+  the class owner rule (a class no pack owns is refused unless the writer is privileged), the one `{cls, props}` birth to the owner of another namespace's entity, the local construction of a seat class, idempotence, a null value not stored, and the receipts are those of the static form.
+- Refused with a reason, nothing made: `cls` not a non-empty text, `props` not a dict, an Error value in either. `make` with other than two arguments is an error when the pack loads. `make(...)` is only the right of `<entity> = ...`: anywhere else it is not a function.
+- The class is NOT derived from the eid (`os::Process:x`): a target under another prefix is already stamped `parents: ['cls:<cls>']`, so the class is always the one written.
+- Tests: `cliffvm:tests/constructors_1143.rs` (`a_seat_class_is_born_from_a_text_and_a_dict` and its neighbours), `cliffvm:tests/foreign_write_1143.rs` (`a_birth_from_values_goes_to_the_owner_as_one_write_with_every_property`).
