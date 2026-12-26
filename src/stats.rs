@@ -7,6 +7,12 @@
 //! an evaluation of a known key allocates nothing. When `FULL` slots are taken, a new key is counted in the one `(other)` row (nothing is lost, nothing grows).
 //! Each entry has a WINDOW count (what the host takes and clears every window) and a LIFETIME count (kept until `clear`).
 //!
+//! BUDGET (#1143): the boot fact `eval_budget_ms` (the owner's number, unset = off) names, at the end of each `Stats:eval` window, the getter keys whose self time in that
+//! window passed it, on the entity `Stats:over` (`rows`, `budget_ms`, `window_s`, `at`; `rows` is `[]` when none): a hog is named, never stopped.
+//!
+//! ROUND BUDGET (#1143): the boot fact `round_budget_s` (the owner's, unset = off) starts a watcher; while a round runs longer, the innermost open getter or setter is what
+//! `GET /global/busy` names (the door's own thread answers it, never the engine). The open evaluations are tracked only while the budget is set (`set_round_budget_s`).
+//!
 //! ACTIVITY (#1143, operator 2026-12-24: the graph shows REAL getter and setter activity): the same scopes also count, per WINDOW, the runs of each
 //! (kind, ENTITY, property) in the second bounded table `ActTable`; the host tells it to the read-only entity `Activity:main` (class `Activity`,
 //! RESIDENT, declared by the pack `activity`; everything on it is a getter's plain data, no verb):
@@ -28,7 +34,7 @@
 use crate::expr;
 use serde_json::{json, Value as J};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const KIND_GETTER: &str = "getter";
@@ -262,12 +268,14 @@ pub struct Scope<'a> { slot: Slot, t0: u64, w0: u64, s0: u64, saved: (u64, u64, 
 /// `eid` and `prop` name the entity and the property the run is for: the activity table counts them (the stats table counts class and property).
 pub fn scope<'a>(kind: &'static str, cls: &str, prop: &'a str, pack: &str, eid: &'a str) -> Option<Scope<'a>> {
     if !is_on() { return None; }
+    if ROUND_BUDGET.load(Ordering::Relaxed) != 0 { round_state().stack.push(format!("{kind} {cls}.{prop} {eid}")); }
     let slot = table().intern(kind, cls, prop, pack);
     let saved = CHILD.with(|c| c.replace((0, 0, 0)));
     Some(Scope { slot, t0: expr::clock_ns(), w0: expr::waited_ns(), s0: STEPS.with(|s| s.get()), saved, kind, eid, prop })
 }
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
+        if ROUND_BUDGET.load(Ordering::Relaxed) != 0 { round_state().stack.pop(); }
         let tot = (expr::clock_ns().saturating_sub(self.t0), expr::waited_ns().saturating_sub(self.w0), STEPS.with(|s| s.get()).wrapping_sub(self.s0));
         let kids = CHILD.with(|c| c.get());
         let own = (tot.0.saturating_sub(kids.0), tot.1.saturating_sub(kids.1), tot.2.saturating_sub(kids.2));
@@ -277,6 +285,58 @@ impl Drop for Scope<'_> {
         t.add(self.slot, self_ns, own.1, own.2);
         if is_activity_on() { t.act.record(self.kind, self.eid, self.prop, self_ns); }
     }
+}
+
+// ---- the round budget: what is running when a round is long ------------------------------------------------------------------
+/// The owner's round budget in nanoseconds (0 = off: nothing below is touched).
+static ROUND_BUDGET: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct RoundState { since: Option<std::time::Instant>, stack: Vec<String>, hung: Option<String>, last: Option<(String, f64)> }
+fn round_state() -> std::sync::MutexGuard<'static, RoundState> {
+    static S: OnceLock<Mutex<RoundState>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(RoundState::default())).lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The owner's round budget (`round_budget_s`): from now on the open evaluations are tracked and a watcher thread keeps what is open when a round passes it.
+pub fn set_round_budget_s(s: f64) {
+    ROUND_BUDGET.store((s * 1e9) as u64, Ordering::Relaxed);
+    static WATCHER: std::sync::Once = std::sync::Once::new();
+    WATCHER.call_once(|| { let _ = std::thread::Builder::new().name("cliffvm-round-watch".into()).spawn(|| loop {
+        let b = ROUND_BUDGET.load(Ordering::Relaxed).max(1_000_000);
+        std::thread::sleep(std::time::Duration::from_nanos(b / 4));
+        let mut r = round_state();
+        if let Some(t) = r.since { if t.elapsed().as_nanos() as u64 > ROUND_BUDGET.load(Ordering::Relaxed) { r.hung = r.stack.last().cloned().or(Some("(between evaluations)".into())); } }
+    }); });
+}
+/// A round: while the guard lives the door's `/global/busy` says one is running.
+pub struct Round(bool);
+pub fn round() -> Round {
+    if ROUND_BUDGET.load(Ordering::Relaxed) == 0 { return Round(false); }
+    let mut r = round_state();
+    if r.since.is_some() { return Round(false); }   // a round inside a round is the outer one
+    r.since = Some(std::time::Instant::now()); r.stack.clear(); r.hung = None;
+    Round(true)
+}
+impl Drop for Round {
+    fn drop(&mut self) {
+        if !self.0 { return; }
+        let mut r = round_state();
+        if let (Some(t), Some(k)) = (r.since.take(), r.hung.take()) {
+            let s = t.elapsed().as_secs_f64();
+            if r.last.as_ref().map_or(true, |(_, l)| s >= *l) { r.last = Some((k, s)); }
+        }
+        r.stack.clear();
+    }
+}
+/// What `GET /global/busy` answers, or None when no budget is set (the route is not the door's).
+pub fn busy_status() -> Option<J> {
+    let b = ROUND_BUDGET.load(Ordering::Relaxed);
+    if b == 0 { return None; }
+    let r = round_state();
+    let last = r.last.as_ref().map_or(J::Null, |(k, s)| json!({"key": k, "round_s": s}));
+    Some(match r.since {
+        Some(t) => json!({"running": true, "round_s": t.elapsed().as_secs_f64(), "key": r.stack.last(), "budget_s": b as f64 / 1e9, "last": last}),
+        None => json!({"running": false, "round_s": 0.0, "key": J::Null, "budget_s": b as f64 / 1e9, "last": last}),
+    })
 }
 
 // ---- the host: `Stats:eval` ----------------------------------------------------------------------------------------------
@@ -315,6 +375,11 @@ const WRITER: &str = "host:stats";
 static STATE: Mutex<Option<(f64, f64)>> = Mutex::new(None);   // (window_s, when the window began)
 #[cfg(feature = "store")]
 const TOP: usize = 20;
+/// The owner's getter budget in ms (`eval_budget_ms`, f64 bits; the sign bit set = unset, nothing is named).
+#[cfg(feature = "store")]
+static BUDGET: AtomicU64 = AtomicU64::new(1 << 63);
+#[cfg(feature = "store")]
+const OVER: &str = "Stats:over";
 
 #[cfg(feature = "store")]
 impl crate::host::Host {
@@ -326,6 +391,15 @@ impl crate::host::Host {
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((window_s, now));
         let props = json!({"window_s": 0.0, "top": [], "total_calls": 0, "total_ms": 0.0, "top_total": [], "life_calls": 0, "life_ms": 0.0, "reset": false, "at": now});
         self.inject_born(now, ENTITY, "Stats", props.as_object().cloned().unwrap_or_default(), WRITER, WRITER, None);
+    }
+
+    /// The owner's getter budget (the boot fact `eval_budget_ms`, unset = never called): from now on each window names, on `Stats:over`, the getter keys whose self time in it passed `ms`.
+    /// After `enable_stats` (the window is its window); the entity is born here, empty.
+    pub fn set_eval_budget_ms(&self, ms: f64) {
+        BUDGET.store(ms.to_bits(), Ordering::Relaxed);
+        let now = self.now();
+        let props = json!({"rows": [], "budget_ms": ms, "window_s": 0.0, "at": now});
+        self.inject_born(now, OVER, "Stats", props.as_object().cloned().unwrap_or_default(), WRITER, WRITER, None);
     }
 
     /// Tell the per-entity activity window to `Activity:main` every window (the same window as `Stats:eval`: `enable_stats` first). The pack `activity` must be loaded.
@@ -385,6 +459,14 @@ impl crate::host::Host {
         put("life_calls", json!(sum(&life, |r| r.calls)));
         put("life_ms", json!(ms(sum(&life, |r| r.ns))));
         put("at", json!(now));
+        let budget = f64::from_bits(BUDGET.load(Ordering::Relaxed));
+        if budget >= 0.0 {
+            let over: Vec<Row> = win.iter().filter(|r| r.kind == KIND_GETTER && r.ns as f64 / 1e6 > budget).cloned().collect();
+            let puto = |p: &str, v: J| self.inject_write(now, OVER, p, v, WRITER, WRITER);
+            puto("rows", J::Array(rows_json(&over, over.len()).as_array().cloned().unwrap_or_default().into_iter().map(|mut r| { if let Some(o) = r.as_object_mut() { o.remove("wait_ms"); o.remove("steps"); o.remove("slow"); } r }).collect()));
+            puto("window_s", json!(now - since));
+            puto("at", json!(now));
+        }
         if reset { put("reset", json!(false)); }
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((window_s, now));
     }

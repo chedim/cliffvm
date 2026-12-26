@@ -159,6 +159,12 @@ pub fn listen(st: &Store, eid: &str, req: &J) -> J {
                             (Some(_), None) => Err("no token".to_string()),
                             (Some(k), Some(t)) => crate::jwt::verify(&t, k, now).map(admin_claims),
                         } };
+                        // the one answer that never waits for the engine: what a long round is running (stats.rs, ROUND BUDGET); only with the owner's round budget set, and only for a verified caller
+                        if let (Ok(_), Some(busy)) = (&verdict, if props.get("path").and_then(|p| p.as_str()) == Some("/global/busy") && props.get("method").and_then(|m| m.as_str()) == Some("GET") { crate::stats::busy_status() } else { None }) {
+                            let body = busy.to_string();
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                            return;
+                        }
                         match verdict {
                             Ok(claims) => { if plain { props.insert("open".into(), json!(true)); }   // no secret, no check: the caller is the admin by decision (docs/auth.md)
                                 props.insert("authed".into(), json!(true)); props.insert("sub".into(), claims["sub"].clone()); props.insert("claims".into(), claims); }

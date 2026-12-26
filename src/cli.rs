@@ -161,6 +161,7 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     if let Some(n) = fact("journal_ram_max_bytes").and_then(|v| v.as_u64()) { crate::host::set_journal_ram_max_bytes(n as usize); }   // the size above which a journal line is elided in RAM (unset: never)
     if let Some(n) = fact("pending_s").and_then(|v| v.as_f64()).filter(|n| *n > 0.0) { h.set_pending_s(n); }   // how long a read of another namespace may stay pending (unset: it waits for its owner)
     { let n = |k: &str| fact(k).and_then(|v| v.as_u64()).unwrap_or(0); crate::http::set_limits(n("http_max_head"), n("http_max_body"), n("http_read_timeout_s")); }   // the door's limits (unset: none)
+    match crate::vecindex::IndexParams::from_facts(|k| fact(k).and_then(|v| v.as_u64())).and_then(|p| h.set_vector_index(p)) { Ok(()) => {}, Err(e) => { eprintln!("cliffvm: {e}"); return 2; } }   // the vector index (docs/cliffvm.md, MAPPED): all four facts or none; unset = the exact scan
     if let Some(n) = fact("warm_rows").and_then(|v| v.as_u64()) { h.set_warm_rows(n as usize); }   // how many lazy rows the warm boot loads in the background (default host::DEFAULT_WARM_ROWS; 0 = none)
     // the memory policy (docs/cliffvm.md, "Unload"): the budget, the fractions and the batch are the operator's boot facts; a fact left unnamed gets the launcher's default (10% of the machine's memory, a batch of 200, a hard line at 90%), see host.rs `MemoryConfig::with_defaults`
     let mem = host::MemoryConfig { budget_mb: fact("memory_budget_mb").and_then(|v| v.as_u64()), soft: fact("unload_soft").and_then(|v| v.as_f64()), hard: fact("unload_hard").and_then(|v| v.as_f64()), batch: fact("unload_batch").and_then(|v| v.as_u64()) }.with_defaults(host::physical_memory_bytes());
@@ -176,9 +177,11 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     if derivation { h.load_pack_dir(); } else { h.load_stored_packs(); }    // under derivation the model's packs are FILES (`<data-dir>/packs/*.c1f`, docs/field-as-derivation.md); the shipped `--root` packs win, the model's load on top. Non-derivation reads the store rows.
     if !derivation { h.load_stored_entities(); } // then every other entity the model wrote — nothing under derivation: there are no non-Pack rows
     h.rebuild();
+    if let Some(b) = fact("round_budget_s").and_then(|v| v.as_f64()).filter(|b| *b > 0.0) { crate::stats::set_round_budget_s(b); }   // the owner's round budget (unset: none): `GET /global/busy` names what a longer round is running
     // the eval accounting (stats.rs): on unless `--fact eval_stats=false`; `Stats:eval` is told every `eval_stats_window_s` (default stats::DEFAULT_WINDOW_S); needs the shipped pack `stats`
     let has_pack = h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("stats");   // the pack that declares the class
     if has_pack && fact("eval_stats") != Some(&json!(false)) { h.enable_stats(fact("eval_stats_window_s").and_then(|v| v.as_f64()).filter(|w| *w > 0.0).unwrap_or(crate::stats::DEFAULT_WINDOW_S));
+        if let Some(b) = fact("eval_budget_ms").and_then(|v| v.as_f64()).filter(|b| *b >= 0.0) { h.set_eval_budget_ms(b); }   // the owner's getter budget per window (unset: none): `Stats:over` names the getters past it
         if h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("activity") { h.enable_activity(); }   // `Activity:main`: the same window, per entity (stats.rs)
     }
     // THE BOOT PLAN (plan.rs): boot.json's steps in the order boot.c1f says. This host runs none of them itself (they are the Python

@@ -137,3 +137,80 @@ fn a_file_is_read_through_a_path_that_goes_down_and_back_up() {
     land(&mut c, &mut f);
     assert_eq!(c.docs["File:a"].props["text"], json!("hello"));
 }
+
+// ---- a ranged read: `read(path, from, len)` (bytes; a negative `from` counts from the end; a character cut by the range is dropped) ----
+
+const RANGE_PACK: &str = "PACK std 1
+File.text getter: read(this.path) if this.path else None
+File.from_n getter: this.from_n
+File.len_n getter: this.len_n
+File.piece getter: read(this.path, this.from_n, this.len_n) if this.len_n != None else (read(this.path, this.from_n) if this.from_n != None else None)
+File.nbytes getter: bytes(this.text) if this.text != None else None
+";
+
+fn piece(content: &[u8], from: J, len: J) -> J {
+    let d = dir();
+    std::fs::write(d.join("r.txt"), content).unwrap();
+    let mut f = Fields::goalgraph();
+    f.set_pack("std", RANGE_PACK).unwrap();
+    let mut c = Core::new();
+    c.store = Some(Store::io_only(d.to_str().unwrap()));
+    c.load("File:r".into(), "File".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
+    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
+    put(&mut c, &mut f, "File:r", "path", json!("r.txt"), "person");
+    if !len.is_null() { put(&mut c, &mut f, "File:r", "len_n", len, "person"); }
+    if !from.is_null() { put(&mut c, &mut f, "File:r", "from_n", from, "person"); }
+    land(&mut c, &mut f);
+    c.docs["File:r"].props["piece"].clone()
+}
+
+#[test]
+fn a_range_of_a_file_is_read_by_byte_offset_and_length() {
+    assert_eq!(piece(b"0123456789", json!(2), json!(3)), json!("234"));
+    assert_eq!(piece(b"0123456789", json!(7), J::Null), json!("789"), "no length: to the end");
+    assert_eq!(piece(b"0123456789", json!(0), json!(4)), json!("0123"));
+    assert_eq!(piece(b"0123456789", json!(8), json!(100)), json!("89"), "a length past the end stops at the end");
+}
+
+#[test]
+fn a_negative_offset_counts_from_the_end() {
+    assert_eq!(piece(b"0123456789", json!(-3), J::Null), json!("789"));
+    assert_eq!(piece(b"0123456789", json!(-4), json!(2)), json!("67"));
+    assert_eq!(piece(b"0123456789", json!(-100), json!(2)), json!("01"), "before the start: the start");
+}
+
+#[test]
+fn a_range_past_the_end_or_of_no_length_is_the_empty_text() {
+    assert_eq!(piece(b"0123456789", json!(10), json!(5)), json!(""));
+    assert_eq!(piece(b"0123456789", json!(50), J::Null), json!(""));
+    assert_eq!(piece(b"0123456789", json!(2), json!(0)), json!(""));
+}
+
+#[test]
+fn a_character_cut_by_the_range_is_dropped_not_replaced() {
+    let s = "a\u{e9}b\u{4e2d}c".as_bytes();                       // a, e-acute (2 bytes), b, a 3-byte character, c: 8 bytes
+    assert_eq!(s.len(), 8);
+    assert_eq!(piece(s, json!(2), json!(6)), json!("b\u{4e2d}c"), "starting inside e-acute: its tail byte is dropped");
+    assert_eq!(piece(s, json!(0), json!(5)), json!("a\u{e9}b"), "ending inside the 3-byte character: its head bytes are dropped");
+    assert_eq!(piece(s, json!(-4), json!(3)), json!("\u{4e2d}"), "a whole character in the middle");
+    assert_eq!(piece(s, json!(1), json!(2)), json!("\u{e9}"));
+}
+
+#[test]
+fn a_whole_file_read_is_unchanged_and_bytes_counts_utf8() {
+    let d = dir();
+    std::fs::write(d.join("w.txt"), "a\u{e9}\u{4e2d}").unwrap();
+    let (mut c, mut f) = {
+        let mut f = Fields::goalgraph();
+        f.set_pack("std", RANGE_PACK).unwrap();
+        let mut c = Core::new();
+        c.store = Some(Store::io_only(d.to_str().unwrap()));
+        (c, f)
+    };
+    c.load("File:w".into(), "File".into(), json!({}).as_object().unwrap().clone(), None, 0.0);
+    let mut s = 0; f.rebuild(&mut c, 1.0, &mut s);
+    put(&mut c, &mut f, "File:w", "path", json!("w.txt"), "person");
+    land(&mut c, &mut f);
+    assert_eq!(c.docs["File:w"].props["text"], json!("a\u{e9}\u{4e2d}"));
+    assert_eq!(c.docs["File:w"].props["nbytes"], json!(6));
+}

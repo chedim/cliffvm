@@ -126,3 +126,62 @@ docs/cliffvm.md (the section on constructors) adds one form beside `<entity> = C
 - Refused with a reason, nothing made: `cls` not a non-empty text, `props` not a dict, an Error value in either. `make` with other than two arguments is an error when the pack loads. `make(...)` is only the right of `<entity> = ...`: anywhere else it is not a function.
 - The class is NOT derived from the eid (`os::Process:x`): a target under another prefix is already stamped `parents: ['cls:<cls>']`, so the class is always the one written.
 - Tests: `cliffvm:tests/constructors_1143.rs` (`a_seat_class_is_born_from_a_text_and_a_dict` and its neighbours), `cliffvm:tests/foreign_write_1143.rs` (`a_birth_from_values_goes_to_the_owner_as_one_write_with_every_property`).
+
+## A ranged file read: `read(path, from, len)` and `bytes(text)` (cliffvm `src/drivers.rs` `read_range`, `src/vm.rs` `fs_request`, `src/expr.rs`), #1143
+
+docs/cliffvm.md (where `File:` reads are told), docs/c1f-stdlib.md (the host functions) and the help page `c1f.md` say what the code does now:
+
+- `read(path)` is unchanged: the whole file as text. `read(path, from)` and `read(path, from, len)` read a RANGE, still asked like a query (the field reads the pending null until the answer lands, the disk is never waited for):
+  `from` is a byte offset (a negative one counts from the end of the file; before the start it is the start), `len` a number of bytes (absent or None: to the end of the file; a negative one is an error). Only the range is read from the disk, so a file of any size can be read piece by piece.
+- A range past the end is the empty text. A character the range cuts, at its start or its end, is DROPPED (never replaced), so a reader that goes on from the byte after the last whole line it took never meets half a character.
+- Each range is its own read (the key holds the path, `from` and `len`): two ranges of one file are two answers.
+- `bytes(text)`: the number of UTF-8 bytes of a text (`len` counts characters), the number a reader adds to its offset.
+- Tests: `cliffvm:tests/drivers_fs_proc.rs` (`a_range_of_a_file_is_read_by_byte_offset_and_length`, `a_negative_offset_counts_from_the_end`, `a_range_past_the_end_or_of_no_length_is_the_empty_text`, `a_character_cut_by_the_range_is_dropped_not_replaced`, `a_whole_file_read_is_unchanged_and_bytes_counts_utf8`).
+
+## 5. The vector index (cliffvm commit "vecstore: near over a graph index, opt-in")
+
+docs/cliffvm.md, the MAPPED paragraph: add that `near` is the exact scan of every row (cost linear in the class), unless the owner sets the four boot facts
+`vector_index_from`, `vector_index_m`, `vector_index_ef_build`, `vector_index_ef` (all four or none; no default: the numbers are proposals awaiting the operator).
+A class of at least `vector_index_from` vectors is then answered from an in-RAM HNSW graph (approximate: `tests/vecindex_1143.rs` prints the recall against the scan); smaller classes keep the exact scan.
+Nothing on disk changes. Add the four facts to the Boot facts table.
+
+## Cost visible by default: `Stats:eval` is already always on; the getter budget `Stats:over` (cliffvm `src/stats.rs`, `src/cli.rs`), #1143
+
+- `Stats:eval` (the top spenders by (kind, class, prop, pack): calls, self ms) is ALREADY a standing entity: on by default (`--fact eval_stats=false` turns it off), its cost measured at about 125 ns per evaluation
+  (`overhead_report`, `cliffvm:tests/eval_stats_1143.rs`); nothing to flip. docs/cliffvm.md "Eval accounting" keeps saying so.
+- NEW, owner-set, unset = off: the boot fact `eval_budget_ms` (a number of milliseconds). The window is the one the owner already sets, `eval_stats_window_s`. At the end of every window, each GETTER key whose total self time in
+  that window passed the budget is named on the entity `Stats:over` (class `Stats`, declared by the pack `stats` like `Stats:eval`, born by the host only when the budget is set; written by `host:stats`, heard, not journalled):
+  `rows` (`[{class, prop, pack, kind, calls, ms}]`, the keys over the budget, the most ms first; `[]` when none), `budget_ms`, `window_s`, `at`. A window with no key over writes `rows = []`, so the entity says the last window was clean.
+  Setters are counted in `Stats:eval` but have no budget (the budget is for getters, a setter's time is its reaction's work). Test: `cliffvm:tests/stats_over_1143.rs`.
+
+## `on-load`: a setter that also hears the first value of a getter after a load (cliffvm `src/syntax.rs`, `src/fields.rs` `emit_getter`), #1143
+
+What the engine does, measured (`cliffvm:tests/setter_on_load_1143.rs`): an `on-setter` on a getter fires when the getter's value CHANGES. An entity born while the engine runs (`Host::born`, a setter's constructor) already fires it for the
+first value when its WHEN holds. An entity LOADED from the store (a restart, a return from eviction) does not: the first value a getter gets after a load is not a change (the row held it), so no setter hears it. That is by design
+(a restore runs no setter: `cron-boot`, every `Boot.started` effect would otherwise run again) and it is why the embed queue's `embed-gone` never fired for a queue made from the store (`embed.c1f`, membrane 066fd836).
+The default is NOT changed (every restart would re-run every setter whose WHEN holds). The opt-in is the setter's own header:
+
+- `<Class>.<prop> on-load <name>:` is an `on-setter` that ALSO runs once for the first value its getter takes after the entity is loaded (restart or return from eviction) when its WHEN holds. After that it is a plain `on-setter`.
+  The other setters on the property stay quiet at a load. `on-load` belongs on a getter's property (a property that is stored, not computed, has no "first value after a load"; the setter then is an ordinary one).
+- docs/cliffvm.md (setters) and docs/c1f-stdlib.md (the header forms) add the line; `embed.c1f` can then declare `EmbedQueue.gone on-load embed-gone:` and drop the `FOR a IN ... gone` seed in `embed-seed`.
+
+## `instances`, `ordered`, `by_value`, `count_by` over entities the engine EVICTED (cliffvm `src/vm.rs` `Core::evicted`, `native_call`), #1143
+
+docs/cliffvm.md (LAZY LOAD, the `instances` paragraph) says "for a LAZY class only the entities that are LOADED". That was also true of an entity the memory policy had taken out (Eager unload): the pack could not tell why a class listed fewer
+entities than the store holds (membrane `ChatView.msgs = ordered('Chat','at',True,200)` answered 0 rows while the messages were evicted). What the engine does now:
+- An entity the engine UNLOADS (`Core::unload`) is remembered with its class and `parents` in `Core::evicted` until it loads again (a reference, a write, a read of it) or is deleted. `instances('<Class>')` (and so `ordered`, `by_value`,
+  `count_by`, the `MVia::Class` reads) lists the loaded entities AND the evicted ones whose eid class, or a kind in the `parents` they had, is `<Class>`. A read of a property of an evicted one is the lazy load that exists already (the getter
+  is evaluated again once the row is back), so `ordered('Chat', 'at', True, 200)` ends with the right 200: it loads the rows of the class it must compare, which the policy may evict again (a cost, not a wrong answer).
+- NOT changed: a stored entity that was never loaded in this run (a lazy class nobody referenced) is still listed only once loaded: nothing is known of its kinds without reading its row (`Core::unloaded` holds the eid class only);
+  declare the class RESIDENT or ask the store (`sql(...)`) for it. The root `instances('Entity')` stays the LOADED entities (the policy picks its coldest from it).
+- Tests: `cliffvm:tests/evicted_instances_1143.rs`.
+
+## A hang reports itself: `round_budget_s` and `GET /global/busy` (cliffvm `src/stats.rs`, `src/http.rs`, `src/cli.rs`), #1143
+
+What the door does when the engine thread is saturated (measured by reading the code, `cliffvm:tests/round_busy_1143.rs` shows the new path): the door's connection threads accept, read the request and verify the token on their own, then hand the
+`Request:<n>` to the engine thread through the inbound queue; the ANSWER is a pack's getter, so while one round runs nothing is answered (`/global/health` too: its getter waits its turn). There was no read-only path that does not need the engine.
+- The boot fact `round_budget_s` (the owner's number of seconds, unset = off) starts ONE watcher thread. While a round runs longer than that, the watcher keeps what is running: the innermost getter or setter that is open
+  (`kind Class.prop eid`) and for how long. The accounting keeps a stack of the open evaluations only while the budget is set (unset: the accounting is exactly as before).
+- `GET /global/busy` is answered BY THE DOOR'S CONNECTION THREAD (after the same token check as any request, never the engine): `{running, round_s, key, budget_s, last}` where `running` is whether a round is open now, `round_s` its age,
+  `key` the innermost open evaluation, `last` the longest round that passed the budget since the start (`{key, round_s}`) or null. With no budget set the route is not the door's: the request goes to the engine like any other.
+- Tests: `cliffvm:tests/round_busy_1143.rs`.

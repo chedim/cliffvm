@@ -816,6 +816,8 @@ impl Host {
         for (eid, ns) in todo { let rev = self.fwd_next.fetch_add(1, Ordering::SeqCst) as f64; self.feed_val(&eid, crate::fields::LinkVal::Refused(format!("{ns} is not connected")), rev); }
         any
     }
+    /// The boot facts `vector_index_*` (`vecindex::IndexParams`): the classes that have enough vectors get their graph now, the others when they grow to it. None: the exact scan.
+    pub fn set_vector_index(&self, p: Option<crate::vecindex::IndexParams>) -> Result<(), String> { self.eng().0.vectors.set_index(p) }
     /// The time a read of another namespace may stay pending (seconds): the owner's number (the fact `pending_s`); unset, a pending read waits for its owner.
     pub fn set_pending_s(&self, seconds: f64) { self.eng().0.pending_s = Some(seconds); }
     /// A read of a namespace that IS linked and stays pending past its time (`Core::pending_s`, or the entity's `wait_s` when larger) reads `refused: timeout: ...` from then on and its readers run again; the owner's value replaces it.
@@ -927,7 +929,7 @@ impl Host {
             };
             if let Some(m) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.retain(|k, _| !gone(k)); }   // a retired row is not written back
             let doomed: Vec<String> = { crate::span!("retire_scan"); let mut g = self.eng(); crate::gauge!("docs", g.0.docs.len());
-                g.0.unloaded.retain(|k, _| !gone(k));   // a stored child that was never loaded is deleted with the rest, and does not wait to load
+                g.0.unloaded.retain(|k, _| !gone(k)); g.0.evicted.retain(|k, _| !gone(k));   // a stored child that was never loaded is deleted with the rest, and does not wait to load
                 g.0.docs.keys().filter(|k| gone(k)).cloned().collect() };
             let mut g = self.eng(); let (core, f, seq) = &mut *g; f.remove_many(core, &NullHost, &doomed, ts, seq);
         }

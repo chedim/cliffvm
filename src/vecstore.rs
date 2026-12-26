@@ -3,7 +3,21 @@
 //!
 //! CPU only: brute force, a fixed summation order, so one device gives the same answer for the same inputs (stable, which early cutoff needs); another device may differ in the
 //! last bits (no promise), and ties break by eid.
+//!
+//! WHAT `near` DOES. The exact scan: every row of the class is scored (cosine, four lanes in a fixed order) and the `k` best are kept, ties by eid. Its cost grows
+//! with the class (about 4,900 rows of 1024 numbers cost one pass over 10 MB per call, and a recall calls it many times).
+//!
+//! THE INDEX (#1143, opt-in, `vecindex.rs`; the boot facts below are PROPOSALS, not approved, and have no default). Four boot facts together turn it on:
+//! `vector_index_from` (a class with at least that many vectors is indexed; below it `near` stays the exact scan, unchanged), `vector_index_m` (the graph degree),
+//! `vector_index_ef_build` and `vector_index_ef` (how wide the build and the query search). With none of them the engine does what it did before; with only some it
+//! refuses to start (no value is guessed). The index is a hierarchical navigable small-world graph (HNSW) over the class's rows, kept in RAM beside the matrix
+//! (the matrix, `c_vectors` and the journal are untouched: a restart rebuilds the graph from the rows as they load). A put inserts, a removal unlinks, so vectors that
+//! land one by one and entities that are retired need no rebuild. `near` over an indexed class is APPROXIMATE (it returns the exact best among the candidates the
+//! graph reaches, scores computed as the scan computes them; the measured recall is in `tests/vecindex_1143.rs`); it is as deterministic as the scan (a node's level
+//! is a hash of its eid, no random numbers). Once built the index stays until the class is empty.
 use std::collections::{BTreeMap, HashMap};
+pub use crate::vecindex::IndexParams;
+use crate::vecindex::{Hnsw, Rows};
 
 /// The compact form of a `v` in flight (a write, a journal line): `{"$f16": "<base64 of the f16 bytes, little endian>"}`.
 pub const COMPACT_KEY: &str = "$f16";
@@ -89,23 +103,46 @@ pub struct ClassVecs {
     data: Vec<u16>,
     norms: Vec<f32>,
     at: HashMap<String, usize>,
+    /// the owner's index numbers (set by the store) and the graph, once the class has `from` vectors; it stays until the class is empty
+    want: Option<IndexParams>,
+    index: Option<Hnsw>,
 }
 
 fn norm_of(row: &[u16]) -> f32 { let mut s = 0f32; for h in row { let v = f16_to_f32(*h); s += v * v; } s.sqrt() }
 
 impl ClassVecs {
     pub fn len(&self) -> usize { self.eids.len() }
-    pub fn bytes(&self) -> usize { self.data.len() * 2 + self.norms.len() * 4 + self.eids.iter().map(|e| e.len() + 48).sum::<usize>() }
+    pub fn bytes(&self) -> usize { self.index.as_ref().map_or(0, |x| x.bytes()) + self.data.len() * 2 + self.norms.len() * 4 + self.eids.iter().map(|e| e.len() + 48).sum::<usize>() }
     pub fn row(&self, eid: &str) -> Option<&[u16]> { self.at.get(eid).map(|i| &self.data[i * self.dim..(i + 1) * self.dim]) }
     fn put(&mut self, eid: &str, words: &[u16]) {
         let n = norm_of(words);
         match self.at.get(eid) {
-            Some(&i) => { self.data[i * self.dim..(i + 1) * self.dim].copy_from_slice(words); self.norms[i] = n; }
-            None => { self.at.insert(eid.to_string(), self.eids.len()); self.eids.push(eid.to_string()); self.data.extend_from_slice(words); self.norms.push(n); }
+            Some(&i) if self.index.is_none() => { self.data[i * self.dim..(i + 1) * self.dim].copy_from_slice(words); self.norms[i] = n; }
+            Some(_) => { let dim = self.dim; self.remove(eid); self.dim = dim; self.put(eid, words); }   // an indexed row that changes leaves the graph and comes back
+            None => {
+                self.at.insert(eid.to_string(), self.eids.len()); self.eids.push(eid.to_string()); self.data.extend_from_slice(words); self.norms.push(n);
+                self.index_last();
+            }
         }
     }
+    /// The class has the index numbers: link the last row, or build the graph from all the rows once the class has `from` of them.
+    fn index_last(&mut self) {
+        let Some(p) = self.want else { return };
+        if self.index.is_none() && self.eids.len() >= p.from { self.build(); return; }
+        let i = self.eids.len() - 1;
+        if let Some(ix) = self.index.as_mut() { ix.insert(&Rows { data: &self.data, norms: &self.norms, dim: self.dim }, i, &self.eids[i]); }
+    }
+    fn build(&mut self) {
+        let Some(p) = self.want else { return };
+        let mut ix = Hnsw::new(p);
+        for i in 0..self.eids.len() { ix.insert(&Rows { data: &self.data, norms: &self.norms, dim: self.dim }, i, &self.eids[i]); }
+        self.index = Some(ix);
+    }
+    pub fn indexed(&self) -> bool { self.index.is_some() }
     fn remove(&mut self, eid: &str) -> bool {
-        let Some(i) = self.at.remove(eid) else { return false };
+        let Some(&i) = self.at.get(eid) else { return false };
+        if let Some(ix) = self.index.as_mut() { ix.remove(&Rows { data: &self.data, norms: &self.norms, dim: self.dim }, i); }
+        self.at.remove(eid);
         let last = self.eids.len() - 1;
         if i != last {
             let (a, b) = (i * self.dim, last * self.dim);
@@ -115,38 +152,54 @@ impl ClassVecs {
             self.at.insert(self.eids[i].clone(), i);
         }
         self.eids.pop(); self.norms.pop(); self.data.truncate(last * self.dim);
-        if self.eids.is_empty() { self.dim = 0; }   // the last vector left: the class forgets its dimension (the next first vector fixes it again)
+        if self.eids.is_empty() { self.dim = 0; self.index = None; }   // the last vector left: the class forgets its dimension (the next first vector fixes it again)
         true
     }
-    /// The `k` nearest by cosine, best first, ties by eid. `q` has this class's dimension and a non-zero norm (the caller checks).
+    /// The `k` nearest by cosine, best first, ties by eid. `q` has this class's dimension and a non-zero norm (the caller checks). An indexed class reads the graph's candidates
+    /// (approximate: `tests/vecindex_1143.rs` measures it), any other class scans every row (`near_exact`).
     pub fn near(&self, q: &[f32], k: usize) -> Vec<(String, f32)> {
+        let Some(ix) = &self.index else { return self.near_exact(q, k) };
+        let qn = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let rows = Rows { data: &self.data, norms: &self.norms, dim: self.dim };
+        let mut scored: Vec<(f32, usize)> = ix.search(&rows, q, qn, k).into_iter().map(|i| (crate::vecindex::dot(&self.data[i * self.dim..(i + 1) * self.dim], q) / (self.norms[i].max(1e-12) * qn), i)).collect();
+        self.best(&mut scored, k)
+    }
+    /// The exact scan of every row (what `near` was before the index, and still is for a class without one).
+    pub fn near_exact(&self, q: &[f32], k: usize) -> Vec<(String, f32)> {
         let qn = q.iter().map(|x| x * x).sum::<f32>().sqrt();
         let mut scored: Vec<(f32, usize)> = Vec::with_capacity(self.eids.len());
         for (i, row) in self.data.chunks_exact(self.dim).enumerate() {
-            // four lanes in a fixed order: the same inputs give the same bits on one device
-            let mut lane = [0f32; 4];
-            for (c, h) in row.chunks(4).zip(q.chunks(4)) { for j in 0..c.len() { lane[j] += f16_to_f32(c[j]) * h[j]; } }
-            let d = (lane[0] + lane[1]) + (lane[2] + lane[3]);
-            scored.push((d / (self.norms[i].max(1e-12) * qn), i));
+            scored.push((crate::vecindex::dot(row, q) / (self.norms[i].max(1e-12) * qn), i));   // four lanes in a fixed order: the same inputs give the same bits on one device
         }
+        self.best(&mut scored, k)
+    }
+    fn best(&self, scored: &mut Vec<(f32, usize)>, k: usize) -> Vec<(String, f32)> {
         let by = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then_with(|| self.eids[a.1].cmp(&self.eids[b.1]));
         let k = k.min(scored.len());
         if k < scored.len() { scored.select_nth_unstable_by(k - 1, by); scored.truncate(k); }
         scored.sort_by(by);
-        scored.into_iter().map(|(s, i)| (self.eids[i].clone(), s)).collect()
+        scored.iter().map(|(s, i)| (self.eids[*i].clone(), *s)).collect()
     }
 }
 
 #[derive(Default)]
-pub struct VecStores { pub classes: BTreeMap<String, ClassVecs> }
+pub struct VecStores { pub classes: BTreeMap<String, ClassVecs>, index: Option<IndexParams> }
 
 impl VecStores {
+    /// The owner's index numbers (None: no index, the exact scan everywhere). A class that already has `from` vectors gets its graph now.
+    pub fn set_index(&mut self, p: Option<IndexParams>) -> Result<(), String> {
+        if let Some(p) = &p { p.check()?; }
+        self.index = p;
+        for c in self.classes.values_mut() { c.want = p; c.index = None; if let Some(p) = p { if c.eids.len() >= p.from { c.build(); } } }
+        Ok(())
+    }
     pub fn class(&self, cls: &str) -> Option<&ClassVecs> { self.classes.get(cls) }
     pub fn dim(&self, cls: &str) -> Option<usize> { self.classes.get(cls).map(|c| c.dim).filter(|d| *d > 0) }
     pub fn get(&self, cls: &str, eid: &str) -> Option<&[u16]> { self.classes.get(cls)?.row(eid) }
     /// Store `words` as `eid`'s vector. The first vector of a class fixes its dimension; another length is refused.
     pub fn put(&mut self, cls: &str, eid: &str, words: &[u16]) -> Result<(), String> {
-        let c = self.classes.entry(cls.to_string()).or_default();
+        let want = self.index;
+        let c = self.classes.entry(cls.to_string()).or_insert_with(|| ClassVecs { want, ..Default::default() });
         if c.dim == 0 { c.dim = words.len(); }
         if words.len() != c.dim { return Err(format!("{eid}.v has {} numbers but the vectors of {cls} have {} (the first vector written fixes the dimension)", words.len(), c.dim)); }
         c.put(eid, words);

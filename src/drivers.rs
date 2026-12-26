@@ -42,15 +42,40 @@ fn mtime(m: &std::fs::Metadata) -> J {
 }
 fn kind(m: &std::fs::Metadata) -> &'static str { if m.is_dir() { "dir" } else if m.is_file() { "file" } else { "other" } }
 
-/// A getter's `read` / `listdir` / `stat`.
-pub fn request(st: &Store, asker: &str, f: &str, path: &str) -> Poll {
+/// The part of a file a ranged `read(path, from, len)` asks for: `from` a byte offset (negative: counted from the end, before the start: the start), `len` a number of bytes (None: to the end).
+/// A range past the end is the empty text.
+pub type Range = (i64, Option<u64>);
+
+/// The text of a range's bytes: a character the range cut at either end is dropped (never replaced), so a reader that goes on from the end of the lines it took never meets half a character.
+fn cut_text(mut b: &[u8]) -> String {
+    while let Some((c, rest)) = b.split_first() { if c & 0xC0 == 0x80 { b = rest } else { break } }   // the tail of a character cut at the start
+    match std::str::from_utf8(b) {
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned(),   // the head of a character cut at the end
+        _ => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+fn read_range(p: &Path, (from, len): Range) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p)?;
+    let n = f.metadata()?.len();
+    let from = if from < 0 { n.saturating_sub(from.unsigned_abs()) } else { (from as u64).min(n) };
+    f.seek(SeekFrom::Start(from))?;
+    let want = len.map_or(n - from, |l| l.min(n - from));
+    let mut buf = Vec::with_capacity(want as usize);
+    f.take(want).read_to_end(&mut buf)?;
+    Ok(cut_text(&buf))
+}
+
+/// A getter's `read` / `listdir` / `stat` (`range`: only for `read`).
+pub fn request(st: &Store, asker: &str, f: &str, path: &str, range: Option<Range>) -> Poll {
     let p = resolve(&st.dir, path);
-    let key = format!("\u{2}{}\u{0}{}", f, p.display());
+    let key = key(st, f, path, range);
     let f = f.to_string();
     st.request_job(asker, key, false, Box::new(move || -> Result<Vec<J>, String> {
         {
             match f.as_str() {
-                "read" => std::fs::read_to_string(&p).map(|t| vec![J::String(t)]).map_err(|e| format!("read {}: {}", p.display(), e)),
+                "read" => match range { Some(r) => read_range(&p, r), None => std::fs::read_to_string(&p) }.map(|t| vec![J::String(t)]).map_err(|e| format!("read {}: {}", p.display(), e)),
                 "listdir" => {
                     let mut out = vec![];
                     for e in std::fs::read_dir(&p).map_err(|e| format!("listdir {}: {}", p.display(), e))? {
@@ -69,7 +94,10 @@ pub fn request(st: &Store, asker: &str, f: &str, path: &str) -> Poll {
         }
     }))
 }
-pub fn key(st: &Store, f: &str, path: &str) -> String { format!("\u{2}{}\u{0}{}", f, resolve(&st.dir, path).display()) }
+pub fn key(st: &Store, f: &str, path: &str, range: Option<Range>) -> String {
+    let r = range.map(|(from, len)| format!("\u{0}{}\u{0}{}", from, len.map_or(String::new(), |l| l.to_string()))).unwrap_or_default();
+    format!("\u{2}{}\u{0}{}{}", f, resolve(&st.dir, path).display(), r)
+}
 
 pub(crate) fn receipt(id: &J, rc: i64, head: String, extra: Map<String, J>) -> J {
     let mut m = Map::new();
