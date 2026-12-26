@@ -2285,6 +2285,7 @@ impl Fields {
     /// A round: the queued writes run (getters marked, setters fired); when the queue is empty, the dirty getters
     /// recalculate, lowest level first, and a changed value is written (which can queue more). Until both are empty.
     fn run(&mut self, core: &mut Core, host: &dyn Host, mut work: VecDeque<Write>, now: f64, seq: &mut i64) {
+        let _round = crate::stats::round();   // the owner's round budget (stats.rs): while this round runs, the door can say what it is running
         crate::span!("run");
         core.last_now = now;
         // the round's cause: stamped on each signal (docs/signals.md). A round that starts from a write takes its writer; a

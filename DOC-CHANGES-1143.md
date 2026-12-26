@@ -175,3 +175,13 @@ entities than the store holds (membrane `ChatView.msgs = ordered('Chat','at',Tru
 - NOT changed: a stored entity that was never loaded in this run (a lazy class nobody referenced) is still listed only once loaded: nothing is known of its kinds without reading its row (`Core::unloaded` holds the eid class only);
   declare the class RESIDENT or ask the store (`sql(...)`) for it. The root `instances('Entity')` stays the LOADED entities (the policy picks its coldest from it).
 - Tests: `cliffvm:tests/evicted_instances_1143.rs`.
+
+## A hang reports itself: `round_budget_s` and `GET /global/busy` (cliffvm `src/stats.rs`, `src/http.rs`, `src/cli.rs`), #1143
+
+What the door does when the engine thread is saturated (measured by reading the code, `cliffvm:tests/round_busy_1143.rs` shows the new path): the door's connection threads accept, read the request and verify the token on their own, then hand the
+`Request:<n>` to the engine thread through the inbound queue; the ANSWER is a pack's getter, so while one round runs nothing is answered (`/global/health` too: its getter waits its turn). There was no read-only path that does not need the engine.
+- The boot fact `round_budget_s` (the owner's number of seconds, unset = off) starts ONE watcher thread. While a round runs longer than that, the watcher keeps what is running: the innermost getter or setter that is open
+  (`kind Class.prop eid`) and for how long. The accounting keeps a stack of the open evaluations only while the budget is set (unset: the accounting is exactly as before).
+- `GET /global/busy` is answered BY THE DOOR'S CONNECTION THREAD (after the same token check as any request, never the engine): `{running, round_s, key, budget_s, last}` where `running` is whether a round is open now, `round_s` its age,
+  `key` the innermost open evaluation, `last` the longest round that passed the budget since the start (`{key, round_s}`) or null. With no budget set the route is not the door's: the request goes to the engine like any other.
+- Tests: `cliffvm:tests/round_busy_1143.rs`.

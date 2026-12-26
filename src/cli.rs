@@ -177,6 +177,7 @@ pub fn run_with(r: &RunArgs, stop: &AtomicBool, on_up: &dyn Fn(&str, u64)) -> i3
     if derivation { h.load_pack_dir(); } else { h.load_stored_packs(); }    // under derivation the model's packs are FILES (`<data-dir>/packs/*.c1f`, docs/field-as-derivation.md); the shipped `--root` packs win, the model's load on top. Non-derivation reads the store rows.
     if !derivation { h.load_stored_entities(); } // then every other entity the model wrote — nothing under derivation: there are no non-Pack rows
     h.rebuild();
+    if let Some(b) = fact("round_budget_s").and_then(|v| v.as_f64()).filter(|b| *b > 0.0) { crate::stats::set_round_budget_s(b); }   // the owner's round budget (unset: none): `GET /global/busy` names what a longer round is running
     // the eval accounting (stats.rs): on unless `--fact eval_stats=false`; `Stats:eval` is told every `eval_stats_window_s` (default stats::DEFAULT_WINDOW_S); needs the shipped pack `stats`
     let has_pack = h.engine().lock().unwrap_or_else(|e| e.into_inner()).1.has_pack("stats");   // the pack that declares the class
     if has_pack && fact("eval_stats") != Some(&json!(false)) { h.enable_stats(fact("eval_stats_window_s").and_then(|v| v.as_f64()).filter(|w| *w > 0.0).unwrap_or(crate::stats::DEFAULT_WINDOW_S));
