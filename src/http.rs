@@ -111,8 +111,14 @@ fn read_request(s: &mut TcpStream) -> Option<(Map<String, J>, Vec<u8>)> {
 
 /// NO USERS in this release (operator 2026-11-14): a token that passed every check (signature, exp, nbf, ...) is THE ADMIN, whatever its `sub` says; the packs see
 /// `sub` and `name` as `admin`. (The checks are `jwt::verify`'s and are untouched; only the identity is replaced, after them.)
+/// The token's own `sub` is kept as the claim `label`: a LABEL, not a right (a pack may name who spoke by it; the rights stay the admin's). It is not kept when it is
+/// `admin`, or a seat's or a peer's own id (`seat:`, `peer:`): those are the seat's machinery, not a name.
 fn admin_claims(mut claims: J) -> J {
-    if let Some(m) = claims.as_object_mut() { m.insert("sub".into(), json!(crate::admin::SUB)); m.insert("name".into(), json!(crate::admin::SUB)); }
+    let label = claims.get("sub").and_then(|s| s.as_str()).filter(|s| *s != crate::admin::SUB && !s.starts_with("seat:") && !s.starts_with("peer:")).map(str::to_string);
+    if let Some(m) = claims.as_object_mut() {
+        m.insert("sub".into(), json!(crate::admin::SUB)); m.insert("name".into(), json!(crate::admin::SUB));
+        if let Some(l) = label { m.insert("label".into(), json!(l)); }
+    }
     claims
 }
 
