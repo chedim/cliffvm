@@ -413,7 +413,7 @@ fn kinds_compatible(a: &str, b: &str) -> bool { a == b || (a == "Error" && !VALU
 /// (keep in step with `call`: a test reads its arms)
 pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
-    "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
+    "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "bytes", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
     "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
@@ -1341,6 +1341,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let (t, from, to) = (text_of(&a[0])?, text_of(&a[1])?, text_of(&a[2])?);
             Ok(V::Str(if from.is_empty() { t } else { t.replace(&from, &to) }))
         }
+        "bytes" => { argn(1)?; match &a[0] { V::Str(t) => Ok(V::Int(t.len() as i64)), v => Err(format!("bytes(x) takes a text, got a {}", kind_word(v))) } }
         "startswith" => { argn(2)?; Ok(V::Bool(text_of(&a[0])?.starts_with(&text_of(&a[1])?))) }
         "endswith" => { argn(2)?; Ok(V::Bool(text_of(&a[0])?.ends_with(&text_of(&a[1])?))) }
         "lines" => { argn(1)?; Ok(V::List(text_of(&a[0])?.lines().map(|l| V::Str(l.to_string())).collect())) }
@@ -1696,7 +1697,7 @@ fn is_kind(v: &V, name: &str, w: &dyn World) -> bool {
 }
 
 /// The kind of a value as a reader says it: a number is a number whether it has a fraction or not.
-fn kind_word(v: &V) -> &'static str { match v { V::Int(_) | V::Float(_) => "number", _ => kind_of(v) } }
+pub(crate) fn kind_word(v: &V) -> &'static str { match v { V::Int(_) | V::Float(_) => "number", _ => kind_of(v) } }
 
 fn kind_of(v: &V) -> &'static str {
     match v { V::None | V::Nil(_) => "none", V::Error(_) => "error", V::Bool(_) => "bool", V::Int(_) => "int", V::Float(_) => "float", V::Str(_) => "text",

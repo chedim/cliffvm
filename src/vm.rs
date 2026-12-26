@@ -1533,17 +1533,26 @@ impl Core {
     /// read.
     pub fn fs_request(&self, asker: &str, f: &str, a: &[V]) -> (Result<V, String>, Option<String>) {
         let Some(V::Str(path)) = a.first() else { return (Err(format!("{}(path): a path", f)), None) };
+        let range = match (f, a.len()) {
+            (_, 1) => None,
+            ("read", 2 | 3) => {
+                let from = match &a[1] { V::Int(i) => *i, v => return (Err(format!("read(path, from, len): from is a whole number of bytes, got a {}", expr::kind_word(v))), None) };
+                let len = match a.get(2) { None | Some(V::None) => None, Some(V::Int(l)) if *l >= 0 => Some(*l as u64), Some(v) => return (Err(format!("read(path, from, len): len is a non-negative whole number of bytes, got a {}", expr::kind_word(v))), None) };
+                Some((from, len))
+            }
+            _ => return (Err(format!("{}(path): takes a path{}", f, if f == "read" { " and, to read a range, the byte offset and the length" } else { "" })), None),
+        };
         #[cfg(feature = "store")]
         {
             let Some(st) = &self.store else { return (Err(format!("{}: no drivers attached to this field", f)), None) };
-            let k = crate::store::scoped(asker, &crate::drivers::key(st, f, path));
-            match crate::drivers::request(st, asker, f, path) {
+            let k = crate::store::scoped(asker, &crate::drivers::key(st, f, path, range));
+            match crate::drivers::request(st, asker, f, path, range) {
                 crate::store::Poll::Ready(r) => (r.map(|mut rows| rows.pop().map(|j| expr::from_json(&j)).unwrap_or(V::None)), Some(k)),
                 crate::store::Poll::Pending => (Ok(V::pending(format!("{}({})", f, path))), Some(k)),
             }
         }
         #[cfg(not(feature = "store"))]
-        { let _ = (asker, path); (Err(format!("{}: this build has no drivers", f)), None) }
+        { let _ = (asker, path, range); (Err(format!("{}: this build has no drivers", f)), None) }
     }
 
     /// The drivers' effects' receipts since the last round: (entity, verb, receipt).

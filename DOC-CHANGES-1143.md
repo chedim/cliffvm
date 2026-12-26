@@ -126,3 +126,14 @@ docs/cliffvm.md (the section on constructors) adds one form beside `<entity> = C
 - Refused with a reason, nothing made: `cls` not a non-empty text, `props` not a dict, an Error value in either. `make` with other than two arguments is an error when the pack loads. `make(...)` is only the right of `<entity> = ...`: anywhere else it is not a function.
 - The class is NOT derived from the eid (`os::Process:x`): a target under another prefix is already stamped `parents: ['cls:<cls>']`, so the class is always the one written.
 - Tests: `cliffvm:tests/constructors_1143.rs` (`a_seat_class_is_born_from_a_text_and_a_dict` and its neighbours), `cliffvm:tests/foreign_write_1143.rs` (`a_birth_from_values_goes_to_the_owner_as_one_write_with_every_property`).
+
+## A ranged file read: `read(path, from, len)` and `bytes(text)` (cliffvm `src/drivers.rs` `read_range`, `src/vm.rs` `fs_request`, `src/expr.rs`), #1143
+
+docs/cliffvm.md (where `File:` reads are told), docs/c1f-stdlib.md (the host functions) and the help page `c1f.md` say what the code does now:
+
+- `read(path)` is unchanged: the whole file as text. `read(path, from)` and `read(path, from, len)` read a RANGE, still asked like a query (the field reads the pending null until the answer lands, the disk is never waited for):
+  `from` is a byte offset (a negative one counts from the end of the file; before the start it is the start), `len` a number of bytes (absent or None: to the end of the file; a negative one is an error). Only the range is read from the disk, so a file of any size can be read piece by piece.
+- A range past the end is the empty text. A character the range cuts, at its start or its end, is DROPPED (never replaced), so a reader that goes on from the byte after the last whole line it took never meets half a character.
+- Each range is its own read (the key holds the path, `from` and `len`): two ranges of one file are two answers.
+- `bytes(text)`: the number of UTF-8 bytes of a text (`len` counts characters), the number a reader adds to its offset.
+- Tests: `cliffvm:tests/drivers_fs_proc.rs` (`a_range_of_a_file_is_read_by_byte_offset_and_length`, `a_negative_offset_counts_from_the_end`, `a_range_past_the_end_or_of_no_length_is_the_empty_text`, `a_character_cut_by_the_range_is_dropped_not_replaced`, `a_whole_file_read_is_unchanged_and_bytes_counts_utf8`).
