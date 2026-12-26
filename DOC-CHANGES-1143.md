@@ -102,3 +102,17 @@ Every `peers` entry and every `routes` entry says `v2: {queue_bytes, window, rea
 The bridge a route starts gets `--queue-bytes --window --stall-s --reassembly-bytes` and no table flags. A peer that speaks only 1 fails the hello and never shows as `up`. Tests: `cliffvm:tests/peers_v2_1143.rs`
 (`a_peer_that_speaks_only_version_1_is_refused`, `an_entry_without_v2_is_an_error_that_names_it`), `cliffvm:tests/peers_grants_1143.rs`; the v1 tests (reclaim, spill, scale) are gone.
 For the docs of the membrane repository: `docs/graph-link.md` section 18 loses the cell table, `slots`/`key_cap`/`val_cap`/`spins`/`depth` and the v1 fallback, and names the `v2` object of an entry.
+
+## The link publishes the news: a change log, one cursor per link (cliffvm `src/changelog.rs`, `src/peers.rs`), #1143
+
+docs/graph-link.md (the section on the seat as the owner of a v2 link) says what the code does now:
+
+- The engine keeps ONE numbered change log of the entities whose properties changed (a birth or load, a write that changes a value, a removal, a class set, a port value given or withdrawn); a write of the value an entity already holds is not logged.
+  The empty id is the entry for "the set of exported classes may have changed" (a pack was loaded or dropped).
+- Every v2 link is a READER with its own cursor: on its first turn it opens the reader, is given the whole exported state once (`Owner::join`), and from then on a turn reads the entries after its cursor and publishes those entities, in id order,
+  one `val` each (an entity written many times in a turn is one `val`). A turn with nothing written reads no entity (`Host::entity_props` is not called) and no link holds a copy of an entity: it holds the ids it has shown the peer (to tell `gone`).
+- An entry is dropped only when every reader has read it (unbounded until read: no size cap, so a burst of any size loses nothing). With no reader open nothing is logged. A link that ends closes its reader
+  (a reconnect or a dropped link is a NEW run: a fresh reader, and the peer is replayed the whole state as before, so there is no cursor to resume and no log trimmed past it).
+- An entity read back from its stored row after an eviction is not a change (nothing is logged, and a stored entity that is not loaded is not read for a link). The revision on the wire is shared: the number of changes the entity had while a reader was open, from 1.
+- The journal (`c_journal`) cannot be this log: it holds the OUTSIDE writes only, not what setters and getters wrote; and `Core::changes` (the authored feed, a ring of 4096) is for the mind's window, it drops the oldest and leaves out getter values the link publishes.
+- Not logged, by design: the transient value a setter's keyed/appended write holds while its handler runs (`fields.rs`); the entity's final value is.

@@ -43,11 +43,14 @@ fn fresh_name() -> String { format!("v{}x{}", std::process::id() % 100000, commo
 
 impl World {
     fn start(c: Cfg) -> World { World::start_with(c, Some(("ex", EXPORTS))) }
-    fn start_with(c: Cfg, pack: Option<(&str, &str)>) -> World {
+    fn start_with(c: Cfg, pack: Option<(&str, &str)>) -> World { World::start_pre(c, pack, 0) }
+    /// `pre` exported entities exist before the link does
+    fn start_pre(c: Cfg, pack: Option<(&str, &str)>, pre: usize) -> World {
         let name = fresh_name();
         let mut o = Options::new(None); o.effects = false;
         let h = Host::open(o).unwrap();
         if let Some((n, text)) = pack { h.load_pack(n, text).unwrap(); }
+        for i in 0..pre { h.born(&format!("membrane::Req:p{i}"), "Req", props(i as i64), "t"); }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
@@ -445,4 +448,62 @@ fn a_structure_with_a_pending_part_is_made_with_the_part_pending_and_a_scalar_of
     w.h.born("Light:a", "Light", Map::new(), "t");
     w.wait("the structure was never made", |w| w.h.get("Light:a", "both").get("n") == Some(&json!(5)));
     assert!(w.h.get("Light:a", "hidden").is_null(), "text made of a pending read is pending, not the text of it: {}", w.h.get("Light:a", "hidden"));
+}
+
+// ---- the change log: a link publishes what was written since its cursor (#1143) ----
+
+fn value_changes(w: &World, eid: &str) -> usize { w.changes.iter().filter(|c| matches!(c, Change::Value { eid: e, .. } if e == eid)).count() }
+
+#[test]
+fn a_turn_with_nothing_written_reads_no_entity() {
+    let mut w = World::start_pre(Cfg::new(), Some(("ex", EXPORTS)), 300);
+    w.wait("the entities never arrived", |w| w.replica.get("membrane::Req:p299").is_some());
+    w.turns(5);
+    let before = w.h.props_reads();
+    w.turns(20);
+    let per_turn = (w.h.props_reads() - before) as f64 / 20.0;
+    assert!(per_turn < 1.0, "an idle turn read {per_turn} entities of 300 exported: the link scans what nobody wrote");
+}
+
+#[test]
+fn a_write_reaches_the_peer_once_and_a_write_of_the_same_value_does_not_reach_it() {
+    let mut w = World::start_pre(Cfg::new(), Some(("ex", EXPORTS)), 20);
+    w.wait("the entities never arrived", |w| w.replica.get("membrane::Req:p19").is_some());
+    w.turns(5);
+    let first = value_changes(&w, "membrane::Req:p3");
+    w.h.write("membrane::Req:p3", "v", json!(77), "t");
+    w.wait("the write never arrived", |w| w.replica.get("membrane::Req:p3").map_or(false, |e| e.props.get("v") == Some(&json!(77))));
+    w.turns(10);
+    assert_eq!(value_changes(&w, "membrane::Req:p3"), first + 1, "one write, one change");
+    w.h.write("membrane::Req:p3", "v", json!(77), "t");
+    w.turns(10);
+    assert_eq!(value_changes(&w, "membrane::Req:p3"), first + 1, "the same value is not a change");
+    assert_eq!(w.h.log_len(), (0, 1), "what the link has read is dropped from the log");
+}
+
+#[test]
+fn a_link_that_opens_late_is_given_everything_once_and_then_only_the_news() {
+    let mut w = World::start_pre(Cfg::new(), Some(("ex", EXPORTS)), 50);
+    w.wait("the initial state never arrived", |w| (0..50).all(|i| w.replica.get(&format!("membrane::Req:p{i}")).is_some()));
+    w.turns(5);
+    assert_eq!(value_changes(&w, "membrane::Req:p7"), 1, "the entity came once");
+    w.h.write("membrane::Req:p7", "v", json!(5), "t");
+    w.wait("the news never arrived", |w| w.replica.get("membrane::Req:p7").map_or(false, |e| e.props.get("v") == Some(&json!(5))));
+    assert_eq!(value_changes(&w, "membrane::Req:p8"), 1, "an entity nobody wrote is not sent again");
+}
+
+#[test]
+fn a_dropped_link_closes_its_reader_so_the_log_does_not_grow() {
+    let mut c = Cfg::new(); c.window = 4; c.stall = 0.3;
+    let mut w = World::start(c);
+    w.turns(3);
+    assert_eq!(w.h.log_len().1, 1, "one link, one reader");
+    w.acks = false;
+    for i in 0..200 { w.h.born(&format!("membrane::Req:s{i}"), "Req", props(i), "t"); }
+    w.turns(20);
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    w.wait("the stalled reader was never dropped", |w| w.got_bye.is_some());
+    assert_eq!(w.h.log_len().1, 0, "the link is gone: its reader is closed");
+    w.h.write("membrane::Req:s1", "v", json!(9), "t");
+    assert_eq!(w.h.log_len().0, 0, "with no reader nothing is logged");
 }
