@@ -454,7 +454,7 @@ pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "bytes", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
-    "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
+    "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why", "time",
     "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
@@ -974,6 +974,8 @@ impl Cache {
 /// What an expression reads off an entity.
 pub trait World {
     fn attr(&self, eid: &str, attr: &str) -> V;
+    /// `time(<entity>.<prop>)`: when the property's value last changed (the property is passed, not its value). A world with no such time answers null.
+    fn changed_at(&self, _eid: &str, _prop: &str) -> V { V::None }
     /// The entities whose `prop` holds `eid` (a list containing it, or equal to it): `referencing(x, 'prop')`.
     fn refs(&self, _eid: &str, _prop: &str) -> Vec<String> { vec![] }
     /// A function the host runs (the seat's `recall(...)` and the other banner built-ins). None: not the host's.
@@ -2143,10 +2145,24 @@ fn ev_fold(init: &Node, step: &Node, var: &String, iter: &Node, keep: &Option<Bo
 }
 
 #[inline(never)]
+/// `time()` is the current time of the view (the evaluation's `clock`); `time(<entity>.<prop>)` takes the PROPERTY, not its value (the argument is never evaluated as a value): when it last changed.
+fn ev_time(args: &[Node], env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
+    match args {
+        [] => ev(&Node::Name("clock".into()), env, w, m),
+        [Node::Attr(base, prop)] => match ev(base, env, w, m)? {
+            V::Ent(e) => Ok(w.changed_at(&e, prop)),
+            V::Nil(r) => Ok(V::Nil(r)),
+            _ => Err("time: needs a property, not a value".into()),
+        },
+        _ => Err("time: needs a property, not a value (`time()` is the current time, `time(this.prop)` when the property last changed)".into()),
+    }
+}
+
 fn ev_call(f: &String, args: &[Node], env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
             if f == "fold" {
                 return match args { [init, Node::Comp(step, var, iter, keep)] => ev_fold(init, step, var, iter, keep, env, w, m), _ => Err(FOLD_USE.into()) };
             }
+            if f == "time" { return ev_time(args, env, w, m); }
             let a =args.iter().map(|x| ev(x, env, w, m)).collect::<Result<Vec<_>, _>>()?;
             // a call over an Error is that Error (`why` reads it)
             if f != "why" { if let Some(e) = first_error(&a.iter().collect::<Vec<_>>()) { return Ok(e); } }

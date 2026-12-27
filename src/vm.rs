@@ -230,9 +230,9 @@ struct Cur {
 
 /// The VM-provided, read-only property of every entity: the epoch time of its last write (the host stamps it with the write, in the same row; `Core::updated`).
 pub const UPDATED: &str = "updated";
-/// `<entity>.updated_<prop>` (VM-provided, read-only; the spelling is a proposal, not approved): the epoch time of the last CHANGE OF VALUE of `<prop>`, a stored property or a getter's
-/// value (`Core::changed`). A null that says so while the property never had a value. An entity that holds a property of that exact name reads its own.
-pub const PROP_TIME: &str = "updated_";
+/// The dependency name of `time(<entity>.<prop>)` (the time of the last change of that property's value, `Core::changed`): a getter that calls it reads this cell, and a change of the property marks it.
+/// Not a property name (it starts with NUL): nothing stores, writes or reads it by that name.
+pub const PROP_TIME: &str = "\u{0}changed:";
 /// The VM-provided, read-only property of every entity: the eid of the CAUSE of its birth (the entity whose setter was running; for a door write, the Request of the call). A constant:
 /// set once at the birth, stored with the row (`StoredRow::born_by`), never written, so a getter that reads it is never invalidated by it. An entity with no cause reads as the plain "absent" null.
 pub const BORN_BY: &str = "born_by";
@@ -310,7 +310,7 @@ pub struct Core {
     pub last_now: f64,
     /// eid -> the time of its last write: what `<entity>.updated` reads (0 when it has none). Set by the host with each write; writing it is no write (no reaction, no recompute)
     pub updated: HashMap<String, f64>,
-    /// eid -> property -> the time of the last change of that property's value: what `<entity>.updated_<prop>` reads. A stored property's time is kept in the row (`StoredRow::changed`); a getter's is RAM (its value is
+    /// eid -> property -> the time of the last change of that property's value: what `time(<entity>.<prop>)` reads. A stored property's time is kept in the row (`StoredRow::changed`); a getter's is RAM (its value is
     /// never stored): it starts again when the entity loads. Set by `hear` with the round's time (an outside write's own, so a replay ends with the same times).
     pub changed: HashMap<String, HashMap<String, f64>>,
     /// eid -> the eid of the cause of its birth: what `<entity>.born_by` reads. Set once at the birth (or when the row loads); absent for an entity with no cause.
@@ -461,6 +461,13 @@ impl<'a> expr::World for View<'a> {
         V::Dict(vec![("head".into(), V::Int(head)), ("rows".into(), V::List(rows))])
     }
 
+    /// `time(<entity>.<prop>)`: the time of the last change of the property's value; a null that says so while it never had one. The property is a reference: the value is not read.
+    fn changed_at(&self, eid: &str, prop: &str) -> V {
+        let eid = &*self.core.resolved(eid);
+        self.core.rec_read(eid, &format!("{PROP_TIME}{prop}"));
+        match self.core.changed.get(eid).and_then(|m| m.get(prop)) { Some(t) => V::Float(*t), None => V::Nil(Reason::Ent(format!("Absent:{eid}.{prop} has never had a value"))) }
+    }
+
     fn attr(&self, eid: &str, attr: &str) -> V {
         let eid = &*self.core.resolved(eid);   // a bare id some twin holds reads the twin (#1143)
         self.core.rec_read(eid, attr);
@@ -480,10 +487,6 @@ impl<'a> expr::World for View<'a> {
             BORN_BY => match self.core.born_by.get(eid) { Some(b) => V::Str(b.clone()), None => V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) },   // provided by the VM, a constant: shadows a stored property of that name
             UPDATED => V::Float(self.core.updated.get(eid).copied().unwrap_or(0.0)),   // provided by the VM: shadows a stored property of that name
             TOUCHED if !e.props.contains_key(TOUCHED) => V::Int(e.touched.load(std::sync::atomic::Ordering::Relaxed) as i64),   // likewise (reading it is no touch), unless the entity stores a property of that name (the Python-era `Turn.touched`): its own wins
-            a if a.len() > PROP_TIME.len() && a.starts_with(PROP_TIME) && !e.props.contains_key(a) => {
-                let prop = &a[PROP_TIME.len()..];
-                match self.core.changed.get(eid).and_then(|m| m.get(prop)) { Some(t) => V::Float(*t), None => V::Nil(Reason::Ent(format!("Absent:{eid}.{prop} has never had a value"))) }
-            }
             PINNED => match self.core.pinned_reason(eid) { Some(r) => V::Str(r), None => V::Bool(false) },
             _ => { self.core.touch(e);
               // the class `Error` overlay: a property listed in the entity's `failed` reads as the Error, whatever it stores (the getter still recomputes under it)
@@ -617,6 +620,10 @@ impl<'a> Traced<'a> {
 impl<'a> expr::World for Traced<'a> {
     fn reads(&self, eid: &str) -> V { self.inner.reads(eid) }
     fn changes(&self, since: i64) -> V { self.inner.changes(since) }
+    fn changed_at(&self, eid: &str, prop: &str) -> V {
+        self.reads.borrow_mut().push((eid.to_string(), format!("{PROP_TIME}{prop}")));   // the reader depends on the change time, not on the value
+        self.inner.changed_at(eid, prop)
+    }
     fn attr(&self, eid: &str, attr: &str) -> V {
         self.reads.borrow_mut().push((eid.to_string(), attr.to_string()));
         if let Some(t) = self.inner.core.twin_key(eid) { self.reads.borrow_mut().push((t, attr.to_string())); }   // a bare id nobody holds: also read under its twin (born later, changed)

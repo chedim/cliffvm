@@ -330,6 +330,11 @@ fn stale_setter_read(setters: &[OnSet], getters: &[Getter]) -> Option<String> {
     None
 }
 
+/// Does the expression read the current time: the name `clock`, or the call `time()` (no argument: `time(this.p)` reads a change time, not the clock).
+fn reads_now(expr: &str) -> bool {
+    reads_name(expr, "clock") || { let t: String = expr.chars().filter(|c| !c.is_whitespace()).collect(); t.match_indices("time()").any(|(i, _)| i == 0 || !(t.as_bytes()[i - 1].is_ascii_alphanumeric() || t.as_bytes()[i - 1] == b'_')) }
+}
+
 fn reads_name(expr: &str, name: &str) -> bool {
     expr.match_indices(name).any(|(i, _)| {
         let b = expr.as_bytes();
@@ -1540,7 +1545,7 @@ impl Fields {
         };
         #[cfg(feature = "store")]
         if let Some(st) = &core.store { st.end_eval(&asker); }
-        let reads_clock = reads_name(&g.expr, "clock") || chain.iter().any(|&c| reads_name(&self.getters[c].expr, "clock"));
+        let reads_clock = reads_now(&g.expr) || chain.iter().any(|&c| reads_now(&self.getters[c].expr));
         Evaluated { r, reads, nil, locals, layer, nested, reads_clock }
     }
 
