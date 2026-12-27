@@ -83,6 +83,14 @@ fn mapped_stamp(stamp: &str) -> String { if is_outside(stamp) { stamp.to_string(
 /// derive the write again (`host:` stamps).
 pub fn stamp_virtual_writer(engine_writer: &str) -> String { format!("host:virtual:{}", engine_writer.trim_start_matches("field:")) }
 
+/// The stamp of a driver's RECEIPT (`<verb>_result`, `<verb>_rc` written by the engine when an effect finished): an OUTSIDE write, so the journal keeps it with its time (an effect's answer is an
+/// observation the engine cannot derive again, and a replay runs no effects). `driver:refused` (the engine's own refusal of the write) stays a derived write: a replay refuses it again.
+pub fn stamp_driver_writer(engine_writer: &str) -> Option<String> {
+    let w = engine_writer.trim_start_matches("field:");
+    let verb = w.strip_prefix("driver:")?;
+    crate::drivers::VERBS.iter().any(|(_, v)| *v == verb).then(|| format!("host:{w}"))
+}
+
 /// The writer for an entity the engine created (fields_live.stamp_born_writer).
 pub fn stamp_born_writer(_cls: &str) -> String { format!("{WRITER}create") }
 
@@ -705,7 +713,8 @@ impl Host {
                 Line::Born { ts, writer, eid, cls, props, by } => self.inject_born(*ts, eid, cls, props.clone(), writer, writer, by.as_deref()),
                 Line::Write { ts, writer, eid, prop, new } => {
                     let seen = writer.strip_prefix("host:").unwrap_or(writer);
-                    self.inject_write(*ts, eid, prop, new.clone(), seen, writer)
+                    let seen = if seen.starts_with("driver:") { format!("field:{seen}") } else { seen.to_string() };   // a journalled receipt is the engine's own write again: as it was written live
+                    self.inject_write(*ts, eid, prop, new.clone(), &seen, writer)
                 }
             }
         }
@@ -904,7 +913,7 @@ impl Host {
                 continue;
             }
             let (Some(eid), Some(prop)) = (w["eid"].as_str(), w["prop"].as_str()) else { continue };
-            let stamp = if w.get("virt") == Some(&json!(true)) { stamp_virtual_writer(w["writer"].as_str().unwrap_or("")) } else { stamp_writer(w["writer"].as_str().unwrap_or("")) };
+            let stamp = if w.get("virt") == Some(&json!(true)) { stamp_virtual_writer(w["writer"].as_str().unwrap_or("")) } else { stamp_driver_writer(w["writer"].as_str().unwrap_or("")).unwrap_or_else(|| stamp_writer(w["writer"].as_str().unwrap_or(""))) };
             let stamp = if !is_getter_write(&stamp) && self.mapped_class(eid).map_or(false, |c| self.eng().0.is_mapped_journalled(&c)) { mapped_stamp(&stamp) } else { stamp };   // likewise: what a rule writes to a MAPPED class's entity is journalled (a getter's value is computed again)
             let row = self.vector_row(eid, prop, &w["new"]);   // a MAPPED `v`: the table takes the bytes, the row keeps the summary; the journal line below keeps the compact form
             self.store_prop(eid, None, prop, &row, &stamp);
