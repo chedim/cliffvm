@@ -22,7 +22,7 @@ Note.nudge on-setter nudge:
 | `offset <duration> after <anchor>` | armed for anchor + duration, once (a getter or a setter) |
 | `offset <duration> before <anchor>` | refused when the text is read. Getter: `reading the past is not built yet`. Setter: `a setter cannot act in the past` |
 | `every <duration>` | recurring, a grid of the duration, anchored on the start of its first arming (a seat start, a birth, a rewrite) |
-| `every <cron string>` | NOT built (see "Flagged" 1): refused with a reason |
+| `every <cron string>` | the calendar form, through the builtin `cron_next` (below): armed for the next matching second, again after each fire |
 
 - `<duration>` is `<n><unit>`: `n` a whole number (`offset`: 0 or more; `every`: above 0), unit `s`, `m`, `h` or `d` (the grammar of `time(<text>)` and of the Future pack).
 - `<anchor>` is a TIME EXPRESSION: any expression that gives epoch seconds (`time(ref(Boot:main.started))`, `time('2026-12-28 09:00')`, `min(a, b + 4)`). It is evaluated per entity (`this` is the entity). No boolean operators on offsets.
@@ -55,7 +55,7 @@ Measured, release build, 20,000 entities with one scheduled getter each (`cliffv
 
 ## Flagged, not approved
 
-1. **The calendar form (a cron string) is NOT built.** The rules of the cron string (five fields, steps, ranges, `@every`, day-of-month/day-of-week OR) are c1f in the membrane pack `cron.c1f` (about 130 lines of getters). The engine cannot call a pack, and a second copy in Rust is what was ruled out. `every <cron string>` is refused with that reason. `every <n><unit>` is the `@every <n><unit>` of that pack. To build it there is one clean way: move the arithmetic into the engine as ONE builtin (`cron_next(schedule, after)`) that `cron.c1f` also calls; that is a change to both repositories and the operator's to decide.
+1. **The calendar form is built through ONE builtin, `cron_next(schedule, after)`** (operator 12-27, terminal). The cron pack keeps its own c1f copy until a cliffvm release carries the builtin and the pin moves; the diff that retires it is under "cron.c1f, later".
 2. **The names `armed_<k>` and `fired_<k>`** (the planner and the fire write) are mine: properties of the entity, readable and journalled. Proposal, not approved.
 3. **The wake granularity** is the loop's turn (50 ms) and the tick's one second; nothing finer. Proposal, not approved (no constant was added: both exist).
 4. **The ring check is by name** (conservative); a false ring parks a pack with its reason.
@@ -69,3 +69,28 @@ Measured, release build, 20,000 entities with one scheduled getter each (`cliffv
 - Tests: `cliffvm:tests/schedule_1143.rs` (in process, an injected clock), `cliffvm:tests/syntax_schedule_1143.rs`.
 
 Journal: NO format change. The fire is a `Write` line with writer `schedule` and property `fired_<k>`; an older reader replays it as the plain write it is.
+
+## `cron_next(schedule, after)`: the one cron (built-in function, `cliffvm:src/cron.rs`)
+
+`cron_next(schedule, after)` is the next epoch second STRICTLY after `after` (an epoch second, int or float) that matches `schedule`, in the seat's local zone; null with a reason when the schedule is refused or never matches (`why(...)` reads it). It takes exactly what `membrane/packs/cron.c1f` takes: five fields `minute hour day-of-month month day-of-week` (lists `1,2`, ranges `1-5`, steps `*/5` and `10-40/10`, `*`; numbers only; day-of-week 0-7, 0 and 7 Sunday; when BOTH day fields are restricted a day matches if EITHER does, a field that starts with `*` is not restricted), or `@every <n><unit>` (n a whole number above 0, unit s, m, h, d) which is `after + n * unit` with no minute rounding. The reasons for a refused schedule are the pack's `problem` texts word for word (an empty schedule, an unknown `@` form, `bad @every ...`, `a cron schedule has 5 fields ..., this one has N: ...`, `bad cron field <name>: <token> (...)`, `this schedule matches no day within about 4 years (...)`). Search: the day of the next minute, then the next 62 days, then days 63 to 1462 (a 29 February is found). Reserved name; typed Float; null in is null out.
+- **Zone and DST (as the pack does it, not guessed):** a day matches by its local calendar; the answer is the wall time converted with the zone's offset at the local noon of the target day (for the same day, at the next minute). So on a day where the clock changes, a wall time before the change reads right and one after it is read with the new offset; a wall time the clock skips (02:30 on a spring-forward day) lands on the first reading the noon offset gives, and a wall time that repeats is read once (the first of the two). A schedule inside the hour of a change may be an hour off; the test `cron_next_1143.rs` `a_time_the_clock_skips...` writes down exactly what happens (zone `Europe/Berlin`).
+- **The line.** `every <cron string>` is a cron string unless the text after `every` is ONE `<n><unit>` token (then it is the grid `every <n><unit>`). So `every 30s` is a grid, `every */30 * * * *` and `every 0 9 * * 1-5` and `every @every 90s` are cron strings; a cron string that is refused refuses the pack with the builtin's reason. The armed second is `cron_next(text, start of the first arming)`; after a fire it is `cron_next(text, the second that fired)`, and when that is already past (a late wake) `cron_next(text, now)`: late slots are skipped, none are queued. A restart arms the next matching second.
+- Tests: `cliffvm:tests/cron_next_1143.rs` (parity table: the schedules and answers of `seat-tests/tests/cron_cron_1143.rs` `a_bad_schedule_is_refused...`, `a_good_schedule_has_no_problem`, `next_is_the_first_matching_minute...` on a clock of UTC+2 from Monday 2026-11-16 10:30:30, plus the cases of the pack's own comments and rules: dom OR dow, the 7 as Sunday, 29 February, `@every`), `cliffvm:tests/schedule_1143.rs` (the line).
+
+### cron.c1f, later (not done here: it can call the builtin only after the pin moves)
+
+The pack's `nx` getter becomes a call and these getters go: `names limits nums toks bad sets dom_star dow_star tod s0 l0 m0 off0 today days_near days_all hundred far` and, from `problem`, everything but the empty-text case and the pending reasons (the builtin's reason is the problem). `text w5 is_every rest every_n every_unit every_s` go too except `every_s` if `late` still needs the interval (it does: keep `is_every`, `every_s` for the `dropped` count). Sketch:
+
+```
+-Cron.names ... Cron.far   (the 17 getters above: about 70 lines)
+ Cron.problem getter:
+-  (the nine-way WHEN chain)
++  why(cron_next(this.text, 0))        -- null when fine: but the `matches no day` reason needs a real base, so:
++  None if this.pbase == None else why(cron_next(this.text, this.pbase))
+ Cron.nx getter:
+-  (the WHEN chain building {'at', 'base'} from today / days_near / days_all)
++  WHEN this.pbase == None: None
++  ELSE WHEN this.enabled == False or this.problem != None: {'at': None, 'base': this.pbase}
++  ELSE: {'at': cron_next(this.text, this.pbase), 'base': this.pbase}
+```
+(`@every` stays correct through the same call: `after + n * unit`.) The pack's tests (`cron_1143.rs`) are the proof and must pass unchanged on the released engine.
