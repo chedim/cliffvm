@@ -1752,6 +1752,20 @@ impl Fields {
 
     fn mark_key(&mut self, k: &(String, String)) { self.mark_key_with(k, true) }
 
+    /// What lists a class (`instances('Msg')`) recalculates when an entity gains or loses that class (#1143). The classes come named from the entity's class list (`parents`: `cls:msg`, lower-cased), the keys the readers hold are
+    /// as the reader wrote the class, so they are matched without case: one pass over the class reads for the whole list.
+    fn mark_class_reads_named(&mut self, names: &[String]) {
+        if names.is_empty() { return; }
+        let hit: Vec<String> = self.deps.keys().filter(|k| k.0 == crate::vm::CLASS_READ && names.iter().any(|c| c.eq_ignore_ascii_case(&k.1))).map(|k| k.1.clone()).collect();
+        for c in hit { self.mark_key(&(crate::vm::CLASS_READ.to_string(), c)); }
+    }
+
+    /// A birth, an arrival or a removal changes what lists EVERY class of the entity: the class its eid names and the kinds in its `parents` (a `Chat:...` entity built as `ChatMessage(...)` is listed by `instances('ChatMessage')`).
+    fn mark_class_reads_of(&mut self, cls: &str, parents: Option<&J>) {
+        self.mark_key(&(crate::vm::CLASS_READ.to_string(), cls.to_string()));
+        if let Some(p) = parents { let names = crate::vm::parent_names(p); self.mark_class_reads_named(&names); }
+    }
+
     /// A LOAD marks what it loaded so the loaded readers recompute, but it is not a change: it wakes no sleeper (`wake` false). Waking on a load would load every sleeper that read what was loaded, and those would wake theirs: an avalanche.
     fn mark_key_with(&mut self, k: &(String, String), wake: bool) {
         self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate(k);   // what a cached lazy getter kept of this cell is dropped (nothing is recomputed)
@@ -1796,7 +1810,7 @@ impl Fields {
     fn birth(&mut self, core: &mut Core, e: &str, now: f64, seq: &mut i64) {
         self.known.insert(e.to_string());
         self.mark(e, crate::vm::BORN_BY);   // what read its cause while it was not there reads it now
-        if let Some(c) = core.docs.get(e).map(|d| d.cls.clone()) { self.mark_key(&(crate::vm::CLASS_READ.to_string(), c)); }
+        if let Some((c, p)) = core.docs.get(e).map(|d| (d.cls.clone(), d.props.get("parents").cloned())) { self.mark_class_reads_of(&c, p.as_ref()); }
         for gi in self.getters_of(core, e) {
             let v = self.compute(core, None, e, gi, now, seq); self.flush_late(); let Some(v) = v else { continue };
             let prop = self.getters[gi].prop.clone();
@@ -2162,7 +2176,7 @@ impl Fields {
         for eid in eids {
             if !seen.insert(eid.as_str()) { continue; }
             let Some(old) = core.docs.get(eid.as_str()).map(|e| e.props.clone()) else { continue };
-            if let Some(c) = core.docs.get(eid.as_str()).map(|d| d.cls.clone()) { self.mark_key(&(crate::vm::CLASS_READ.to_string(), c.clone())); self.mark_key(&(crate::vm::VECTORS_READ.to_string(), c)); }
+            if let Some((c, p)) = core.docs.get(eid.as_str()).map(|d| (d.cls.clone(), d.props.get("parents").cloned())) { self.mark_class_reads_of(&c, p.as_ref()); self.mark_key(&(crate::vm::VECTORS_READ.to_string(), c)); }
             *seq += 1;
             core.hear(Write { eid: eid.as_str().into(), prop: String::new(), new: J::Null, old: J::Null, writer: "remove".into(),
                               chain: json!({}), seq: *seq }, None, now);
@@ -2441,8 +2455,9 @@ impl Fields {
         let arrived = std::mem::take(&mut core.arrived);
         for e in arrived {
             let Some(d) = core.docs.get(&e) else { continue };
-            let (cls, keys): (String, Vec<String>) = (d.cls.clone(), d.props.keys().cloned().collect());
+            let (cls, keys, parents): (String, Vec<String>, Option<J>) = (d.cls.clone(), d.props.keys().cloned().collect(), d.props.get("parents").cloned());
             self.mark_key_with(&(crate::vm::CLASS_READ.to_string(), cls), false);
+            if let Some(p) = &parents { self.mark_class_reads_named(&crate::vm::parent_names(p)); }
             self.known.insert(e.clone());
             self.loaded.insert(e.clone());
             self.quiet_load.insert(e.clone());
@@ -2458,7 +2473,7 @@ impl Fields {
     /// fields dirty for the next round, which also fires the setters on its writes (a birth by `sync` runs none: that is a rebuild).
     pub fn arrive(&mut self, core: &mut Core, e: String, cls: String, props: serde_json::Map<String, J>, now: f64) {
         let keys: Vec<String> = props.keys().cloned().collect();
-        self.mark_key(&(crate::vm::CLASS_READ.to_string(), cls.clone()));      // an arrival is a birth: what lists the class (`instances`) recalculates
+        self.mark_class_reads_of(&cls, props.get("parents"));      // an arrival is a birth: what lists the class (`instances`) recalculates, and each kind in its class list
         if props.contains_key("failed") { self.recon.insert(e.clone()); }
         core.load(e.clone(), cls, props, None, now);
         self.known.insert(e.clone());
@@ -2484,14 +2499,13 @@ impl Fields {
 
     fn step(&mut self, core: &mut Core, host: &dyn Host, work: &mut VecDeque<Write>, w: Write, now: f64, seq: &mut i64) {
         if self.record_setters { self.cur_depth = self.depth_of.remove(&w.seq).unwrap_or(0); }
+        if w.prop == "parents" {   // a class list changed (a replica's owner moved it, a kind was stamped or written): what lists a class the entity gained or lost (`instances`) recalculates
+            let names: Vec<String> = crate::vm::parent_names(&w.old).into_iter().chain(crate::vm::parent_names(&w.new)).collect();
+            self.mark_class_reads_named(&names);
+        }
         // a write that lands on a REPLICA only wakes what reads it: no setter, no driver, no learner (docs/graph-link.md, section 2)
         if core.is_replica(&w.eid) {
             self.mark(&w.eid, &w.prop); self.mark_refs(&w.prop, &w.old, &w.new);
-            if w.prop == "parents" {   // the owner's class list changed: what lists a class the replica gained or lost (`instances`) recalculates
-                let (was, now_) = (crate::vm::parent_names(&w.old), crate::vm::parent_names(&w.new));
-                let moved: Vec<String> = self.deps.keys().filter(|k| k.0 == crate::vm::CLASS_READ && was.iter().chain(now_.iter()).any(|c| c.eq_ignore_ascii_case(&k.1))).map(|k| k.1.clone()).collect();
-                for c in moved { self.mark_key(&(crate::vm::CLASS_READ.to_string(), c)); }
-            }
             return;
         }
         // A getter is computed when it is wanted (operator 2026-11-24): the setters of this write read the entity's getters, and a getter of an entity that has no value yet (a stored
