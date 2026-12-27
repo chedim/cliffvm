@@ -796,6 +796,7 @@ fn print_writes(out: &mut String, ws: &[W], indent: &str) {
 pub fn print(sets: &[OnSet]) -> String {
     let mut out = String::new();
     for s in sets {
+        for l in s.doc.lines() { out.push_str(&format!("-- {}\n", l)); }
         out.push_str(&format!("{}.{}{} {} {}:\n", s.cls, s.prop, if s.key.is_empty() { String::new() } else { format!("[{}]", s.key) }, if s.on_write { "on-write" } else if s.on_append { "on-append" } else if s.on_load { "on-load" } else { "on-setter" }, s.name));
         if s.when == "True" && s.els.is_empty() {
             out.push_str("  ALWAYS:\n");
