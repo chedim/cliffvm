@@ -20,5 +20,5 @@ cliffvm cannot edit those; apply them with the cliffvm commits named here. The s
 
 Journal: NO format change. Old journals read as before; the new `changed` key of a stored row is optional and ignored by older readers of the row.
 Cost: one `(prop -> f64)` entry per property in RAM (`Core::changed`), 93 bytes measured per property (50,000 entities x 5 properties: 22.9 MB on top of 74.8 MB for the entities); one hash insert per value change in `Core::hear`
-(500,000 writes through `hear` took 287 ms in all, release build; the extra insert was not timed alone: no baseline run). The mark of the time name per write is one flag test until some getter reads an a property change time.
+(500,000 writes through `hear` took 287 ms in all, release build; the extra insert was not timed alone: no baseline run). The marking of a change time per write is one flag test until some getter calls `time(ref)`.
 A stored row grows by `"changed": {prop: time}` (about 20 bytes per property).
