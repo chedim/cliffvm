@@ -1,5 +1,6 @@
-//! `cron_next` across a change of the clock (#1143): zone Europe/Berlin, which went from 02:00 to 03:00 on 2026-03-29 and back from 03:00 to 02:00 on 2026-10-25. The rule is the cron pack's:
-//! a day matches by its local calendar, and the wall time is converted with the zone's offset at the local NOON of that day (for the day of the next minute, at that minute).
+//! `cron_next` across a change of the clock (#1143, proposal of the operator's session 12-27, not approved): zone Europe/Berlin, 02:00 -> 03:00 on 2026-03-29 (the transition is 01:00 UTC) and
+//! 03:00 -> 02:00 on 2026-10-25 (01:00 UTC). A wall time that does not exist fires at the first instant after the gap, once; one that happens twice fires once, at its first occurrence; the day
+//! after a change is ordinary. Every instant below is written in UTC.
 use cliffvm::host::{Host, Options};
 use serde_json::json;
 
@@ -15,22 +16,43 @@ fn next(s: &str, after: f64) -> Option<f64> {
     h.pump();
     h.get("Box:1", "v").as_f64()
 }
-// 2026-03-28 12:00 UTC = 13:00 CET; 2026-10-24 12:00 UTC = 14:00 CEST
-const MAR28_NOON_UTC: f64 = 1774699200.0;
-const OCT24_NOON_UTC: f64 = 1792843200.0;
-
-#[test]
-fn an_ordinary_time_on_a_change_day_is_read_with_that_days_offset() {
-    // after 2026-03-28 13:00 CET: 09:00 on the 29th (CEST, UTC+2) is 07:00 UTC
-    assert_eq!(next("0 9 * * *", MAR28_NOON_UTC), Some(1774767600.0));   // 2026-03-29 07:00 UTC
-    // after 2026-10-24 14:00 CEST: 09:00 on the 25th (CET, UTC+1) is 08:00 UTC
-    assert_eq!(next("0 9 * * *", OCT24_NOON_UTC), Some(1792915200.0));   // 2026-10-25 08:00 UTC
+/// the epoch second of a UTC date and time of 2026 (day of the year, 1 = 1 January)
+fn utc(month: u32, day: u32, h: i64, m: i64) -> f64 {
+    let before: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let doy = before[month as usize - 1] + day as i64;
+    (((20454 + doy - 1) * 86400) + h * 3600 + m * 60) as f64   // 2026-01-01 is day 20454
 }
 
 #[test]
-fn a_time_the_clock_skips_takes_the_offset_of_noon_and_a_time_that_repeats_is_read_once() {
-    // 02:30 on 2026-03-29 does not exist. The noon offset (CEST, +2) puts it at 00:30 UTC, which the clock calls 01:30 CET: the instant before the gap, not after it.
-    assert_eq!(next("30 2 * * *", MAR28_NOON_UTC), Some(1774744200.0));   // 2026-03-29 00:30 UTC
-    // 02:30 on 2026-10-25 happens twice (00:30 UTC and 01:30 UTC). The noon offset (CET, +1) reads it once, the second time: 01:30 UTC.
-    assert_eq!(next("30 2 * * *", OCT24_NOON_UTC), Some(1792891800.0));   // 2026-10-25 01:30 UTC
+fn an_ordinary_time_on_a_change_day_is_read_with_that_days_offset() {
+    assert_eq!(next("0 9 * * *", utc(3, 28, 12, 0)), Some(utc(3, 29, 7, 0)));    // 09:00 CEST
+    assert_eq!(next("0 9 * * *", utc(10, 24, 12, 0)), Some(utc(10, 25, 8, 0)));  // 09:00 CET
+}
+
+#[test]
+fn a_time_the_clock_skips_fires_once_at_the_first_instant_after_the_gap() {
+    let first = next("30 2 * * *", utc(3, 28, 12, 0));
+    assert_eq!(first, Some(utc(3, 29, 1, 0)), "03:00 CEST");
+    assert_eq!(next("30 2 * * *", first.unwrap()), Some(utc(3, 30, 0, 30)), "the day after: 02:30 CEST, ordinary");
+}
+
+#[test]
+fn a_time_that_happens_twice_fires_once_at_its_first_occurrence() {
+    let first = next("30 2 * * *", utc(10, 24, 12, 0));
+    assert_eq!(first, Some(utc(10, 25, 0, 30)), "02:30 CEST, the first");
+    assert_eq!(next("30 2 * * *", first.unwrap()), Some(utc(10, 26, 1, 30)), "not again at 01:30 UTC; the day after: 02:30 CET, ordinary");
+}
+
+#[test]
+fn a_half_hourly_schedule_meets_the_gap_once() {
+    let a = next("*/30 * * * *", utc(3, 29, 0, 30)).unwrap();   // 01:30 CET
+    assert_eq!(a, utc(3, 29, 1, 0), "02:00 and 02:30 do not exist: 03:00 CEST, once");
+    assert_eq!(next("*/30 * * * *", a), Some(utc(3, 29, 1, 30)), "then 03:30");
+}
+
+#[test]
+fn a_half_hourly_schedule_meets_the_repeated_hour_once() {
+    let a = next("*/30 * * * *", utc(10, 25, 0, 15)).unwrap();   // 02:15 CEST
+    assert_eq!(a, utc(10, 25, 0, 30), "02:30 CEST");
+    assert_eq!(next("*/30 * * * *", a), Some(utc(10, 25, 2, 0)), "the second 02:00 and 02:30 (01:00 and 01:30 UTC) do not fire: 03:00 CET");
 }
