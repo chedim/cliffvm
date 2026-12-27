@@ -521,6 +521,7 @@ pub struct Fields {
     members: crate::vm::MembersMap,
     verbs: crate::vm::VerbsMap,
     facets: crate::vm::FacetMap,
+    defs: crate::vm::DefsMap,
     lazy: crate::vm::LazyMap,
     /// the lazy getters as written (their expressions are read by the eager ones that read them: the levels see through them)
     lazy_getters: Vec<Getter>,
@@ -584,6 +585,7 @@ impl Fields {
     pub fn uncovered_handle(&self) -> crate::vm::UncoveredMap { self.uncovered.clone() }
     /// E2: the class -> definitions+owner map the core reads at `structure(cls)`.
     pub fn facets_handle(&self) -> crate::vm::FacetMap { self.facets.clone() }
+    pub fn defs_handle(&self) -> crate::vm::DefsMap { self.defs.clone() }
     /// The lazy getters of the loaded packs (the core reads them at a read: `Core::set_lazy`).
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
@@ -591,7 +593,7 @@ impl Fields {
         let mut f = Fields { outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -1056,6 +1058,7 @@ impl Fields {
             }
             *self.facets.write().unwrap_or_else(|e| e.into_inner()) = fac;
         }
+        self.expose_definitions(&getters, &setters);
         self.setters = setters;
         // the lazy getters are not the field's to compute: the core evaluates them where they are read (`Core::lazy_value`)
         let (lazy, getters): (Vec<Getter>, Vec<Getter>) = getters.into_iter().partition(|g| g.lazy);
@@ -1063,6 +1066,58 @@ impl Fields {
         self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();   // the getters changed: what they kept is not theirs
         self.lazy_getters = lazy;
         self.set_getters(getters);
+    }
+
+    /// The getters and setters EXPOSED as entities (#1143): `Getter:<Class>:<prop>`, `Setter:<Class>:<prop>:<name>[:<key>]` -> their props, a view rebuilt where the pack set changes (never
+    /// stored). What read an id, or listed the class, is marked when its answer changes.
+    fn expose_definitions(&mut self, getters: &[Getter], setters: &[OnSet]) {
+        use crate::syntax::{APPLY, CTOR, END, FOR, KILL, LET, SUPER};
+        let mut now: std::collections::BTreeMap<String, serde_json::Map<String, J>> = Default::default();
+        let triples: Vec<(&str, &str, &str)> = getters.iter().map(|g| (g.cls.as_str(), g.prop.as_str(), g.expr.as_str())).collect();
+        let reads = crate::infer::getter_reads(&triples);
+        for (g, r) in getters.iter().zip(reads) {
+            let mut packs: Vec<String> = vec![];
+            for (p, _, _) in &g.layers { if !packs.contains(p) { packs.push(p.clone()); } }
+            if packs.is_empty() { packs.push(g.pack.clone()); }
+            let names = |v: Vec<String>| J::Array(v.into_iter().map(J::String).collect());
+            let mut m = serde_json::Map::new();
+            m.insert("cls".into(), json!(g.cls)); m.insert("prop".into(), json!(g.prop)); m.insert("pack".into(), json!(packs[0])); m.insert("layers".into(), names(packs));
+            m.insert("lazy".into(), json!(g.lazy)); m.insert("cached".into(), json!(g.cached)); m.insert("expr".into(), json!(g.expr));
+            let classes: Option<Vec<String>> = crate::expr::parse_block(&g.expr).ok().map(|n| { let mut c = n.classes(); c.sort(); c });
+            // the engine's read graph takes the last text argument of a call for a field name (`instances('Note')` reads `Note`): a name that is a class the expression names is a class, not a property
+            m.insert("reads".into(), r.map_or(J::Null, |r| { let mut n: Vec<String> = r.into_iter().map(|x| x.name).filter(|x| !classes.as_ref().map_or(false, |c| c.contains(x))).collect(); n.sort(); n.dedup(); names(n) }));
+            m.insert("classes".into(), classes.map_or(J::Null, names));
+            now.entry(format!("Getter:{}:{}", g.cls, g.prop)).or_insert(m);
+        }
+        for s in setters {
+            let (mut writes, mut creates): (Vec<String>, Vec<String>) = (vec![], vec![]);
+            for (target, prop, value) in std::iter::once(&s.writes).chain(s.els.iter().map(|(_, w)| w)).flatten() {
+                if [FOR, END, APPLY, LET, SUPER].contains(&target.as_str()) || prop == KILL { continue; }
+                if prop == CTOR { if let Ok(n) = crate::expr::parse_ctor(value) { if let crate::expr::Node::Ctor(c, _) = &n { creates.push(c.clone()); } } continue; }
+                let w = crate::syntax::written(prop);
+                if !w.starts_with('[') { writes.push(w.to_string()); }
+            }
+            writes.sort(); writes.dedup(); creates.sort(); creates.dedup();
+            let kind = if s.on_write { "on-write" } else if s.on_append { "on-append" } else if s.on_load { "on-load" } else { "on-setter" };
+            let mut m = serde_json::Map::new();
+            m.insert("cls".into(), json!(s.cls)); m.insert("prop".into(), json!(s.prop)); m.insert("name".into(), json!(s.name)); m.insert("pack".into(), json!(s.pack));
+            m.insert("kind".into(), json!(kind)); m.insert("key".into(), if s.key.is_empty() { J::Null } else { json!(s.key) });
+            m.insert("writes".into(), json!(writes)); m.insert("creates".into(), json!(creates));
+            let id = if s.key.is_empty() { format!("Setter:{}:{}:{}", s.cls, s.prop, s.name) } else { format!("Setter:{}:{}:{}:{}", s.cls, s.prop, s.name, s.key) };
+            now.entry(id).or_insert(m);
+        }
+        let old = std::mem::replace(&mut *self.defs.write().unwrap_or_else(|e| e.into_inner()), now.clone());
+        let mut listed = false;
+        for (id, m) in &now {
+            if old.get(id) == Some(m) { continue; }
+            listed |= !old.contains_key(id);
+            for k in m.keys().chain(old.get(id).into_iter().flat_map(|o| o.keys())).map(String::as_str).chain(["eid", "cls", "meta"]) { self.mark(id, k); }
+        }
+        for (id, m) in old.iter().filter(|(id, _)| !now.contains_key(*id)) {
+            listed = true;
+            for k in m.keys().map(String::as_str).chain(["eid", "cls", "meta"]) { self.mark(id, k); }
+        }
+        if listed { for c in ["Getter", "Setter"] { self.mark(crate::vm::CLASS_READ, c); } }
     }
 
     /// The packs `n` imports, directly or through the packs they import.
@@ -2011,6 +2066,7 @@ impl Fields {
     }
 
     fn emit_as(&mut self, core: &mut Core, work: &mut VecDeque<Write>, eid: &str, prop: &str, new: J, writer: &str, seq: &mut i64, now: f64, check: bool) {
+        if core.is_def(eid) { return; }   // a definition exposed as an entity (#1143) is a view: nothing is written to it
         // a MAPPED class's `v` goes to the native vector store: the write carries its COMPACT form (what the journal keeps); a refused one leaves a receipt on the entity
         let new = if prop == crate::vm::VECTOR_PROP && core.docs.get(eid).map_or(false, |e| core.is_mapped(&e.cls)) {
             match core.vector_in(eid, &new) {
@@ -2760,6 +2816,12 @@ impl Fields {
             if prop == "cls" || prop == "eid" {
                 self.receipt(core, eid, name, format!("refused: `{prop}` is provided by the VM ({}) and is read-only: no setter writes it (a class is set at birth with a constructor)", crate::vm::vm_provided(prop).unwrap_or("")), J::Null, seq, now);
                 continue;
+            }
+            if target.starts_with("Getter:") || target.starts_with("Setter:") {
+                if core.is_def(target) {
+                    self.receipt(core, eid, name, format!("refused: `{target}` is a definition the engine exposes as an entity (read-only): change the pack that defines it"), J::Null, seq, now);
+                    continue;
+                }
             }
             if prop == crate::vm::PINNED {
                 self.receipt(core, eid, name, format!("refused: `{prop}` is provided by the VM (the reason an entity cannot be unloaded) and is read-only: no setter writes it"), J::Null, seq, now);

@@ -104,6 +104,8 @@ pub type UncoveredMap = std::sync::Arc<std::sync::RwLock<std::collections::HashS
 pub type MembersMap = std::sync::Arc<std::sync::RwLock<HashMap<String, (Vec<String>, Vec<(String, String)>)>>>;
 /// E2 (the read path, `structure(cls)`): a class's definitions and the PACK that owns each -- what a model that may only author packs needs to see the graph's shape and ownership.
 pub struct Facet { pub owner: String, pub getters: Vec<(String, String)>, pub setters: Vec<(String, String, String)> }
+/// The definitions EXPOSED as entities (#1143): `Getter:<Class>:<prop>` / `Setter:<Class>:<prop>:<name>` -> the props they read as (a view over the field's tables, rebuilt by `compose`; never stored).
+pub type DefsMap = std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<String, serde_json::Map<String, J>>>>;
 pub type FacetMap = std::sync::Arc<std::sync::RwLock<HashMap<String, Facet>>>;
 pub type MappedMap = std::sync::Arc<std::sync::RwLock<HashMap<String, String>>>;
 
@@ -319,6 +321,7 @@ pub struct Core {
     pub uncovered: UncoveredMap,
     pub props: PropsMap,
     pub facets: FacetMap,
+    pub defs: DefsMap,
     /// the lazy getters (shared with the field) and their parsed expressions: a read of a property the entity does not hold evaluates the one that applies, in the reader's own evaluation
     pub lazy: LazyMap,
     lazy_parsed: std::sync::Mutex<HashMap<String, std::sync::Arc<Result<Node, expr::Err>>>>,
@@ -457,6 +460,7 @@ impl<'a> expr::World for View<'a> {
         self.core.rec_read(eid, attr);
         if matches!(eid.as_bytes().first(), Some(b'P' | b'A' | b'R' | b'C')) && !self.core.docs.contains_key(eid) { if let Some(v) = expr::reason_attr(eid, attr) { return v; } }   // an engine reason (`Refused:boom`): a synthetic entity with no row, it answers `cls` and `text` (before the foreign test: its detail may hold a `::`)
         if self.core.own_ns.is_some() { if let Some(v) = self.core.foreign_read(eid, attr) { return v; } }
+        if let Some(v) = self.core.def_attr(eid, attr) { return v; }   // a definition exposed as an entity (#1143)
         let Some(e) = self.core.docs.get(eid) else {
             if self.core.unloaded.contains_key(eid) { self.core.wanted.borrow_mut().insert(eid.to_string()); return V::None; }   // stored, not loaded: asked for (the host loads it between rounds), not absent
             if self.core.collected_set.contains(eid) { return V::collected(COLLECTED); }   // a virtual entity nothing held any more: a null that says so
@@ -511,6 +515,12 @@ impl<'a> expr::World for View<'a> {
     fn meta(&self, eid: &str) -> V {
         let eid = &*self.core.resolved(eid);
         self.core.rec_read(eid, "meta");
+        if let Some(d) = self.core.def_props(eid) {   // a definition exposed as an entity: its class and the names it answers, no getters or setters of its own
+            let list = |v: Vec<String>| V::List(v.into_iter().map(V::Str).collect());
+            let mut names: Vec<String> = d.keys().cloned().collect(); names.sort();
+            return V::Dict(vec![("class".into(), V::Str(class_of_eid(eid))), ("parents".into(), list(vec![])), ("properties".into(), list(names)), ("uncovered".into(), list(vec![])), ("types".into(), V::List(vec![])),
+                ("getters".into(), list(vec![])), ("setters".into(), V::List(vec![])), ("verbs".into(), V::List(vec![]))]);
+        }
         let Some(e) = self.core.docs.get(eid) else {
             if self.core.unloaded.contains_key(eid) { self.core.wanted.borrow_mut().insert(eid.to_string()); return V::None; }   // stored, not loaded: asked for
             return V::Nil(Reason::Ent(format!("Absent:{eid} does not exist")));   // not there: a null that says so, as `attr` does
@@ -733,7 +743,7 @@ impl Core {
             props: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), evicted: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), evicted: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
@@ -1401,6 +1411,28 @@ impl Core {
         v
     }
 
+    /// The props of a definition exposed as an entity (`Getter:X:y`, `Setter:X:y:n`), or None when `eid` is not one (#1143).
+    pub fn def_props(&self, eid: &str) -> Option<serde_json::Map<String, J>> {
+        if !(eid.starts_with("Getter:") || eid.starts_with("Setter:")) { return None; }
+        self.defs.read().unwrap_or_else(|e| e.into_inner()).get(eid).cloned()
+    }
+    /// Is `eid` a definition the engine exposes as an entity (read-only)?
+    pub fn is_def(&self, eid: &str) -> bool { (eid.starts_with("Getter:") || eid.starts_with("Setter:")) && self.defs.read().unwrap_or_else(|e| e.into_inner()).contains_key(eid) }
+    /// The ids of the exposed definitions that start with `prefix` (`Getter:` / `Setter:`).
+    pub fn def_ids(&self, prefix: &str) -> Vec<String> {
+        let d = self.defs.read().unwrap_or_else(|e| e.into_inner());
+        d.range(prefix.to_string()..).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect()
+    }
+    /// A read of a property of an exposed definition: `eid`, `cls`, or what the view holds; a name it does not hold is an absent property, as on any entity.
+    fn def_attr(&self, eid: &str, attr: &str) -> Option<V> {
+        let p = self.def_props(eid)?;
+        Some(match attr {
+            "eid" => V::Str(eid.to_string()),
+            "cls" => V::Str(class_of_eid(eid)),
+            _ => match p.get(attr) { Some(j) => expr::from_json(j), None => V::Nil(Reason::Ent(format!("Absent:{eid}.{attr}"))) },
+        })
+    }
+
     pub fn native_call(&self, f: &str, a: &[V]) -> Option<Result<V, String>> {
         if f == "instances" {
             // every entity of a class (its eid class, or a kind in its `parents` list; not its ancestors'), in id order, as entities; an entity with `scratch = true` (the scaffolding of
@@ -1431,6 +1463,8 @@ impl Core {
                     v
                 }
             };
+            let mut ids: Vec<String> = ids.to_vec();
+            if c.eq_ignore_ascii_case("Getter") || c.eq_ignore_ascii_case("Setter") { ids.extend(self.def_ids(&format!("{}:", if c.eq_ignore_ascii_case("Getter") { "Getter" } else { "Setter" }))); }   // the definitions exposed as entities (#1143)
             return Some(Ok(V::List(ids.iter().map(|k| V::Ent(k.clone())).collect())));
         }
         if f == "near" { return Some(self.near(a)); }
