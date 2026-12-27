@@ -1,4 +1,4 @@
-//! A getter reads WHEN a property last changed (#1143, operator 2026-12-27): `time(<entity>.<prop>)`, the epoch time of the last change of the VALUE of `<prop>`
+//! A getter reads WHEN a property last changed (#1143, operator 2026-12-27): `time(ref(<entity>.<prop>))`, the epoch time of the last change of the VALUE of `<prop>`
 //! (a write of the same value is no change), for a stored property and for a getter's value; a null that says why while the property never had a value.
 //! `time()` is the current time. The clock is injected: nothing sleeps.
 use cliffvm::host::{Host, Options};
@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const PACK: &str = "PACK pt 1\n\
-Note.n_t getter: time(this.n)\n\
+Note.n_t getter: time(ref(this.n))\n\
 Note.big getter: this.n > 5\n\
-Note.big_t getter: time(this.big)\n\
-Note.zz_t getter: time(this.zz)\n\
+Note.big_t getter: time(ref(this.big))\n\
+Note.zz_t getter: time(ref(this.zz))\n\
 Note.now_t getter: time()\n\
-Note.val_t getter: time(this.n + 1)\n\
-Note.zz_why getter: str(why(time(this.zz)))\n";
+Note.val_t getter: time(ref(this.n + 1))\n\
+Note.zz_why getter: str(why(time(ref(this.zz))))\n";
 
 fn seat(store: Option<&std::path::Path>, clock: &Arc<AtomicU64>) -> Host {
     let c = clock.clone();
@@ -119,5 +119,5 @@ fn an_argument_that_is_not_a_property_is_refused() {
     story(&h, &c);
     assert_eq!(h.get("Note:a", "val_t"), J::Null);
     let why = h.snapshot()["Note:a"]["props"]["failed"].to_string();
-    assert!(why.contains("needs a property, not a value"), "{why}");
+    assert!(why.contains("ref needs a property path"), "{why}");
 }
