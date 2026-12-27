@@ -135,7 +135,7 @@ fn stored_loader(db: Arc<Mutex<Connection>>) -> crate::vm::Loader {
         let db = db.lock().unwrap_or_else(|e| e.into_inner());
         let (body, updated): (String, f64) = db.query_row(&format!("SELECT body, updated FROM {ROWS} WHERE k = ?"), params![eid], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten()?;
         let row: J = serde_json::from_str(&body).ok()?;
-        Some(crate::vm::StoredRow { cls: row["cls"].as_str().unwrap_or("").to_string(), props: row["props"].as_object().cloned().unwrap_or_default(), updated, born_by: row["born_by"].as_str().map(String::from) })   // a getter's stored value too: the read is right away
+        Some(crate::vm::StoredRow { cls: row["cls"].as_str().unwrap_or("").to_string(), props: row["props"].as_object().cloned().unwrap_or_default(), updated, born_by: row["born_by"].as_str().map(String::from), changed: row["changed"].as_object().cloned().unwrap_or_default() })   // a getter's stored value too: the read is right away
     })
 }
 
@@ -321,7 +321,7 @@ pub fn give_back_freed_pages() {
     unsafe { libc::malloc_trim(0); }
 }
 
-struct Pending { row: Option<(String, Map<String, J>, Map<String, J>)>, dirty: bool, updated: f64, by: Option<String> }
+struct Pending { row: Option<(String, Map<String, J>, Map<String, J>)>, dirty: bool, updated: f64, by: Option<String>, changed: Map<String, J> }
 
 /// Holds the round's time for the length of an outside write; the previous one comes back when it ends.
 struct RoundTs<'a> { h: &'a Host, prev: u64 }
@@ -683,7 +683,9 @@ impl Host {
         {
             let mut g = self.eng();
             let (core, f, seq) = &mut *g;
+            let keys: Vec<String> = props.keys().cloned().collect();
             f.arrive(core, eid.into(), cls.into(), props, ts);
+            core.stamp_changed(eid, keys, ts);   // the first values are a change, at the birth's time
             f.set_round_by(stamp);   // the birth round's signals carry the birth's writer (docs/signals.md)
             if let Some(b) = by { core.born_by.insert(eid.to_string(), b.to_string()); }
             f.settle(core, &NullHost, ts, seq);
@@ -1181,7 +1183,8 @@ impl Host {
             let mut g = self.eng(); let (core, f, _) = &mut *g;
             core.updated.insert(eid.clone(), updated);
             if let Some(b) = row["born_by"].as_str() { core.born_by.insert(eid.clone(), b.to_string()); }
-            f.arrive(core, eid, cls, restore_props(&row), now);
+            f.arrive(core, eid.clone(), cls, restore_props(&row), now);
+            if let Some(t) = row["changed"].as_object() { core.set_changed(&eid, t); }
             n += 1;
         }
         self.note_unloaded();
@@ -1366,16 +1369,17 @@ impl Host {
 
     /// Write back the rows the open transaction changed.
     fn flush(&self, db: &Connection) {
-        let dirty: Vec<(String, (String, Map<String, J>, Map<String, J>), f64, Option<String>)> = {
+        let dirty: Vec<(String, (String, Map<String, J>, Map<String, J>), f64, Option<String>, Map<String, J>)> = {
             let mut g = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let Some(m) = g.as_mut() else { return };
-            m.iter_mut().filter(|(_, p)| p.dirty).filter_map(|(k, p)| { p.dirty = false; p.row.clone().map(|r| (k.clone(), r, p.updated, p.by.clone())) }).collect()
+            m.iter_mut().filter(|(_, p)| p.dirty).filter_map(|(k, p)| { p.dirty = false; p.row.clone().map(|r| (k.clone(), r, p.updated, p.by.clone(), p.changed.clone())) }).collect()
         };
-        for (eid, (cls, p, w), updated, by) in dirty { self.write_row(db, &eid, &cls, &p, &w, updated, by.as_deref()); }
+        for (eid, (cls, p, w), updated, by, changed) in dirty { self.write_row(db, &eid, &cls, &p, &w, &changed, updated, by.as_deref()); }
     }
 
-    fn write_row(&self, db: &Connection, eid: &str, cls: &str, props: &Map<String, J>, writers: &Map<String, J>, updated: f64, by: Option<&str>) {
+    fn write_row(&self, db: &Connection, eid: &str, cls: &str, props: &Map<String, J>, writers: &Map<String, J>, changed: &Map<String, J>, updated: f64, by: Option<&str>) {
         let mut body = json!({"cls": cls, "props": props, "writers": writers});
+        if !changed.is_empty() { body["changed"] = J::Object(changed.clone()); }   // the time each property last changed (`<entity>.updated_<prop>`); a row of an older seat has none
         if let Some(b) = by { body["born_by"] = json!(b); }   // one string, only for an entity that has a cause
         let body = body.to_string();
         // the row, its class and the time of the write are ONE statement of the write's own transaction
@@ -1390,8 +1394,9 @@ impl Host {
         let body = got.map(|g| g.0);
         let parsed = body.and_then(|b| serde_json::from_str::<J>(&b).ok());
         let by = parsed.as_ref().and_then(|j| j["born_by"].as_str().map(String::from));
+        let changed = parsed.as_ref().and_then(|j| j["changed"].as_object().cloned()).unwrap_or_default();
         let row = parsed.map(|j| (j["cls"].as_str().unwrap_or("").to_string(), j["props"].as_object().cloned().unwrap_or_default(), j["writers"].as_object().cloned().unwrap_or_default()));
-        if let Some(m) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.insert(eid.into(), Pending { row, dirty: false, updated, by }); }
+        if let Some(m) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.insert(eid.into(), Pending { row, dirty: false, updated, by, changed }); }
     }
 
     fn store_born(&self, eid: &str, cls: &str, props: &Map<String, J>, stamp: &str, by: Option<&str>) {
@@ -1410,7 +1415,11 @@ impl Host {
         let mut wrote = created || c != cls;
         *c = cls.to_string();
         for (k, v) in props {
-            if p.get(k) != Some(v) || w.get(k).and_then(|x| x.as_str()) != Some(stamp) { changed = true; wrote = true; p.insert(k.clone(), v.clone()); w.insert(k.clone(), json!(stamp)); }
+            if p.get(k) != Some(v) || w.get(k).and_then(|x| x.as_str()) != Some(stamp) {
+                changed = true; wrote = true;
+                if p.get(k) != Some(v) { slot.changed.insert(k.clone(), json!(ts)); }
+                p.insert(k.clone(), v.clone()); w.insert(k.clone(), json!(stamp));
+            }
         }
         slot.dirty = changed;   // nothing that differs: the row is not written
         if wrote { slot.updated = ts; }
@@ -1452,6 +1461,7 @@ impl Host {
         if same_value && same_writer { return; }
         if new.is_null() { p.remove(prop); } else { p.insert(prop.into(), new.clone()); }
         w.insert(prop.into(), json!(stamp));
+        if !same_value { slot.changed.insert(prop.into(), json!(ts)); }
         slot.dirty = true;
         slot.updated = ts;
         drop(g); drop(db);   // the engine's lock is never taken under the store's (the loader takes the store's under the engine's)

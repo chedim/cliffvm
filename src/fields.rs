@@ -533,6 +533,8 @@ pub struct Fields {
     loaded: std::collections::HashSet<String>,
     /// stored entities loaded this run: the FIRST value a getter gets after a load is not a change (the row used to hold it), so no setter hears it (`emit_getter`); cleared when the run is quiet
     quiet_load: std::collections::HashSet<String>,
+    /// some getter has read an `updated_<prop>` (never reset): only then does a write also mark that name (one flag test per write otherwise)
+    time_read: bool,
     /// class -> dtype of the MAPPED classes (`MAPPED <Class> f16`: their `v` lives in the native vector store, vecstore.rs); shared with the core
     mapped: crate::vm::MappedMap,
     /// set while the setters of a write on a VIRTUAL entity run: what they write to a stored entity is marked `virt` in `out`, so the host journals it as an
@@ -597,7 +599,7 @@ impl Fields {
         let mut f = Fields { outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
-            appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), mapped: Default::default(), trigger_virtual: false };
+            appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), time_read: false, mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
         f.load_order.push("goalgraph".into());
@@ -1676,6 +1678,7 @@ impl Fields {
         let mut ins: Vec<(String, String)> = reads.into_iter().filter(|(e, p)| !(e == eid && *p == g.prop)).collect();
         if reads_clock { ins.push((CLOCK.into(), String::new())); }
         ins.sort(); ins.dedup();
+        if !self.time_read && ins.iter().any(|(_, p)| p.starts_with(crate::vm::PROP_TIME)) { self.time_read = true; }
         for (e, p) in &ins { crate::stats::note_getter_read(e, p); }   // a read of `Activity:main`'s data is its consumer signal (stats.rs)
         if ins.iter().all(|(e, _)| e.starts_with('\u{0}') || e.is_empty()) { core.getter_reads.remove(&key2); } else { core.getter_reads.insert(key2.clone(), ins.iter().filter(|(e, _)| !e.starts_with('\u{0}') && !e.is_empty()).cloned().collect()); }
         for k in &ins { if core.own_ns.is_some() && core.is_foreign(&k.0) { self.link.dirty = true; } self.deps.entry(k.clone()).or_default().insert(key.clone()); }
@@ -1748,6 +1751,7 @@ impl Fields {
     /// A write changed (eid, prop): every getter instance that read it, or that asked `referencing(_, prop)`, is dirty.
     fn mark(&mut self, eid: &str, prop: &str) {
         self.mark_key(&(eid.to_string(), prop.to_string()));
+        if self.time_read { self.mark_key(&(eid.to_string(), format!("{}{prop}", crate::vm::PROP_TIME))); }   // what read WHEN the property changed
     }
 
     fn mark_key(&mut self, k: &(String, String)) { self.mark_key_with(k, true) }
