@@ -457,7 +457,7 @@ impl Host {
         }
         let mut fields = Fields::goalgraph();
         core.mapped = fields.mapped_handle();
-        core.members = fields.members_handle(); core.verbs = fields.verbs_handle(); core.uncovered = fields.uncovered_handle(); core.props = fields.props_handle(); core.facets = fields.facets_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
+        core.members = fields.members_handle(); core.verbs = fields.verbs_handle(); core.uncovered = fields.uncovered_handle(); core.props = fields.props_handle(); core.facets = fields.facets_handle(); core.defs = fields.defs_handle(); core.storage = fields.storage_handle(); core.set_lazy(fields.lazy_handle());   // the core reads the classes' modes too (`.pinned`)
         fields.inbound_by_host = true;
         fields.recall = true;   // the guard of `recall:dials`: a write that fails its guard is put back (fields.rs `recall_on`)
         fields.calls_refused = true;
@@ -547,6 +547,7 @@ impl Host {
         // an outside None written to an ENTITY (no property) is its death, the mirror of a birth: journalled as the `retire = true` it is, so a replay destroys it again
         let (prop, new) = if prop.is_empty() && new.is_null() { ("retire", json!(true)) } else { (prop, new) };
         if crate::vm::vm_provided(prop).is_some() { return; }   // the VM's own, read-only: refused, not journalled
+        if self.eng().0.is_def(eid) { return; }   // a definition exposed as an entity (#1143): read-only, dropped, not journalled
         let ts = self.now();
         // a MAPPED class's `v` is journalled COMPACT (base64 of the f16 bytes), so a replay restores the same f16 values; a refused one is a receipt, not a journal line
         let new = match self.vector_form(eid, prop, new, ts) { Ok(n) => n, Err(()) => return };

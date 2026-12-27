@@ -272,6 +272,45 @@ impl Node {
     }
 }
 
+impl Node {
+    /// The class names the expression names (#1143, definitions exposed as entities): a constructor `Class(...)`, `x is Class`, a `match (a:Class)` label, an entity literal `Class:id`,
+    /// and the text given as the class to `instances`, `ordered`, `by_value`, `count_by`. In order of first sight, no duplicates.
+    pub fn classes(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let mut stack: Vec<&Node> = vec![self];
+        let mut add = |c: &str, out: &mut Vec<String>| { if !c.is_empty() && !out.iter().any(|o| o == c) { out.push(c.to_string()); } };
+        while let Some(n) = stack.pop() {
+            match n {
+                Node::Const(_) | Node::Name(_) => {}
+                Node::List(v) | Node::And(v) | Node::Or(v) => stack.extend(v.iter().rev()),
+                Node::Call(f, v) => {
+                    if matches!(f.as_str(), "instances" | "ordered" | "by_value" | "count_by") { if let Some(Node::Const(V::Str(c))) = v.first() { add(c, &mut out); } }
+                    stack.extend(v.iter().rev());
+                }
+                Node::Dict(v) => stack.extend(v.iter().rev().map(|(_, n)| n)),
+                Node::Dyn(a) | Node::Attr(a, _) | Node::Neg(a) | Node::Not(a) => stack.push(a),
+                Node::Is(a, names, _) => { for c in names { add(c, &mut out); } stack.push(a); }
+                Node::Index(a, c) | Node::Bin(_, a, c) | Node::Let(_, a, c) => { stack.push(c); stack.push(a); }
+                Node::Compare(a, ops) => { stack.extend(ops.iter().rev().map(|(_, n)| n)); stack.push(a); }
+                Node::Comp(e, _, i, c) => { if let Some(c) = c { stack.push(c); } stack.push(i); stack.push(e); }
+                Node::If(a, c, d) => { stack.push(d); stack.push(c); stack.push(a); }
+                Node::Ent(parts) => {
+                    if let Some(EntPart::Lit(t)) = parts.first() { if t.contains(':') { add(&crate::vm::class_of_eid(t), &mut out); } }
+                    for p in parts.iter().rev() { if let EntPart::Key(n) = p { stack.push(n); } }
+                }
+                Node::Ctor(c, args) => { add(c, &mut out); stack.extend(args.iter().rev().map(|(_, n)| n)); }
+                Node::Match(sp) => {
+                    for st in &sp.steps { if let Some(l) = &st.label { add(l, &mut out); } }
+                    if let Some(c) = &sp.cond { stack.push(c); }
+                    for (_, it) in &sp.items { match it { MItem::Plain(n) | MItem::Agg(_, _, Some(n)) => stack.push(n), _ => {} } }
+                    for (o, _) in &sp.order { if let MOrd::Expr(n) = o { stack.push(n); } }
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Drop for Node {
     fn drop(&mut self) {
         let mut stack: Vec<Node> = vec![];

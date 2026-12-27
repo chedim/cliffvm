@@ -7,7 +7,9 @@ const GOALGRAPH: &str = include_str!("fixtures/goalgraph.json");
 
 #[test]
 fn the_text_pack_equals_the_migrated_triggers() {
-    assert_eq!(goalgraph_setters(), translated_goalgraph_setters(GOALGRAPH));
+    // the text pack carries its comments as `doc`, the migrated triggers have none: the behaviour is what must be equal
+    let undoc = |v: Vec<cliffvm::fields::OnSet>| v.into_iter().map(|s| cliffvm::fields::OnSet { doc: String::new(), ..s }).collect::<Vec<_>>();
+    assert_eq!(undoc(goalgraph_setters()), undoc(translated_goalgraph_setters(GOALGRAPH)));
     assert_eq!(goalgraph_setters().len(), 9);
 }
 
@@ -39,7 +41,7 @@ Goal.status on-setter bare:
     assert_eq!(got[0], OnSet { on_write: false, on_append: false, on_load: false, key: String::new(), name: "tidy".into(), cls: "Task".into(), prop: "status".into(),
         when: "this.status == 'done'".into(), writes: vec![w("this", "note", "'done -- not a comment'")],
         els: vec![("this.status == 'stuck'".into(), vec![w("this", "note", "'stuck'"), w("this.goal", "replan", "'stuck: ' + this.eid")]),
-                  ("True".into(), vec![w("this", "note", "''")])], pack: String::new(), below: None });
+                  ("True".into(), vec![w("this", "note", "''")])], pack: String::new(), doc: "a comment line".into(), below: None });
     assert_eq!(got[1].when, "True");
     assert_eq!(got[1].writes, vec![w(LLM_CALL, "", "{'about': this.eid, 'lane': 'planner'}")]);
     assert_eq!(got[2].when, "True");
