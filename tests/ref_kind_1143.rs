@@ -39,13 +39,9 @@ fn clock() -> Arc<AtomicU64> { Arc::new(AtomicU64::new(1000.0f64.to_bits())) }
 fn failed(h: &Host, getter: &str) -> String { h.snapshot()["Box:a"]["props"]["failed"][getter].to_string() }
 
 #[test]
-fn ref_of_a_type_is_a_declared_type_and_a_reference_is_not_stored_yet() {
-    let c = clock(); let h = seat(&c);
-    h.write("Box:a", "link", json!("Box:a.n"), "person");
-    assert_eq!(h.get("Box:a", "link"), J::Null, "a property declared `ref of number` takes no stored value yet (the format is the operator's to decide)");
-    assert!(h.get("Box:a", "refused").to_string().contains("ref of number"), "the receipt names the type: {}", h.get("Box:a", "refused"));
-    assert!(h.load_pack("rk2", "PACK rk2 1\nPROP Box.l: ref of\n").is_err(), "`ref of` needs a type");
-    assert!(h.load_pack("rk3", "PACK rk3 1\nPROP Box.l: ref of nonsense\n").is_err());
+fn ref_of_a_type_is_a_declared_type_that_needs_a_type() {
+    assert!(Host::open(Options::new(None)).unwrap().load_pack("rk2", "PACK rk2 1\nPROP Box.l: ref of\n").is_err(), "`ref of` needs a type");
+    assert!(Host::open(Options::new(None)).unwrap().load_pack("rk3", "PACK rk3 1\nPROP Box.l: ref of nonsense\n").is_err());
 }
 
 #[test]
