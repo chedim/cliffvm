@@ -1,0 +1,66 @@
+# Doc changes for the membrane agent (docs/cliffvm.md, docs/time.md), #1143: the schedule line of a getter or a setter
+
+cliffvm cannot edit those; apply them with the cliffvm commits named here. The design is the operator's (12-27); what is NOT approved is listed under "Flagged". Not built, as asked: reading the past, `seek`, `after`/`before`/`at`, the langolier, the model's wake, `ELSE` enforcement.
+
+## What it is
+
+A getter or a setter definition may END with one optional schedule line, part of the definition's own text. Without one it never runs on a clock (as before).
+
+```
+Note.late getter:
+  this.n > 5
+  offset 4s after time(ref(Boot:main.started))
+
+Note.nudge on-setter nudge:
+  ALWAYS:
+    this.n = (this.n or 0) + 1
+  every 1h
+```
+
+| line | meaning |
+|---|---|
+| `offset <duration> after <anchor>` | armed for anchor + duration, once (a getter or a setter) |
+| `offset <duration> before <anchor>` | refused when the text is read. Getter: `reading the past is not built yet`. Setter: `a setter cannot act in the past` |
+| `every <duration>` | recurring, a grid of the duration, anchored on the start of its first arming (a seat start, a birth, a rewrite) |
+| `every <cron string>` | NOT built (see "Flagged" 1): refused with a reason |
+
+- `<duration>` is `<n><unit>`: `n` a whole number (`offset`: 0 or more; `every`: above 0), unit `s`, `m`, `h` or `d` (the grammar of `time(<text>)` and of the Future pack).
+- `<anchor>` is a TIME EXPRESSION: any expression that gives epoch seconds (`time(ref(Boot:main.started))`, `time('2026-12-28 09:00')`, `min(a, b + 4)`). It is evaluated per entity (`this` is the entity). No boolean operators on offsets.
+- The schedule line must be the LAST line of the definition and there is at most one; a body line after it is refused (`the schedule line ends the definition`).
+
+## How the text is read, and where the line lives
+
+Grounded in `cliffvm:src/syntax.rs` (`parse_pack_in`): a pack is read line by line. A getter is `<Class>.<prop> getter:` plus its expression on the header line or on the indented lines under it (locals, the value, `WHEN` arms); a setter is `<Class>.<prop> on-setter <name>:` plus indented `WHEN`/`ELSE`/`ALWAYS` branches of `target.prop = expr` lines. The result is `Getter {cls, prop, expr, ...}` and `OnSet {name, cls, prop, when, writes, els, ...}` in `cliffvm:src/fields.rs`; `compose` stacks the layers (a getter's arms of every layer form one expression; a setter of the same class, property and name in a higher layer replaces the one below).
+
+The existing grammar CAN take a trailing line, with no change to what it reads today: an indented line that begins with `offset <digit>` or `every <digit>` / `every @` is not an expression (two names side by side), not a local (`name = expr`) and not a write, so it is unambiguous in a getter body and in a setter body. It is recognised before those readings and stored on the definition (`Getter.sched`, `OnSet.sched`, a `Sched` value); `print` writes it back (`parse(print(s)) == s`). In a multi-arm getter the line goes after the last arm and belongs to the whole definition (the field); of several layers the TOP layer's line is the one in force (the layer that supplies the arms' first match supplies the clock, a layer without a line does not remove the one below).
+So the chosen form is: the last indented line of the body, `offset <duration> after <anchor>`, `offset <duration> before <anchor>` or `every <duration>`. No new header, no new block.
+
+## How it arms, how it runs
+
+- **A planner per definition, a getter.** `compose` adds, for each scheduled definition on class `C` named `k` (the getter's property, or the setter's name with `-` as `_`), one hidden getter `C.armed_<k>`: for `offset ... after` its expression is `(<anchor>) + <seconds>`, so its value is the epoch second the definition is armed for; for `every` it is the schedule text (a constant that changes when the line is rewritten). It is an ordinary getter: the engine's own read tracking makes it recompute when, and only when, something the anchor read changes. That is how an anchor that MOVES re-arms the definition (as the Future pack's `at` does), how a rewrite re-arms it (the planner's text changes, so it is computed again for every instance) and how a removal disarms it (the planner is gone; its timers are dropped). An anchor that has no time is a null with a reason, so the planner is a null with that reason (`why(this.armed_<k>)`) and the definition is UNARMED.
+- **The armed time is RAM.** One entry per (entity, definition) in `Fields::timers` (a sorted set of `(epoch second, entity, planner)`) and one in its index; nothing is stored. It is re-derived at every load: the planner is computed again when the pack loads and the entity is born or read from the store, so a seat start arms every scheduled definition from its text.
+- **No polling.** The planner reads no clock (the engine's `clock` input, `CLOCK`, is not marked for it: it is not a clock reader and it does not recompute per tick). The one wake is `Fields::take_due(now)`: the smallest entry of the sorted set, an O(1) look when nothing is due. `Host::wake_due` is called by `Host::tick` and by every turn of `Host::run` (every 50 ms): the loop wakes at the chosen time, not on a getter's recompute. `Host::next_wake()` names the next armed second.
+- **A fire is an outside write, so it is journalled.** When the time comes the host writes `fired_<k> = <the armed second>` to the entity (writer `schedule`) like any outside write: stored, journalled, replayable. The write itself is what the engine reacts to: for a getter it marks the getter dirty and the round re-evaluates it; for a setter it runs that setter once (its branches chosen as for a write of its property; `this.<prop>` is what the entity holds). A one-shot is never armed again for a second that is at or below its `fired_<k>`: that is how a restart knows it already ran. A recurring definition is armed again for the next second of its grid after the fire (a late wake skips the slots it missed; no catch-up).
+- **Restart.** At a seat start (`Host::rebuild`) a one-shot whose armed second has passed and that never fired FAILS with the reason `its time passed while the seat was down`: a getter's property reads as an Error with that reason (`failed`), a setter leaves its receipt (`refused`) on the entity; nothing is run. A recurring one is armed for its next second. A one-shot whose anchor moves later re-arms and, because it is later than its `fired_<k>`, may run again.
+- **Replay runs no timers.** Nothing in `Host::replay` ticks or wakes: the journalled `fired_<k>` lines are applied as writes and re-derive what the fire did (the setter's writes, the getter's value); every timer a replay arms is cleared by the `fired_<k>` line that follows it, and the ones not yet fired stay armed, as they are in the live host. A replay of the journal equals the live run (tests below).
+- **Cycles.** A ring of scheduled definitions, each anchored on what the next one makes (`a` after `time(ref(this.b))`, `b` after `time(ref(this.a))`), is refused: the pack that closes it is parked with `schedule ring: <A> -> <B> -> <A>` as its reason (`pack_errors`, as for a missing import). The check reads the anchors for the properties other scheduled definitions give or write; it is conservative by name.
+
+## Cost
+
+Measured, release build (`tests/schedule_1143.rs`, `the_cost_of_a_scheduled_definition`, run by hand with `--ignored`): see the numbers at the end of this page ("Measured").
+
+## Flagged, not approved
+
+1. **The calendar form (a cron string) is NOT built.** The rules of the cron string (five fields, steps, ranges, `@every`, day-of-month/day-of-week OR) are c1f in the membrane pack `cron.c1f` (about 130 lines of getters). The engine cannot call a pack, and a second copy in Rust is what was ruled out. `every <cron string>` is refused with that reason. `every <n><unit>` is the `@every <n><unit>` of that pack. To build it there is one clean way: move the arithmetic into the engine as ONE builtin (`cron_next(schedule, after)`) that `cron.c1f` also calls; that is a change to both repositories and the operator's to decide.
+2. **The names `armed_<k>` and `fired_<k>`** (the planner and the fire write) are mine: properties of the entity, readable and journalled. Proposal, not approved.
+3. **The wake granularity** is the loop's turn (50 ms) and the tick's one second; nothing finer. Proposal, not approved (no constant was added: both exist).
+4. **The ring check is by name** (conservative); a false ring parks a pack with its reason.
+5. An entity that leaves memory (eviction) keeps its armed timers: the fire loads it for the run. An unloaded entity's missed one-shot is judged at the seat start only.
+
+## For docs/time.md and docs/cliffvm.md
+
+- docs/time.md, section "Time", "The schedule line": replace "(spelling approved in shape, the grammar is not built)" with the grammar above (`offset <duration> after <anchor>`, `every <duration>` built; `offset ... before` refused for both kinds with their reasons; the cron string not built); "Lacks": drop "the schedule line on a definition".
+- docs/cliffvm.md: a section "The schedule line" with the table, the planner/fire flow, the restart and replay rules and the tests.
+- Tests: `cliffvm:tests/schedule_1143.rs` (in process, an injected clock), `cliffvm:tests/syntax_schedule_1143.rs`.
+
+Journal: NO format change. The fire is a `Write` line with writer `schedule` and property `fired_<k>`; an older reader replays it as the plain write it is.
