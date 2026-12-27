@@ -330,9 +330,11 @@ fn stale_setter_read(setters: &[OnSet], getters: &[Getter]) -> Option<String> {
     None
 }
 
-/// Does the expression read the current time: the name `clock`, or the call `time()` (no argument: `time(this.p)` reads a change time, not the clock).
+/// Does the expression read the current time: the name `clock`, or a call `time(...)` other than `time(ref(...))` (which reads a change time, not the clock).
 fn reads_now(expr: &str) -> bool {
-    reads_name(expr, "clock") || { let t: String = expr.chars().filter(|c| !c.is_whitespace()).collect(); t.match_indices("time()").any(|(i, _)| i == 0 || !(t.as_bytes()[i - 1].is_ascii_alphanumeric() || t.as_bytes()[i - 1] == b'_')) }
+    if reads_name(expr, "clock") { return true; }
+    let t: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    t.match_indices("time(").any(|(i, _)| (i == 0 || !(t.as_bytes()[i - 1].is_ascii_alphanumeric() || t.as_bytes()[i - 1] == b'_')) && !t[i + 5..].starts_with("ref("))
 }
 
 fn reads_name(expr: &str, name: &str) -> bool {
@@ -3183,6 +3185,7 @@ fn value_fits(t: &crate::syntax::VerbType, v: &J, core: &Core) -> bool {
         VerbType::Number => v.is_number(),
         VerbType::Bool => v.is_boolean(),
         VerbType::Object => v.is_object(),
+        VerbType::Ref(_) => false,   // a reference is not stored yet: no JSON value is one (the format is the operator's to decide)
         VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| value_fits(i, x, core))),
         VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {
             c == "Entity" || e.cls == *c || e.props.get("parents").and_then(|p| p.as_array()).map_or(false, |p| p.iter().any(|x| x.as_str() == Some(&format!("cls:{c}"))))

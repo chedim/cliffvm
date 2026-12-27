@@ -32,6 +32,15 @@ fn zone(ts: f64) -> (i64, String) {
 #[cfg(not(unix))]
 fn zone(_ts: f64) -> (i64, String) { (0, "UTC".into()) }
 
+/// The epoch second of a local wall time in the seat's zone (the zone's rule at that time; a time the clock skips or repeats takes the first reading).
+pub fn from_local(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> f64 {
+    let (y2, m2) = if mo <= 2 { (y - 1, mo + 12) } else { (y, mo) };
+    let days = 365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 + (153 * (m2 - 3) + 2) / 5 + d - 719469;
+    let wall = days * 86400 + h * 3600 + mi * 60 + s;
+    let first = wall - zone(wall as f64).0;
+    (wall - zone(first as f64).0) as f64
+}
+
 pub fn local(ts: f64) -> V {
     let (off, name) = zone(ts);
     let secs = ts.floor() as i64 + off;

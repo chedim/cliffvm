@@ -2202,5 +2202,5 @@ pub fn class_of_eid(eid: &str) -> String {
 
 /// What a value is, for a refusal that names it.
 fn describe(v: &V) -> &'static str {
-    match v { V::None | V::Nil(_) => "null", V::Error(_) => "an error", V::Bool(_) => "a bool", V::Int(_) | V::Float(_) => "a number", V::Str(_) => "a text", V::List(_) => "a list", V::Dict(_) => "a dict", V::Ent(_) => "an entity" }
+    match v { V::None | V::Nil(_) => "null", V::Error(_) => "an error", V::Bool(_) => "a bool", V::Int(_) | V::Float(_) => "a number", V::Str(_) => "a text", V::List(_) => "a list", V::Dict(_) => "a dict", V::Ent(_) => "an entity", V::Ref(..) => "a reference" }
 }
