@@ -182,6 +182,70 @@ pub struct Getter {
     pub doc: String,
     /// the schedule line the definition ends with (`syntax::Sched`), if any: the engine evaluates the getter again at its armed second
     pub sched: Option<crate::syntax::Sched>,
+    /// set on the PLANNER the engine adds for a scheduled definition (`Plan`): this getter is the definition's armed second, not a getter a pack wrote
+    pub plan: Option<Plan>,
+}
+
+/// What a planner getter arms (docs/time.md, the schedule line): the definition (a getter's property or a setter's name), whether it is a setter, and the grid of an `every`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan { pub of: String, pub setter: bool, pub every: Option<f64> }
+
+/// The planner's property of a scheduled definition (`k`: the getter's property, or the setter's name), the property a fire is written to, and the text of the reason a missed one-shot carries.
+pub fn armed_prop(k: &str) -> String { format!("armed_{}", k.replace('-', "_")) }
+const FIRED: &str = "fired_";
+const ARMED: &str = "armed_";
+/// The writer of a fire (an outside write: journalled, so a replay re-derives what it did).
+pub const SCHEDULE_WRITER: &str = "schedule";
+const MISSED: &str = "its time passed while the seat was down";
+fn at_key(at: f64) -> u64 { if at > 0.0 { at.to_bits() } else { 0 } }
+/// A ring among the scheduled definitions of some packs: each is anchored on what the next one gives or writes (`a` after `time(ref(this.b))`, `b` after `time(ref(this.a))`), or on itself. The ring as `A -> B -> A`.
+/// Conservative by name: a definition gives its property (a getter) or the properties its setter writes to `this`; an anchor reads one when it names it (on the same class, or with the class written as an entity literal).
+fn schedule_ring<'a>(packs: impl Iterator<Item = &'a crate::syntax::Pack>) -> Option<String> {
+    type Def = (String, String, String, Vec<String>);   // (label, class, anchor, what it gives)
+    let mut defs: Vec<Def> = vec![];
+    for p in packs {
+        for g in &p.getters { if let Some(crate::syntax::Sched::After { anchor, .. }) = &g.sched { defs.push((format!("{}.{}", g.cls, g.prop), g.cls.clone(), anchor.clone(), vec![g.prop.clone()])); } }
+        for st in &p.setters {
+            if let Some(crate::syntax::Sched::After { anchor, .. }) = &st.sched {
+                let gives = std::iter::once(&st.writes).chain(st.els.iter().map(|(_, w)| w)).flatten().filter(|(t, _, _)| t == "this").map(|(_, pr, _)| crate::syntax::written(pr).to_string()).collect();
+                defs.push((format!("{}.{}", st.cls, st.name), st.cls.clone(), anchor.clone(), gives));
+            }
+        }
+    }
+    // an edge a -> b: b's anchor reads what a gives, so a's run moves b's second
+    let edge = |a: usize, b: usize| defs[a].3.iter().any(|o| reads_name(&defs[b].2, o) && (defs[a].1 == defs[b].1 || defs[b].2.contains(&format!("{}:", defs[a].1))));
+    fn walk(n: usize, edge: &dyn Fn(usize, usize) -> bool, start: usize, path: &mut Vec<usize>, seen: &mut Vec<usize>) -> bool {
+        let last = *path.last().unwrap();
+        for next in 0..n {
+            if !edge(last, next) { continue; }
+            if next == start { return true; }
+            if seen.contains(&next) { continue; }
+            seen.push(next); path.push(next);
+            if walk(n, edge, start, path, seen) { return true; }
+            path.pop();
+        }
+        false
+    }
+    for start in 0..defs.len() {
+        let mut path = vec![start];
+        if walk(defs.len(), &edge, start, &mut path, &mut vec![start]) {
+            let mut names: Vec<&str> = path.iter().map(|&i| defs[i].0.as_str()).collect();
+            names.push(defs[start].0.as_str());
+            return Some(names.join(" -> "));
+        }
+    }
+    None
+}
+
+/// The planner getters of a set of definitions: `(cls, getter prop or setter name, setter?, schedule)`.
+fn planners(defs: Vec<(String, String, bool, crate::syntax::Sched)>) -> Vec<Getter> {
+    defs.into_iter().map(|(cls, k, setter, sc)| {
+        let (expr, every) = match &sc {
+            crate::syntax::Sched::After { secs, anchor } => (format!("({anchor}) + {}", if secs.fract() == 0.0 { format!("{}", *secs as i64) } else { secs.to_string() }), None),
+            crate::syntax::Sched::Every { secs } => (format!("'every {secs}s'"), Some(*secs)),
+        };
+        Getter { cls, prop: armed_prop(&k), expr, arms: 1, plan: Some(Plan { of: k, setter, every }), ..Default::default() }
+    }).collect()
 }
 
 /// The input key of a getter that reads `clock`.
@@ -384,6 +448,11 @@ struct Undo { writes: Vec<(String, String, J, bool)>, births: Vec<String>, recei
 pub struct SetterRecord { pub order: u64, pub eid: String, pub trigger: String, pub name: String, pub pack: String, pub seq: i64, pub round: u64, pub phase: u64, pub depth: u32, pub ran: bool, pub reads: Vec<(String, String)>, pub writes: Vec<(String, String)> }
 
 pub struct Fields {
+    /// THE ARMED SECONDS of the scheduled definitions (RAM only, re-derived at every load): `(epoch second, entity, planner property)` in time order, and the same keyed by `(entity, planner)`. `take_due` is the one wake.
+    timers: std::collections::BTreeSet<(u64, String, String)>,
+    armed: std::collections::HashMap<(String, String), u64>,
+    /// a seat start is rebuilding the getters (`rebuild`): a one-shot whose second has passed fails there instead of running
+    rebuilding: bool,
     /// PARALLEL GETTERS (docs/waves.md, 5e): with `getter_threads` > 1 the dirty getters behind the one the loop takes are evaluated ahead on that many threads (the first of them, this thread among them) against the state of the moment, and
     /// kept in `spec` with the mutation counter and the cells they read. The loop still takes the getters in the serial order and uses a kept evaluation only if nothing it depends on has changed since (`spec_valid`); a getter
     /// of which nothing is kept is computed as before. 1 = off.
@@ -607,7 +676,7 @@ impl Fields {
     pub fn lazy_handle(&self) -> crate::vm::LazyMap { self.lazy.clone() }
     pub fn mapped_handle(&self) -> crate::vm::MappedMap { self.mapped.clone() }
     pub fn goalgraph() -> Self {
-        let mut f = Fields { outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
+        let mut f = Fields { timers: Default::default(), armed: Default::default(), rebuilding: false, outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
             known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
             appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), time_read: false, mapped: Default::default(), trigger_virtual: false };
@@ -628,6 +697,11 @@ impl Fields {
             return Err(format!("pack {}: {}.{} is a getter of a name the VM provides ({}): a read of `{}` always answers the VM's value, so the getter would never be read; pick another name", name, g.cls, g.prop, crate::vm::vm_provided(&g.prop).unwrap_or(""), g.prop));
         }
         if let Some(e) = stale_setter_read(&p.setters, &p.getters) { return Err(format!("pack {}: {}", name, e)); }
+        if let Some(g) = p.getters.iter().find(|g| g.lazy && g.sched.is_some()) { return Err(format!("pack {}: {}.{} is a lazy getter: it is computed where it is read, so it has no run of its own to put on a clock", name, g.cls, g.prop)); }
+        {   // the schedule line: a ring of anchors is refused, naming it
+            let others = self.packs.iter().filter(|(n, _)| n.as_str() != name).map(|(_, q)| q);
+            if let Some(ring) = schedule_ring(others.chain(std::iter::once(&p))) { return Err(format!("pack {}: schedule ring: {}", name, ring)); }
+        }
         // the same check across the layers: this pack's setters against the getters of every other pack, and the other packs' setters against
         // this pack's getters (an arm it adds to a lower getter can make that getter depend on a lower setter's trigger)
         {
@@ -683,7 +757,9 @@ impl Fields {
     }
 
     fn pack_getters(&self, name: &str) -> Vec<(String, String)> {
-        self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone())).collect()).unwrap_or_default()
+        self.packs.get(name).map(|p| p.getters.iter().map(|g| (g.cls.clone(), g.prop.clone()))
+            .chain(p.getters.iter().filter(|g| g.sched.is_some()).map(|g| (g.cls.clone(), armed_prop(&g.prop))))
+            .chain(p.setters.iter().filter(|s| s.sched.is_some()).map(|s| (s.cls.clone(), armed_prop(&s.name)))).collect()).unwrap_or_default()
     }
 
     /// Turn the derivation mode on/off (the host reads the boot fact `field_derivation`).
@@ -1046,6 +1122,7 @@ impl Fields {
                 g.arms = parts.len();
                 g.layers = list;
             }
+            if layers.len() > 1 { g.sched = layers.iter().find_map(|(_, lg)| lg.sched.clone()); }   // the top layer's schedule line is the one in force (`layers` is top first here)
             if layers.len() > 1 { g.parts = vec![]; }               // a lone layer keeps its arms: they join the other classes' arms (`arms_of`)
             getters.push(g);
         }
@@ -1079,12 +1156,21 @@ impl Fields {
         }
         self.expose_definitions(&getters, &setters);
         self.setters = setters;
+        // THE PLANNERS (docs/time.md, the schedule line): one hidden getter per scheduled definition, its value the second the definition is armed for
+        let mut getters = getters;
+        let defs: Vec<(String, String, bool, crate::syntax::Sched)> = getters.iter().filter(|g| !g.lazy).filter_map(|g| g.sched.clone().map(|sc| (g.cls.clone(), g.prop.clone(), false, sc)))
+            .chain(self.setters.iter().filter_map(|st| st.sched.clone().map(|sc| (st.cls.clone(), st.name.clone(), true, sc)))).collect();
+        for pl in planners(defs) { if !getters.iter().any(|g| g.cls == pl.cls && g.prop == pl.prop) { getters.push(pl); } }
         // the lazy getters are not the field's to compute: the core evaluates them where they are read (`Core::lazy_value`)
         let (lazy, getters): (Vec<Getter>, Vec<Getter>) = getters.into_iter().partition(|g| g.lazy);
         *self.lazy.table.write().unwrap_or_else(|e| e.into_inner()) = lazy.iter().map(|g| ((g.cls.to_ascii_lowercase(), g.prop.clone()), (g.expr.clone(), g.cached))).collect();
         self.lazy.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();   // the getters changed: what they kept is not theirs
         self.lazy_getters = lazy;
         self.set_getters(getters);
+        // a definition that lost its line (or went) is disarmed: its planner is gone
+        let live: std::collections::HashSet<&str> = self.getters.iter().filter(|g| g.plan.is_some()).map(|g| g.prop.as_str()).collect();
+        self.timers.retain(|(_, _, p)| live.contains(p.as_str()));
+        self.armed.retain(|(_, p), _| live.contains(p.as_str()));
     }
 
     /// The getters and setters EXPOSED as entities (#1143): `Getter:<Class>:<prop>`, `Setter:<Class>:<prop>:<name>[:<key>]` -> their props, a view rebuilt where the pack set changes (never
@@ -1701,6 +1787,7 @@ impl Fields {
         }
         match r {
             Ok(v) => {
+                if g.plan.is_some() { self.plan_commit(core, eid, &g, &v, seq, now); }
                 let mut fail: Option<crate::expr::Reason> = None;
                 match &nil { Some(n) if v.is_null() => { core.note_why(&key2, Some(n)); core.nulled.remove(&key2); if let crate::vm::Note::Error(r) = n { fail = Some(r.clone()); } } _ => { core.note_why(&key2, None); if v.is_null() { core.nulled.insert(key2.clone()); } else { core.nulled.remove(&key2); } } }   // a null remembers why; a failure goes to the entity's `failed`
                 { let nested = if v.is_array() || v.is_object() { nested } else { vec![] }; core.set_nested(eid, &g.prop, nested); }
@@ -1708,6 +1795,7 @@ impl Fields {
                 Some(v)
             }
             Err(e) => {
+                if g.plan.is_some() { self.disarm(&(eid.to_string(), g.prop.clone())); }
                 // an error is a null with the error as its reason (it no longer keeps a stale value); the receipt still says where
                 let reason = format!("error in getter {}.{}: {}; the value is null", g.cls, g.prop, e);
                 self.receipt(core, eid, &format!("getter:{}", g.prop), reason, J::Null, seq, now);
@@ -1758,6 +1846,57 @@ impl Fields {
             if e == eid && p == prop { out.push(format!("overridden by {by}: {loser}'s {setter} write skipped")); }
         }
         out
+    }
+
+    // ---- the schedule line (docs/time.md): the armed seconds ----------------------------------------------------------------------------------------
+    fn disarm(&mut self, key: &(String, String)) {
+        if let Some(a) = self.armed.remove(key) { self.timers.remove(&(a, key.0.clone(), key.1.clone())); }
+    }
+    fn arm(&mut self, key: (String, String), at: f64) {
+        self.disarm(&key);
+        let a = at_key(at);
+        self.timers.insert((a, key.0.clone(), key.1.clone()));
+        self.armed.insert(key, a);
+    }
+    /// The planner of a definition computed (its value is the second it is armed for, a null with a reason when its anchor has no time): arm, disarm or fail it.
+    fn plan_commit(&mut self, core: &mut Core, eid: &str, g: &Getter, v: &J, seq: &mut i64, now: f64) {
+        let Some(plan) = &g.plan else { return };
+        let key = (eid.to_string(), g.prop.clone());
+        if let Some(n) = plan.every { self.arm(key, now + n); return; }   // a grid from the start of its first arming (a seat start, a birth, a rewrite)
+        let Some(at) = v.as_f64() else { self.disarm(&key); return };       // no time: unarmed, and the planner is the null that says why
+        let fired = core.docs.get(eid).and_then(|e| e.props.get(&format!("{FIRED}{}", &g.prop[ARMED.len()..]))).and_then(|f| f.as_f64());
+        if fired.map_or(false, |f| f >= at) { self.disarm(&key); return; }  // it ran for this second already (a restart finds it so)
+        if at <= now && self.rebuilding {
+            // a one-shot whose second passed while the seat was down is not run: it fails, with its reason
+            self.disarm(&key);
+            if plan.setter { self.receipt(core, eid, &plan.of, MISSED.to_string(), J::Null, seq, now); }
+            else { self.set_failure(core, eid, &plan.of, Some(&crate::expr::Reason::Text(MISSED.to_string())), seq, now); }
+            return;
+        }
+        self.arm(key, at);
+    }
+    /// The one wake: what is armed for `now` or earlier leaves the table, as `(entity, fired property, the second it was armed for)`, earliest first. The host writes each as an outside write.
+    pub fn take_due(&mut self, now: f64) -> Vec<(String, String, f64)> {
+        let mut due = vec![];
+        while let Some((a, e, p)) = self.timers.first().cloned() {
+            if a > at_key(now) { break; }
+            self.timers.pop_first();
+            self.armed.remove(&(e.clone(), p.clone()));
+            due.push((e, format!("{FIRED}{}", &p[ARMED.len()..]), f64::from_bits(a)));
+        }
+        due
+    }
+    /// The classes that have a scheduled definition: their stored entities load at the start, so every one is armed from its text.
+    pub fn scheduled_classes(&self) -> std::collections::HashSet<String> { self.getters.iter().filter(|g| g.plan.is_some()).map(|g| g.cls.clone()).collect() }
+    /// The second the next armed definition is due, if any (the loop may sleep until then).
+    pub fn next_wake(&self) -> Option<f64> { self.timers.first().map(|t| f64::from_bits(t.0)) }
+
+    /// A write of `fired_<k>` on an entity that has the planner `armed_<k>`: the definition runs. -> its planner's property and plan.
+    fn fire_of(&self, core: &Core, w: &Write) -> Option<(String, Plan)> {
+        let k = w.prop.strip_prefix(FIRED)?;
+        w.new.as_f64()?;
+        let pp = format!("{ARMED}{k}");
+        self.getters_of(core, &w.eid).into_iter().map(|gi| &self.getters[gi]).find(|g| g.prop == pp).and_then(|g| g.plan.clone()).map(|p| (pp, p))
     }
 
     /// A write changed (eid, prop): every getter instance that read it, or that asked `referencing(_, prop)`, is dirty.
@@ -1872,6 +2011,11 @@ impl Fields {
     /// Start-up (a rebuild, #994 decisions): compute every getter of every entity, lower levels first, and keep the
     /// values. They are written (the host stores them), but no setter runs: a rebuild runs no effects.
     pub fn rebuild(&mut self, core: &mut Core, now: f64, seq: &mut i64) {
+        self.rebuilding = true;
+        self.rebuild_all(core, now, seq);
+        self.rebuilding = false;
+    }
+    fn rebuild_all(&mut self, core: &mut Core, now: f64, seq: &mut i64) {
         self.primed = true;
         self.known = core.docs.keys().cloned().collect();
         let mut order: Vec<usize> = (0..self.getters.len()).collect();
@@ -2202,6 +2346,7 @@ impl Fields {
         }
         if gone.is_empty() { return false; }
         let names: std::collections::HashSet<&str> = gone.iter().map(|(e, _)| *e).collect();
+        if !self.armed.is_empty() { self.armed.retain(|(e, _), _| !names.contains(e.as_str())); self.timers.retain(|(_, e, _)| !names.contains(e.as_str())); }
         self.dirty.retain(|(_, e, _)| !names.contains(e.as_str()));
         // what its getters read is forgotten with it: a reload under another class must not run the old class's getters
         // `deps[k]` holds a reader exactly when `reads[reader]` holds `k`: the reader's own record names the sets to leave, so no pass over all of `deps`
@@ -2548,6 +2693,15 @@ impl Fields {
             work.extend(std::mem::take(&mut self.late));
         }
         self.mark_refs(&w.prop, &w.old, &w.new);
+        // A FIRE (`fired_<k>`, the host's write when a definition's armed second came): the timer it answers is spent; a recurring one is armed for its next second; a getter is computed again
+        let fire = self.fire_of(core, &w);
+        if let Some((pp, plan)) = &fire {
+            let at = w.new.as_f64().unwrap_or(now);
+            let key = (w.eid.clone(), pp.clone());
+            if self.armed.get(&key).map_or(false, |a| *a <= at_key(at)) { self.disarm(&key); }
+            if let Some(n) = plan.every { self.arm(key, at + n * (((now - at) / n).floor() + 1.0).max(1.0)); }
+            if !plan.setter { for gi in self.getters_of(core, &w.eid) { if self.getters[gi].prop == plan.of && self.getters[gi].plan.is_none() { self.dirty.insert((self.glevel[gi], w.eid.clone(), gi)); } } }
+        }
         {
             let cls = core.docs.get(&w.eid).map(|e| e.cls.clone()).unwrap_or_default();
             if w.prop == "status" && BLOCKER_CLASSES.contains(&cls.as_str()) && !self.has_getter("Task", "open_blockers") {
@@ -2583,6 +2737,8 @@ impl Fields {
             }
             let hits: Vec<usize> = (0..self.setters.len())
                 .filter(|&i| self.setters[i].prop == w.prop && core.is_a(host, &w.eid, &self.setters[i].cls) && !(self.setters[i].on_write && (w.writer.starts_with("field:getter:") || w.writer == "field:rebuild")) && (self.setters[i].on_load || !w.writer.ends_with(":load")) && self.setters[i].on_append == addition && self.setters[i].key.is_empty() == key.is_none()).collect();
+            // a fire of a setter runs that setter, once, as if its own property had been written
+            let hits: Vec<usize> = match &fire { Some((_, p)) if p.setter => (0..self.setters.len()).filter(|&i| self.setters[i].name == p.of && core.is_a(host, &w.eid, &self.setters[i].cls)).collect(), Some(_) => vec![], None => hits };
             let recompute = hits.iter().any(|&i| self.setters[i].on_write || self.setters[i].on_append);
             self.trigger_virtual = core.docs.get(&w.eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual);
             for i in hits {
@@ -2600,7 +2756,8 @@ impl Fields {
                 self.undo = Some(Undo { writes: vec![], births: vec![], receipts: vec![], work: work.len(), out: self.out.len(), seq: *seq });
                 self.run_no += 1;
                 let bound: Vec<(String, crate::vm::Item)> = self.key_bind.iter().map(|(n, k)| (n.clone(), crate::vm::Item::Val(json!(k)))).collect();
-                let ran = self.run_writes(core, work, &w.eid, &w.prop, &name, &pack, &writes, &bound, now, seq);
+                let trigger = self.setters[i].prop.clone();
+                let ran = self.run_writes(core, work, &w.eid, &trigger, &name, &pack, &writes, &bound, now, seq);
                 self.below = outer;
                 let undo = self.undo.take();
                 self.finish_record(core, &w, &name, i, true);

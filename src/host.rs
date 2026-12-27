@@ -535,6 +535,10 @@ impl Host {
 
     /// Start-up: compute every getter once and keep the values, running no setter (a rebuild runs no effects).
     pub fn rebuild(&self) {
+        // the start arms every scheduled definition from its text: the stored entities of a class that has one are loaded first (the others stay as they are, lazy)
+        let wanted: Vec<String> = { let g = self.eng(); let want = g.1.scheduled_classes(); if want.is_empty() { vec![] } else { g.0.unloaded.iter().filter(|(_, c)| want.contains(*c)).map(|(e, _)| e.clone()).collect() } };
+        for e in &wanted { self.ensure_loaded(e, self.now()); }
+        if !wanted.is_empty() { self.settle_loaded(); }
         let _t = self.txn();
         let now = self.now();
         { let mut g = self.eng(); let (core, f, seq) = &mut *g; f.rebuild(core, now, seq); }
@@ -752,10 +756,22 @@ impl Host {
             { let mut g = self.eng(); let (core, f, seq) = &mut *g; f.tick(core, &NullHost, now, seq); }
             self.drain_apply();
         }
+        self.wake_due();       // the schedule line: what is armed for now runs (a replay never ticks, so it runs no timer)
         self.stats_tick();     // the eval accounting's window (stats.rs): publishes `Stats:eval` when due
         self.activity_tick();  // the activity window (stats.rs): `Activity:main`, while something reads it
         self.trim_wal();       // after the round's transaction has committed: a checkpoint cannot run inside one
     }
+
+    /// The one wake of the schedule line (docs/time.md): every definition armed for now or earlier is fired, each as an outside write `fired_<k> = <its second>` (writer `schedule`; stored and journalled, so a replay
+    /// re-derives what it did and arms nothing it need not). A look at the earliest armed second when nothing is due. -> whether any fired.
+    pub fn wake_due(&self) -> bool {
+        let now = self.now();
+        let due = { let mut g = self.eng(); if g.1.next_wake().map_or(true, |t| t > now) { return false; } g.1.take_due(now) };
+        for (eid, prop, at) in &due { if self.exists(eid) { self.write(eid, prop, json!(at), crate::fields::SCHEDULE_WRITER); } }
+        !due.is_empty()
+    }
+    /// The second the next scheduled definition is armed for, if any.
+    pub fn next_wake(&self) -> Option<f64> { self.eng().1.next_wake() }
 
     /// A log over WAL_LIMIT_BYTES is folded into the file and truncated. The attempt waits at most 50 ms for readers (the engine's thread must not stall),
     /// and a reader that is still there leaves it for the next tick.
@@ -774,7 +790,7 @@ impl Host {
         let mut last = self.now();
         while !stop.load(Ordering::SeqCst) {
             self.pump();
-            if self.now() - last >= tick_s { self.tick(); last = self.now(); }
+            if self.now() - last >= tick_s { self.tick(); last = self.now(); } else { self.wake_due(); }
             let warming = self.warm_step();   // the warm boot, a slice between turns: the door is never kept waiting for it
             each(self);
             if warming { continue; }

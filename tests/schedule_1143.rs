@@ -136,6 +136,12 @@ fn every_runs_on_a_grid_from_its_first_arming_and_skips_the_slots_it_missed() {
     assert_eq!(h.get("Note:a", "runs"), json!(2));
     tick_at(&h, &c, 130.0);
     assert_eq!(h.get("Note:a", "runs"), json!(3));
+    tick_at(&h, &c, 175.0);   // slots 140 to 170 were missed: one run, nothing caught up, the grid goes on at 180
+    assert_eq!(h.get("Note:a", "runs"), json!(4));
+    tick_at(&h, &c, 176.0);
+    assert_eq!(h.get("Note:a", "runs"), json!(4));
+    tick_at(&h, &c, 180.0);
+    assert_eq!(h.get("Note:a", "runs"), json!(5));
 }
 
 #[test]
@@ -215,6 +221,28 @@ fn a_one_shot_that_passed_while_the_seat_was_down_fails_with_its_reason_and_one_
 }
 
 #[test]
+fn a_one_shot_that_ran_is_not_failed_at_the_next_start() {
+    let file = tmpfile("ran");
+    let c = clock();
+    let pack = setter_pack("sr", "  offset 4s after this.t0");
+    { let h = seat(Some(&file), &c, &pack); born(&h, &c, 100.0, "Note:a", json!({"n": 1, "t0": 100})); tick_at(&h, &c, 104.0); assert_eq!(h.get("Note:a", "runs"), json!(1)); }
+    let c2 = clock(); at(&c2, 500.0);
+    let h = seat(Some(&file), &c2, &pack);
+    assert_eq!(h.get("Note:a", "runs"), json!(1));
+    assert_eq!(h.get("Note:a", "refused"), J::Null, "it ran: nothing is said");
+    assert_eq!(h.get("Note:a", "failed"), J::Null);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn a_lazy_getter_cannot_be_scheduled() {
+    let c = clock();
+    let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
+    let e = h.load_pack("sc", "PACK sc 1\nNote.lz lazy getter:\n  this.n\n  every 5s\n").unwrap_err();
+    assert!(e.contains("lazy"), "{e}");
+}
+
+#[test]
 fn a_recurring_one_just_arms_for_its_next_time_at_the_start() {
     let file = tmpfile("every");
     let c = clock();
@@ -237,17 +265,17 @@ fn a_replay_of_the_journal_equals_the_live_run_and_runs_no_timer() {
     born(&h, &c, 100.0, "Note:a", json!({"n": 1, "t0": 100}));
     for t in [104.0, 110.0, 120.0, 125.0] { tick_at(&h, &c, t); }
     assert_eq!(h.get("Note:a", "runs"), json!(1));
-    assert_eq!(h.get("Note:a", "runs2"), json!(3));
+    assert_eq!(h.get("Note:a", "runs2"), json!(2));
     let c2 = clock(); at(&c2, 125.0);
     let r = seat(None, &c2, &pack);
     r.replay(&h.journal());
     assert_eq!(r.get("Note:a", "runs"), json!(1), "replay equals live");
-    assert_eq!(r.get("Note:a", "runs2"), json!(3));
+    assert_eq!(r.get("Note:a", "runs2"), json!(2));
     assert_eq!(r.journal(), h.journal(), "the journal is the same");
     // nothing fired by itself while replaying, and what had fired is not armed again
     r.tick();
     assert_eq!(r.get("Note:a", "runs"), json!(1));
-    assert_eq!(r.get("Note:a", "runs2"), json!(3));
+    assert_eq!(r.get("Note:a", "runs2"), json!(2));
 }
 
 #[test]
@@ -271,4 +299,64 @@ fn a_definition_without_a_line_never_runs_on_a_clock() {
     for t in [200.0, 5000.0] { tick_at(&h, &c, t); }
     assert_eq!(calls("gn"), g);
     assert_eq!(h.get("Note:a", "armed_gn"), J::Null, "no planner");
+}
+
+#[test]
+fn the_loop_can_ask_when_to_wake_and_wake_the_definition_without_a_tick() {
+    let c = clock(); let h = seat(None, &c, &setter_pack("sw", "  offset 4s after this.t0"));
+    assert_eq!(h.next_wake(), None, "nothing armed");
+    born(&h, &c, 100.0, "Note:a", json!({"n": 1, "t0": 100}));
+    assert_eq!(h.next_wake(), Some(104.0));
+    at(&c, 103.0);
+    assert!(!h.wake_due(), "not yet");
+    at(&c, 104.0);
+    assert!(h.wake_due(), "the wake at its second, with no tick");
+    assert_eq!(h.get("Note:a", "runs"), json!(1));
+    assert_eq!(h.next_wake(), None, "a one-shot is spent");
+}
+
+#[test]
+fn an_entity_that_is_removed_takes_its_timers() {
+    let c = clock(); let h = seat(None, &c, &setter_pack("sv", "  every 5s"));
+    born(&h, &c, 100.0, "Note:a", json!({"n": 1}));
+    assert_eq!(h.next_wake(), Some(105.0));
+    at(&c, 101.0);
+    h.write("Note:a", "", J::Null, "person"); h.pump();
+    assert_eq!(h.next_wake(), None);
+}
+
+/// The cost of a scheduled definition, by hand: `cargo test --release --test schedule_1143 the_cost -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn the_cost_of_a_scheduled_definition() {
+    use cliffvm::host::process_rss;
+    const N: usize = 20_000;
+    let build = |line: &str| {
+        let c = clock();
+        let h = seat(None, &c, &getter_pack("gc", line));
+        let t = std::time::Instant::now();
+        for i in 0..N { h.born(&format!("Note:{i}"), "Note", json!({"n": i, "t0": 100}).as_object().unwrap().clone(), "person"); }
+        h.pump();
+        (h, c, t.elapsed())
+    };
+    let r0 = process_rss().unwrap();
+    let (plain, _c0, t0) = build("");
+    let r1 = process_rss().unwrap();
+    let (sched, c1, t1) = build("  offset 1000s after this.t0");
+    let r2 = process_rss().unwrap();
+    let per_def = ((r2 - r1) as f64 - (r1 - r0) as f64) / N as f64;
+    println!("{N} entities: plain {:?}, scheduled {:?} to be born; memory per scheduled definition (planner value, its reads, one timer): {per_def:.0} bytes", t0, t1);
+    // a tick with nothing due: one look at the earliest second
+    at(&c1, 101.0);
+    let t = std::time::Instant::now();
+    for _ in 0..1000 { sched.tick(); }
+    let tick = t.elapsed() / 1000;
+    let t = std::time::Instant::now();
+    for _ in 0..1000 { plain.tick(); }
+    println!("a tick with {N} armed and nothing due: {tick:?}; without any: {:?}", t.elapsed() / 1000);
+    // all due at once
+    at(&c1, 1200.0);
+    let t = std::time::Instant::now();
+    sched.tick();
+    println!("{N} due in one wake: {:?} ({:?} each)", t.elapsed(), t.elapsed() / N as u32);
 }
