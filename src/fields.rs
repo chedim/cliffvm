@@ -2209,7 +2209,9 @@ impl Fields {
             self.link.dep_keys = self.deps.iter().filter(|(k, s)| !s.is_empty() && core.is_foreign(&k.0) && !crate::link::is_special(&k.1)).map(|(k, _)| k.clone()).collect();
         }
         let live = |k: &&(String, String)| core.is_replica(&k.0) || !core.docs.contains_key(&k.0);   // an ordinary local entity with a foreign-looking id is nobody's replica
-        let held: std::collections::BTreeSet<(String, String)> = self.link.dep_keys.iter().filter(live).cloned().collect();
+        let mut held: std::collections::BTreeSet<(String, String)> = self.link.dep_keys.iter().filter(live).cloned().collect();
+        let lists: Vec<(String, String)> = held.iter().filter(|k| !k.0.split_once("::").map_or(false, |(_, r)| r.starts_with('#'))).map(|k| (k.0.clone(), "parents".to_string())).collect();   // the class set is the owner's on every peer: a held entity's class list is held with it (not a reserved id: `#list:`, `#meta:`)
+        held.extend(lists);
         if held.is_empty() && reads.is_empty() && self.link.engaged.is_empty() { return; }
         self.link.update(&held, &reads, now);
     }
@@ -2422,7 +2424,15 @@ impl Fields {
     fn step(&mut self, core: &mut Core, host: &dyn Host, work: &mut VecDeque<Write>, w: Write, now: f64, seq: &mut i64) {
         if self.record_setters { self.cur_depth = self.depth_of.remove(&w.seq).unwrap_or(0); }
         // a write that lands on a REPLICA only wakes what reads it: no setter, no driver, no learner (docs/graph-link.md, section 2)
-        if core.is_replica(&w.eid) { self.mark(&w.eid, &w.prop); self.mark_refs(&w.prop, &w.old, &w.new); return; }
+        if core.is_replica(&w.eid) {
+            self.mark(&w.eid, &w.prop); self.mark_refs(&w.prop, &w.old, &w.new);
+            if w.prop == "parents" {   // the owner's class list changed: what lists a class the replica gained or lost (`instances`) recalculates
+                let (was, now_) = (crate::vm::parent_names(&w.old), crate::vm::parent_names(&w.new));
+                let moved: Vec<String> = self.deps.keys().filter(|k| k.0 == crate::vm::CLASS_READ && was.iter().chain(now_.iter()).any(|c| c.eq_ignore_ascii_case(&k.1))).map(|k| k.1.clone()).collect();
+                for c in moved { self.mark_key(&(crate::vm::CLASS_READ.to_string(), c)); }
+            }
+            return;
+        }
         // A getter is computed when it is wanted (operator 2026-11-24): the setters of this write read the entity's getters, and a getter of an entity that has no value yet (a stored
         // entity this write loaded: its row holds no getter value) is dirty. Those are computed first, so a setter never reads a getter that is only waiting for its turn in the queue.
         self.compute_dirty_of(core, host, work, &w.eid, now, seq);
