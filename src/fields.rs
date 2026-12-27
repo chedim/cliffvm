@@ -1058,6 +1058,7 @@ impl Fields {
             for s in &setters { m.entry(s.cls.clone()).or_default().1.push((s.prop.clone(), s.name.clone())); }
             *self.members.write().unwrap_or_else(|e| e.into_inner()) = m;
             *self.verbs.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].verbs.iter().cloned()).collect();
+            crate::vm::REF_PROPS.store(active.iter().any(|n| self.packs[n].props.iter().any(|p| matches!(p.ty, crate::syntax::VerbType::Ref(_)))), std::sync::atomic::Ordering::Relaxed);
             *self.props.write().unwrap_or_else(|e| e.into_inner()) = active.iter().flat_map(|n| self.packs[n].props.iter().cloned()).collect();
         }
         {   // E2 (`structure(cls)`): the same classes with the PACK that OWNS each definition, so a model that may only author packs sees the graph's shape and who owns it
@@ -2056,6 +2057,7 @@ impl Fields {
         let ps = self.props.read().unwrap_or_else(|e| e.into_inner());
         let cl = core.docs.get(eid)?.class_names();
         let p = ps.iter().find(|p| p.prop == prop && cl.iter().any(|c| c.eq_ignore_ascii_case(&p.cls)) && !value_fits(&p.ty, new, core))?;
+        if let crate::syntax::VerbType::Ref(t) = &p.ty { if let Some(why) = ref_refusal(t, new, core) { return Some(format!("{eid}.{prop} is a {}: {why}; it was refused", p.ty.name())); } }
         Some(format!("{eid}.{prop} is {} {}: {} was refused", if matches!(p.ty, crate::syntax::VerbType::Class(_)) { "an existing" } else { "a" }, p.ty.name(), new))
     }
     fn receipt(&mut self, core: &mut Core, eid: &str, writer: &str, reason: String, refused: J, seq: &mut i64, now: f64) {
@@ -3178,6 +3180,14 @@ impl Fields {
 
 /// Does the object written on a declared verb match its signature? (`VERB` lines, docs/cliffvm.md in membrane.) `id` is the receipt's and is never declared.
 /// whether a value has the declared type (a verb argument's or a property's)
+/// Why a JSON value is not a `ref of <t>`: not a text that splits as `Entity:id.prop`, or the property it names holds a value of another type right now (a target that is not loaded, or has no value yet, is accepted).
+fn ref_refusal(t: &crate::syntax::VerbType, v: &J, core: &Core) -> Option<String> {
+    let Some(text) = v.as_str() else { return Some(format!("{v} is not a reference: a reference is the text `Entity:id.prop`")); };
+    let (id, prop) = match crate::expr::parse_ref(text) { Ok(x) => x, Err(e) => return Some(e) };
+    let held = core.docs.get(&id).and_then(|e| e.props.get(&prop)).filter(|x| !x.is_null())?;
+    if value_fits(t, held, core) { None } else { Some(format!("`{text}` holds a value that is not {}: {held}", t.name())) }
+}
+
 fn value_fits(t: &crate::syntax::VerbType, v: &J, core: &Core) -> bool {
     use crate::syntax::VerbType;
     match t {
@@ -3185,7 +3195,7 @@ fn value_fits(t: &crate::syntax::VerbType, v: &J, core: &Core) -> bool {
         VerbType::Number => v.is_number(),
         VerbType::Bool => v.is_boolean(),
         VerbType::Object => v.is_object(),
-        VerbType::Ref(_) => false,   // a reference is not stored yet: no JSON value is one (the format is the operator's to decide)
+        VerbType::Ref(t) => ref_refusal(t, v, core).is_none(),
         VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| value_fits(i, x, core))),
         VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {
             c == "Entity" || e.cls == *c || e.props.get("parents").and_then(|p| p.as_array()).map_or(false, |p| p.iter().any(|x| x.as_str() == Some(&format!("cls:{c}"))))

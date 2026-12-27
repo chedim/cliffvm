@@ -7,7 +7,7 @@ use std::sync::Arc;
 const PACK: &str = "PACK rs 1\n\
 PROP Box.link: ref of number\n\
 Box.when getter: time(this.link)\n\
-Box.mk on-setter go:\n  this.link = ref(this.n)\n";
+Box.go on-setter mk:\n  this.link = ref(this.n)\n";
 
 fn seat(store: Option<&std::path::Path>, clock: &Arc<AtomicU64>) -> Host {
     let c = clock.clone();

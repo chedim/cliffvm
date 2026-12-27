@@ -2159,6 +2159,19 @@ fn ev_ref(args: &[Node], env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, E
         _ => Err(REF_USE.into()),
     }
 }
+/// A reference as it is stored: the entity id, a dot, the property.
+pub fn ref_text(eid: &str, prop: &str) -> String { format!("{eid}.{prop}") }
+/// A stored reference text -> (entity id, property). The property is what follows the LAST dot and must be a name (letters, digits, `_`; not starting with a digit); the entity is what comes before it and must have the form of an id
+/// (`Class:rest`, a foreign `ns::Class:rest` too). A dot or a colon inside the id is fine; nothing is escaped. The reason when it does not split.
+pub fn parse_ref(t: &str) -> Result<(String, String), String> {
+    let Some((id, prop)) = t.rsplit_once('.') else { return Err(format!("`{t}` is not a reference: no dot (a reference is `Entity:id.prop`)")); };
+    if prop.is_empty() { return Err(format!("`{t}` is not a reference: empty property after the last dot")); }
+    if prop.chars().next().map_or(false, |c| c.is_ascii_digit()) { return Err(format!("`{t}` is not a reference: the property `{prop}` starts with a digit (an id with a dot is written with its property after the last dot: `Box:1.5.n`)")); }
+    if !prop.chars().all(|c| c.is_alphanumeric() || c == '_') { return Err(format!("`{t}` is not a reference: `{prop}` is not a property name (letters, digits and `_`; the property is what follows the last dot)")); }
+    if id.is_empty() { return Err(format!("`{t}` is not a reference: no entity before the property")); }
+    let tail = id.rsplit_once("::").map_or(id, |(_, r)| r);
+    match tail.split_once(':') { Some((c, rest)) if !c.is_empty() && !rest.is_empty() => Ok((id.to_string(), prop.to_string())), _ => Err(format!("`{t}` is not a reference: `{id}` is not an entity id (`Class:rest`)")) }
+}
 const REF_USE: &str = "ref needs a property path (`ref(this.prop)`, `ref(x.prop)`)";
 const TIME_USE: &str = "time takes nothing (now), a reference `ref(this.prop)` (when it last changed), a number (milliseconds from now) or a text: `now`, a duration `-5s` `+10m` `4h` `2d` (s, m, h, d) from now, or an ISO time `2026-12-27T14:30:00` / `2026-12-27 14:30` / `2026-12-27` in the local zone";
 
@@ -2245,7 +2258,7 @@ pub fn to_json(v: &V) -> Result<serde_json::Value, Err> {
         V::List(l) => J::Array(l.iter().map(to_json).collect::<Result<_, _>>()?),
         V::Dict(d) => J::Object(d.iter().map(|(k, x)| Ok((k.clone(), to_json(x)?))).collect::<Result<_, Err>>()?),
         V::Ent(e) if reason_class(e).is_some() => J::String(reason_text(e).unwrap_or_default()),   // an engine reason has no row to point at: stored, it is its text
-        V::Ref(..) => return Err("a reference is not stored".into()),
+        V::Ref(e, p) => J::String(ref_text(e, p)),   // stored as its text
         V::Ent(e) => J::Object(std::iter::once(("$ref".to_string(), J::String(e.clone()))).collect()),
     })
 }

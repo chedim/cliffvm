@@ -232,6 +232,8 @@ struct Cur {
 pub const UPDATED: &str = "updated";
 /// The dependency name of `time(<entity>.<prop>)` (the time of the last change of that property's value, `Core::changed`): a getter that calls it reads this cell, and a change of the property marks it.
 /// Not a property name (it starts with NUL): nothing stores, writes or reads it by that name.
+/// Whether some active pack declares a `ref of <type>` property (a flag so that a read of a text pays nothing otherwise).
+pub static REF_PROPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub const PROP_TIME: &str = "\u{0}changed:";
 /// The VM-provided, read-only property of every entity: the eid of the CAUSE of its birth (the entity whose setter was running; for a door write, the Request of the call). A constant:
 /// set once at the birth, stored with the row (`StoredRow::born_by`), never written, so a getter that reads it is never invalidated by it. An entity with no cause reads as the plain "absent" null.
@@ -498,6 +500,13 @@ impl<'a> expr::World for View<'a> {
               if let Some(j) = e.props.get(attr).filter(|j| !j.is_null()) {
                   let mut v = expr::from_json(j);
                   if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); }
+                  // a property declared `ref of <type>` holds the text `Entity:id.prop`: it reads back as the reference
+                  if REF_PROPS.load(std::sync::atomic::Ordering::Relaxed) { if let V::Str(t) = &v {
+                      let classes = e.class_names();
+                      if self.core.props.read().unwrap_or_else(|x| x.into_inner()).iter().any(|p| p.prop == attr && matches!(p.ty, crate::syntax::VerbType::Ref(_)) && classes.iter().any(|c| c.eq_ignore_ascii_case(&p.cls))) {
+                          if let Ok((id, prop)) = expr::parse_ref(t) { v = V::Ref(id, prop); }
+                      }
+                  } }
                   return v;
               }
               // an engine-provided port value (a driver/host output): read it in place of a data cell (docs/field-as-derivation.md, the full rewrite)
