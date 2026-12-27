@@ -31,3 +31,12 @@ fn the_anchor_must_be_an_expression() {
     let e = parse_pack("Note.a getter:\n  1\n  offset 4s after (this.t +\n").unwrap_err();
     assert!(e.contains("anchor"), "{e}");
 }
+
+#[test]
+fn a_cron_string_is_a_line_and_one_duration_token_is_a_grid() {
+    let (sets, _) = parse_pack("Note.go on-setter s1:\n  ALWAYS:\n    this.a = 1\n  every 0 9 * * 1-5\nNote.go on-setter s2:\n  ALWAYS:\n    this.b = 1\n  every 30s\nNote.go on-setter s3:\n  ALWAYS:\n    this.c = 1\n  every @every 90s\n").unwrap();
+    assert_eq!(sets[0].sched, Some(Sched::Cron { text: "0 9 * * 1-5".into() }));
+    assert_eq!(sets[1].sched, Some(Sched::Every { secs: 30.0 }));
+    assert_eq!(sets[2].sched, Some(Sched::Cron { text: "@every 90s".into() }));
+    assert_eq!(parse(&print(&sets)).unwrap(), sets);
+}

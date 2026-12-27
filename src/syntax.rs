@@ -182,13 +182,15 @@ pub enum Sched {
     After { secs: f64, anchor: String },
     /// `every <duration>`: a grid of `secs` from the start of its first arming
     Every { secs: f64 },
+    /// `every <cron string>`: the next second `cron_next` gives, again after each fire
+    Cron { text: String },
 }
 
 impl Sched {
     /// The line as written (`parse(print(s)) == s`).
     pub fn line(&self) -> String {
         let d = |s: f64| if s.fract() == 0.0 { format!("{}s", s as i64) } else { format!("{s}s") };
-        match self { Sched::After { secs, anchor } => format!("offset {} after {}", d(*secs), anchor), Sched::Every { secs } => format!("every {}", d(*secs)) }
+        match self { Sched::After { secs, anchor } => format!("offset {} after {}", d(*secs), anchor), Sched::Every { secs } => format!("every {}", d(*secs)), Sched::Cron { text } => format!("every {text}") }
     }
 }
 
@@ -220,8 +222,9 @@ fn sched_line(b: &str, setter: bool, at: usize) -> Option<Result<Sched, String>>
     let rest = b.strip_prefix("every ")?.trim();
     let cron = rest.starts_with('@') || (rest.starts_with('*') && rest.split_whitespace().count() >= 5);
     if !cron && !rest.starts_with(|c: char| c.is_ascii_digit()) { return None; }
+    // one `<n><unit>` token is the grid; anything else is a cron string (five fields, or `@every <n><unit>`), read by `cron_next`'s own rules
     Some(if cron || rest.split_whitespace().count() > 1 {
-        Err(format!("line {at}: `every {rest}`: a cron string is not built here: its rules are the cron pack's (`Cron:<name>` with a `schedule`); write `every <n><unit>` (s, m, h, d)"))
+        crate::cron::check(rest).map(|_| Sched::Cron { text: rest.to_string() }).map_err(|e| format!("line {at}: `every {rest}`: {e}"))
     } else {
         duration(rest).map_err(|e| format!("line {at}: {e}")).and_then(|secs| if secs > 0.0 { Ok(Sched::Every { secs }) } else { Err(format!("line {at}: `every` needs a duration above 0")) })
     })

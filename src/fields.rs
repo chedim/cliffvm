@@ -188,7 +188,7 @@ pub struct Getter {
 
 /// What a planner getter arms (docs/time.md, the schedule line): the definition (a getter's property or a setter's name), whether it is a setter, and the grid of an `every`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Plan { pub of: String, pub setter: bool, pub every: Option<f64> }
+pub struct Plan { pub of: String, pub setter: bool, pub every: Option<f64>, pub cron: Option<String> }
 
 /// The planner's property of a scheduled definition (`k`: the getter's property, or the setter's name), the property a fire is written to, and the text of the reason a missed one-shot carries.
 pub fn armed_prop(k: &str) -> String { format!("armed_{}", k.replace('-', "_")) }
@@ -240,11 +240,12 @@ fn schedule_ring<'a>(packs: impl Iterator<Item = &'a crate::syntax::Pack>) -> Op
 /// The planner getters of a set of definitions: `(cls, getter prop or setter name, setter?, schedule)`.
 fn planners(defs: Vec<(String, String, bool, crate::syntax::Sched)>) -> Vec<Getter> {
     defs.into_iter().map(|(cls, k, setter, sc)| {
-        let (expr, every) = match &sc {
-            crate::syntax::Sched::After { secs, anchor } => (format!("({anchor}) + {}", if secs.fract() == 0.0 { format!("{}", *secs as i64) } else { secs.to_string() }), None),
-            crate::syntax::Sched::Every { secs } => (format!("'every {secs}s'"), Some(*secs)),
+        let (expr, every, cron) = match &sc {
+            crate::syntax::Sched::After { secs, anchor } => (format!("({anchor}) + {}", if secs.fract() == 0.0 { format!("{}", *secs as i64) } else { secs.to_string() }), None, None),
+            crate::syntax::Sched::Every { secs } => (format!("'every {secs}s'"), Some(*secs), None),
+            crate::syntax::Sched::Cron { text } => (format!("'every {text}'"), None, Some(text.clone())),
         };
-        Getter { cls, prop: armed_prop(&k), expr, arms: 1, plan: Some(Plan { of: k, setter, every }), ..Default::default() }
+        Getter { cls, prop: armed_prop(&k), expr, arms: 1, plan: Some(Plan { of: k, setter, every, cron }), ..Default::default() }
     }).collect()
 }
 
@@ -1863,6 +1864,7 @@ impl Fields {
         let Some(plan) = &g.plan else { return };
         let key = (eid.to_string(), g.prop.clone());
         if let Some(n) = plan.every { self.arm(key, now + n); return; }   // a grid from the start of its first arming (a seat start, a birth, a rewrite)
+        if let Some(t) = &plan.cron { match crate::cron::next(t, now) { Ok(at) => self.arm(key, at), Err(_) => self.disarm(&key) } return; }   // the next matching second from the start of its first arming
         let Some(at) = v.as_f64() else { self.disarm(&key); return };       // no time: unarmed, and the planner is the null that says why
         let fired = core.docs.get(eid).and_then(|e| e.props.get(&format!("{FIRED}{}", &g.prop[ARMED.len()..]))).and_then(|f| f.as_f64());
         if fired.map_or(false, |f| f >= at) { self.disarm(&key); return; }  // it ran for this second already (a restart finds it so)
@@ -2699,7 +2701,10 @@ impl Fields {
             let at = w.new.as_f64().unwrap_or(now);
             let key = (w.eid.clone(), pp.clone());
             if self.armed.get(&key).map_or(false, |a| *a <= at_key(at)) { self.disarm(&key); }
-            if let Some(n) = plan.every { self.arm(key, at + n * (((now - at) / n).floor() + 1.0).max(1.0)); }
+            if let Some(n) = plan.every { self.arm(key.clone(), at + n * (((now - at) / n).floor() + 1.0).max(1.0)); }
+            if let Some(t) = &plan.cron {   // from the second that fired; when that is already past (a late wake) from now: the slots between are skipped
+                match crate::cron::next(t, at).and_then(|n| if n > now { Ok(n) } else { crate::cron::next(t, now) }) { Ok(n) => self.arm(key, n), Err(_) => {} }
+            }
             if !plan.setter { for gi in self.getters_of(core, &w.eid) { if self.getters[gi].prop == plan.of && self.getters[gi].plan.is_none() { self.dirty.insert((self.glevel[gi], w.eid.clone(), gi)); } } }
         }
         {
