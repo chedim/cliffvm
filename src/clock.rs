@@ -51,6 +51,28 @@ pub fn broken(ts: f64) -> Broken {
     Broken { days, month: m as i64, day: d as i64, hour: rem / 3600, minute: (rem % 3600) / 60, offset }
 }
 
+/// (month, day) of a local day number.
+pub fn date_of(days: i64) -> (i64, i64) { let (_, m, d) = civil(days); (m as i64, d as i64) }
+
+/// The instant of a local wall time (`days` since 1970-01-01 of the local date, `minute` of that day) by the rule of a cron: an ordinary time is read with the offset in force then; a time the clock
+/// skips is the first instant after the gap; a time that happens twice is its FIRST occurrence.
+pub fn from_wall(days: i64, minute: i64) -> i64 {
+    let wall = days * 86400 + minute * 60;
+    let (before, after) = (zone((wall - 86400) as f64).0, zone((wall + 86400) as f64).0);
+    let reads = |u: i64| u + zone(u as f64).0 == wall;
+    let (a, b) = (wall - before, wall - after);
+    match (reads(a), reads(b)) {
+        (true, true) => a.min(b),
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => {   // the gap: the first instant whose offset is the later one
+            let (mut lo, mut hi) = (a.min(b), a.max(b));
+            while hi - lo > 1 { let mid = lo + (hi - lo) / 2; if zone(mid as f64).0 == after { hi = mid } else { lo = mid } }
+            hi
+        }
+    }
+}
+
 pub fn local(ts: f64) -> V {
     let (off, name) = zone(ts);
     let secs = ts.floor() as i64 + off;

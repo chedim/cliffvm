@@ -1,12 +1,11 @@
 //! `cron_next(schedule, after)` (#1143, operator 2026-12-27): the one cron. The rules are those of the cron pack of the membrane repository (`membrane/packs/cron.c1f`), read line by line:
 //! five fields `minute hour day-of-month month day-of-week` (lists, ranges, steps, `*`; numbers only; day-of-week 0-7 with 0 and 7 Sunday; both day fields restricted: either matches) or `@every <n><unit>`.
-//! The wall time is the seat's local zone (`clock::broken`); a day matches by its local calendar and its time is converted with the zone's offset at the local noon of that day
-//! (for the day of the next minute, at that minute), as the pack does. The reasons of a refused schedule are the pack's `problem` texts.
+//! The wall time is the seat's local zone (`clock::broken`); a day matches by its local calendar and its times become instants by `clock::from_wall`
+//! (see `next`: a skipped time fires after the gap, a repeated one at its first occurrence; the pack's own rule is not kept). The reasons of a refused schedule are the pack's `problem` texts.
 
 const NAMES: [&str; 5] = ["minute", "hour", "day-of-month", "month", "day-of-week"];
 const LIMITS: [(i64, i64); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
-/// the far search: days 63 to 1462 after the day of the next minute (about 4 years: a 29 February is found)
-const NEAR: i64 = 62;
+/// the search: days after the day of `after`, up to 1462 (about 4 years: a 29 February is found)
 const FAR: i64 = 1462;
 
 enum Plan { Every(i64), Fields { sets: [Vec<bool>; 5], dom_star: bool, dow_star: bool, tod: Vec<i64> } }
@@ -67,19 +66,23 @@ fn day_matches(sets: &[Vec<bool>; 5], dom_star: bool, dow_star: bool, month: i64
 pub fn check(schedule: &str) -> Result<(), String> { read(schedule).map(|_| ()) }
 
 /// The next epoch second STRICTLY after `after` that matches `schedule`, or why there is none. An `@every` is `after + n * unit`.
+/// A day matches by its local calendar; its wall times become instants by `clock::from_wall`: a time the clock skips fires at the first instant after the gap (once: the answer is strictly after), a
+/// time that happens twice at its first occurrence (proposal, not approved; the cron pack's noon-offset rule is not kept).
 pub fn next(schedule: &str, after: f64) -> Result<f64, String> {
     let (sets, dom_star, dow_star, tod) = match read(schedule)? { Plan::Every(n) => return Ok(after + n as f64), Plan::Fields { sets, dom_star, dow_star, tod } => (sets, dom_star, dow_star, tod) };
-    let s0 = ((after / 60.0).trunc() as i64 + 1) * 60;
-    let l0 = crate::clock::broken(s0 as f64);
-    let m0 = l0.hour * 60 + l0.minute;
-    if day_matches(&sets, dom_star, dow_star, l0.month, l0.day, l0.days) {
-        if let Some(t) = tod.iter().filter(|&&t| t >= m0).min() { return Ok((l0.days * 86400 + t * 60 - l0.offset) as f64); }
-    }
-    let first = *tod.iter().min().unwrap_or(&0);
-    for k in (1..=NEAR).chain(NEAR + 1..=FAR) {
-        let x = s0 - m0 * 60 + 43200 + k * 86400;
-        let l = crate::clock::broken(x as f64);
-        if day_matches(&sets, dom_star, dow_star, l.month, l.day, l.days) { return Ok((l.days * 86400 + first * 60 - l.offset) as f64); }
+    let l0 = crate::clock::broken(after);
+    let wall0 = after.floor() as i64 + l0.offset;                      // `after` as local wall seconds
+    let mut tod = tod; tod.sort();
+    for k in 0..=FAR {
+        let days = l0.days + k;
+        let (month, day) = crate::clock::date_of(days);
+        if !day_matches(&sets, dom_star, dow_star, month, day, days) { continue; }
+        // a wall time more than a few hours before `after` cannot be after it: the search starts there (the zone's offset moves by hours at most)
+        let skip = if k == 0 { tod.partition_point(|&t| days * 86400 + t * 60 + 14400 < wall0) } else { 0 };
+        for &t in &tod[skip..] {
+            let u = crate::clock::from_wall(days, t);
+            if (u as f64) > after { return Ok(u as f64); }
+        }
     }
     Err(format!("this schedule matches no day within about 4 years (a date like 31 Feb never comes): {}", schedule.trim()))
 }
