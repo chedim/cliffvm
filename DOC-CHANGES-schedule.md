@@ -41,13 +41,17 @@ So the chosen form is: the last indented line of the body, `offset <duration> af
 - **The armed time is RAM.** One entry per (entity, definition) in `Fields::timers` (a sorted set of `(epoch second, entity, planner)`) and one in its index; nothing is stored. It is re-derived at every load: the planner is computed again when the pack loads and the entity is born or read from the store, so a seat start arms every scheduled definition from its text.
 - **No polling.** The planner reads no clock (the engine's `clock` input, `CLOCK`, is not marked for it: it is not a clock reader and it does not recompute per tick). The one wake is `Fields::take_due(now)`: the smallest entry of the sorted set, an O(1) look when nothing is due. `Host::wake_due` is called by `Host::tick` and by every turn of `Host::run` (every 50 ms): the loop wakes at the chosen time, not on a getter's recompute. `Host::next_wake()` names the next armed second.
 - **A fire is an outside write, so it is journalled.** When the time comes the host writes `fired_<k> = <the armed second>` to the entity (writer `schedule`) like any outside write: stored, journalled, replayable. The write itself is what the engine reacts to: for a getter it marks the getter dirty and the round re-evaluates it; for a setter it runs that setter once (its branches chosen as for a write of its property; `this.<prop>` is what the entity holds). A one-shot is never armed again for a second that is at or below its `fired_<k>`: that is how a restart knows it already ran. A recurring definition is armed again for the next second of its grid after the fire (a late wake skips the slots it missed; no catch-up).
-- **Restart.** At a seat start (`Host::rebuild`) a one-shot whose armed second has passed and that never fired FAILS with the reason `its time passed while the seat was down`: a getter's property reads as an Error with that reason (`failed`), a setter leaves its receipt (`refused`) on the entity; nothing is run. A recurring one is armed for its next second. A one-shot whose anchor moves later re-arms and, because it is later than its `fired_<k>`, may run again.
+- **Restart.** At a seat start (`Host::rebuild`) a one-shot whose armed second has passed and that never fired FAILS with the reason `its time passed while the seat was down`: a getter's property reads as an Error with that reason (`failed`), a setter leaves its receipt (`refused`) on the entity; nothing is run. A recurring one is armed for its next second. A stored entity of a class that has a scheduled definition is loaded at the start (`Host::rebuild`) so that every one is armed from its text; a class that is not RESIDENT and has none of that is as lazy as before. A one-shot whose anchor moves later re-arms and, because it is later than its `fired_<k>`, may run again.
 - **Replay runs no timers.** Nothing in `Host::replay` ticks or wakes: the journalled `fired_<k>` lines are applied as writes and re-derive what the fire did (the setter's writes, the getter's value); every timer a replay arms is cleared by the `fired_<k>` line that follows it, and the ones not yet fired stay armed, as they are in the live host. A replay of the journal equals the live run (tests below).
 - **Cycles.** A ring of scheduled definitions, each anchored on what the next one makes (`a` after `time(ref(this.b))`, `b` after `time(ref(this.a))`), is refused: the pack that closes it is parked with `schedule ring: <A> -> <B> -> <A>` as its reason (`pack_errors`, as for a missing import). The check reads the anchors for the properties other scheduled definitions give or write; it is conservative by name.
 
 ## Cost
 
-Measured, release build (`tests/schedule_1143.rs`, `the_cost_of_a_scheduled_definition`, run by hand with `--ignored`): see the numbers at the end of this page ("Measured").
+Measured, release build, 20,000 entities with one scheduled getter each (`cliffvm:tests/schedule_1143.rs`, `the_cost_of_a_scheduled_definition`, by hand with `--ignored`; the memory is the process footprint, a rough figure):
+- RAM: about 1.3 KB per scheduled definition per entity (the planner's value and its read list, one sorted-set entry and one index entry for the timer). Nothing is stored for the armed second.
+- Births: 733 ms against 641 ms for the same 20,000 without the line (the planner is one more getter per entity).
+- A tick with 20,000 armed and nothing due: 0.6 us (one look at the earliest second); the same as a seat with none.
+- 20,000 due in one wake: 555 ms, 28 us each (a fire is an outside write and a round: journalled, stored, then the getter or the setter runs).
 
 ## Flagged, not approved
 
@@ -55,7 +59,8 @@ Measured, release build (`tests/schedule_1143.rs`, `the_cost_of_a_scheduled_defi
 2. **The names `armed_<k>` and `fired_<k>`** (the planner and the fire write) are mine: properties of the entity, readable and journalled. Proposal, not approved.
 3. **The wake granularity** is the loop's turn (50 ms) and the tick's one second; nothing finer. Proposal, not approved (no constant was added: both exist).
 4. **The ring check is by name** (conservative); a false ring parks a pack with its reason.
-5. An entity that leaves memory (eviction) keeps its armed timers: the fire loads it for the run. An unloaded entity's missed one-shot is judged at the seat start only.
+5. An entity that leaves memory (eviction) keeps its armed timers: the fire loads it for the run, and a reload does not judge it missed (only a seat start does). A scheduled definition loads every stored entity of its class at the start; on a large lazy class that is a cost the operator may want to decline (declare the class RESIDENT, or do not schedule it).
+6. A lazy getter cannot carry a line (refused: it has no run of its own). A setter's `fired_<k>` run takes its branches as for a write of its own property; a setter with `on-write`/`on-append`/a key is not special-cased (not tested).
 
 ## For docs/time.md and docs/cliffvm.md
 
