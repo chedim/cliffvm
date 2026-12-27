@@ -1,17 +1,19 @@
-//! A getter reads WHEN a property last changed (#1143, operator 2026-12-27): `<entity>.updated_<prop>`, the epoch time of the last change of the VALUE of `<prop>`
+//! A getter reads WHEN a property last changed (#1143, operator 2026-12-27): `time(<entity>.<prop>)`, the epoch time of the last change of the VALUE of `<prop>`
 //! (a write of the same value is no change), for a stored property and for a getter's value; a null that says why while the property never had a value.
-//! The spelling is a proposal, not approved. The clock is injected: nothing sleeps.
+//! `time()` is the current time. The clock is injected: nothing sleeps.
 use cliffvm::host::{Host, Options};
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const PACK: &str = "PACK pt 1\n\
-Note.n_t getter: this.updated_n\n\
+Note.n_t getter: time(this.n)\n\
 Note.big getter: this.n > 5\n\
-Note.big_t getter: this.updated_big\n\
-Note.zz_t getter: this.updated_zz\n\
-Note.zz_why getter: str(why(this.updated_zz))\n";
+Note.big_t getter: time(this.big)\n\
+Note.zz_t getter: time(this.zz)\n\
+Note.now_t getter: time()\n\
+Note.val_t getter: time(this.n + 1)\n\
+Note.zz_why getter: str(why(time(this.zz)))\n";
 
 fn seat(store: Option<&std::path::Path>, clock: &Arc<AtomicU64>) -> Host {
     let c = clock.clone();
@@ -100,4 +102,22 @@ fn a_stored_property_keeps_its_time_through_a_restart() {
     let h = seat(Some(&store), &c2);
     assert_eq!(h.get("Note:a", "n_t"), json!(50.0), "read from the row, not the boot time");
     let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn time_without_an_argument_is_the_current_time_of_the_view() {
+    let c = clock(); let h = seat(None, &c);
+    story(&h, &c);
+    at(&c, 77.0);
+    h.tick();
+    assert_eq!(h.get("Note:a", "now_t"), json!(77.0));
+}
+
+#[test]
+fn an_argument_that_is_not_a_property_is_refused() {
+    let c = clock(); let h = seat(None, &c);
+    story(&h, &c);
+    assert_eq!(h.get("Note:a", "val_t"), J::Null);
+    let why = h.snapshot()["Note:a"]["props"]["failed"].to_string();
+    assert!(why.contains("needs a property, not a value"), "{why}");
 }
