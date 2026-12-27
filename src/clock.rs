@@ -32,6 +32,47 @@ fn zone(ts: f64) -> (i64, String) {
 #[cfg(not(unix))]
 fn zone(_ts: f64) -> (i64, String) { (0, "UTC".into()) }
 
+/// The epoch second of a local wall time in the seat's zone (the zone's rule at that time; a time the clock skips or repeats takes the first reading).
+pub fn from_local(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> f64 {
+    let (y2, m2) = if mo <= 2 { (y - 1, mo + 12) } else { (y, mo) };
+    let days = 365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 + (153 * (m2 - 3) + 2) / 5 + d - 719469;
+    let wall = days * 86400 + h * 3600 + mi * 60 + s;
+    let first = wall - zone(wall as f64).0;
+    (wall - zone(first as f64).0) as f64
+}
+
+/// The local calendar at `ts` as numbers: the day number (days since 1970-01-01 of the local date), month, day, hour, minute, and the zone's offset from UTC in seconds.
+pub struct Broken { pub days: i64, pub month: i64, pub day: i64, pub hour: i64, pub minute: i64, pub offset: i64 }
+pub fn broken(ts: f64) -> Broken {
+    let (offset, _) = zone(ts);
+    let secs = ts.floor() as i64 + offset;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (_, m, d) = civil(days);
+    Broken { days, month: m as i64, day: d as i64, hour: rem / 3600, minute: (rem % 3600) / 60, offset }
+}
+
+/// (month, day) of a local day number.
+pub fn date_of(days: i64) -> (i64, i64) { let (_, m, d) = civil(days); (m as i64, d as i64) }
+
+/// The instant of a local wall time (`days` since 1970-01-01 of the local date, `minute` of that day) by the rule of a cron: an ordinary time is read with the offset in force then; a time the clock
+/// skips is the first instant after the gap; a time that happens twice is its FIRST occurrence.
+pub fn from_wall(days: i64, minute: i64) -> i64 {
+    let wall = days * 86400 + minute * 60;
+    let (before, after) = (zone((wall - 86400) as f64).0, zone((wall + 86400) as f64).0);
+    let reads = |u: i64| u + zone(u as f64).0 == wall;
+    let (a, b) = (wall - before, wall - after);
+    match (reads(a), reads(b)) {
+        (true, true) => a.min(b),
+        (true, false) => a,
+        (false, true) => b,
+        (false, false) => {   // the gap: the first instant whose offset is the later one
+            let (mut lo, mut hi) = (a.min(b), a.max(b));
+            while hi - lo > 1 { let mid = lo + (hi - lo) / 2; if zone(mid as f64).0 == after { hi = mid } else { lo = mid } }
+            hi
+        }
+    }
+}
+
 pub fn local(ts: f64) -> V {
     let (off, name) = zone(ts);
     let secs = ts.floor() as i64 + off;

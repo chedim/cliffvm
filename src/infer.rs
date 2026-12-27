@@ -280,7 +280,7 @@ pub fn infer_expr(n: &Node, env: &Env) -> Ty {
     match n {
         Node::Const(v) => match v {
             V::None | V::Nil(_) => Ty::none(), V::Error(_) => Ty::none(), V::Bool(_) => Ty::bool(), V::Int(_) => Ty::int(), V::Float(_) => Ty::float(), V::Str(_) => Ty::text(),
-            V::List(_) => Ty::list(Ty::any()), V::Dict(_) => Ty::dict(), V::Ent(_) => Ty::entity("*"),
+            V::List(_) => Ty::list(Ty::any()), V::Dict(_) => Ty::dict(), V::Ent(_) => Ty::entity("*"), V::Ref(..) => Ty::any(),
         },
         Node::Name(s) => match env.vars.get(s) { Some(t) => t.clone(), None if s == "clock" => Ty::num(), None => Ty::any() },
         Node::List(v) => Ty::list(v.iter().fold(Ty::never(), |a, x| a.join(&infer_expr(x, env)))),
@@ -452,6 +452,7 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "fold" => { ar(2, 2); Ty::any() }
         "log" => { if ar(1, 1) { chk(0, Acc::Num); } Ty::float().null_if(any_null) }
         "exp" => { if ar(1, 1) { chk(0, Acc::Num); } Ty::float().null_if(any_null) }
+        "cron_next" => { if ar(2, 2) { chk(1, Acc::Num); } Ty::float().null_if(true) }
         "abs" => {
             if !ar(1, 1) { return Ty::any(); }
             chk(0, Acc::Num);

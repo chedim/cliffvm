@@ -230,6 +230,11 @@ struct Cur {
 
 /// The VM-provided, read-only property of every entity: the epoch time of its last write (the host stamps it with the write, in the same row; `Core::updated`).
 pub const UPDATED: &str = "updated";
+/// The dependency name of `time(<entity>.<prop>)` (the time of the last change of that property's value, `Core::changed`): a getter that calls it reads this cell, and a change of the property marks it.
+/// Not a property name (it starts with NUL): nothing stores, writes or reads it by that name.
+/// Whether some active pack declares a `ref of <type>` property (a flag so that a read of a text pays nothing otherwise).
+pub static REF_PROPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub const PROP_TIME: &str = "\u{0}changed:";
 /// The VM-provided, read-only property of every entity: the eid of the CAUSE of its birth (the entity whose setter was running; for a door write, the Request of the call). A constant:
 /// set once at the birth, stored with the row (`StoredRow::born_by`), never written, so a getter that reads it is never invalidated by it. An entity with no cause reads as the plain "absent" null.
 pub const BORN_BY: &str = "born_by";
@@ -263,7 +268,7 @@ pub const COLLECTED_KEPT: usize = 4096;
 /// How many times one evaluation is done again after it loaded stored entities it looked for (a chain of references loads one link a time).
 const FAULT_RETRIES: usize = 8;
 
-pub struct StoredRow { pub cls: String, pub props: Map<String, J>, pub updated: f64, pub born_by: Option<String> }
+pub struct StoredRow { pub cls: String, pub props: Map<String, J>, pub updated: f64, pub born_by: Option<String>, pub changed: Map<String, J> }
 /// Reads one stored row by eid (the host's, from the store): how a LAZY entity loads when a setter writes it (docs/cliffvm.md, "Lazy load").
 pub type Loader = Box<dyn Fn(&str) -> Option<StoredRow> + Send + Sync>;
 
@@ -307,6 +312,9 @@ pub struct Core {
     pub last_now: f64,
     /// eid -> the time of its last write: what `<entity>.updated` reads (0 when it has none). Set by the host with each write; writing it is no write (no reaction, no recompute)
     pub updated: HashMap<String, f64>,
+    /// eid -> property -> the time of the last change of that property's value: what `time(<entity>.<prop>)` reads. A stored property's time is kept in the row (`StoredRow::changed`); a getter's is RAM (its value is
+    /// never stored): it starts again when the entity loads. Set by `hear` with the round's time (an outside write's own, so a replay ends with the same times).
+    pub changed: HashMap<String, HashMap<String, f64>>,
     /// eid -> the eid of the cause of its birth: what `<entity>.born_by` reads. Set once at the birth (or when the row loads); absent for an entity with no cause.
     pub born_by: HashMap<String, String>,
     /// THE ENGINE-PROVIDED PORT VALUES (docs/field-as-derivation.md, the full rewrite): the values the ENGINE provides for driver/host
@@ -455,6 +463,13 @@ impl<'a> expr::World for View<'a> {
         V::Dict(vec![("head".into(), V::Int(head)), ("rows".into(), V::List(rows))])
     }
 
+    /// `time(<entity>.<prop>)`: the time of the last change of the property's value; a null that says so while it never had one. The property is a reference: the value is not read.
+    fn changed_at(&self, eid: &str, prop: &str) -> V {
+        let eid = &*self.core.resolved(eid);
+        self.core.rec_read(eid, &format!("{PROP_TIME}{prop}"));
+        match self.core.changed.get(eid).and_then(|m| m.get(prop)) { Some(t) => V::Float(*t), None => V::Nil(Reason::Ent(format!("Absent:{eid}.{prop} has never had a value"))) }
+    }
+
     fn attr(&self, eid: &str, attr: &str) -> V {
         let eid = &*self.core.resolved(eid);   // a bare id some twin holds reads the twin (#1143)
         self.core.rec_read(eid, attr);
@@ -485,6 +500,13 @@ impl<'a> expr::World for View<'a> {
               if let Some(j) = e.props.get(attr).filter(|j| !j.is_null()) {
                   let mut v = expr::from_json(j);
                   if matches!(v, V::List(_) | V::Dict(_)) { self.core.overlay_nested(eid, attr, &mut v); }
+                  // a property declared `ref of <type>` holds the text `Entity:id.prop`: it reads back as the reference
+                  if REF_PROPS.load(std::sync::atomic::Ordering::Relaxed) { if let V::Str(t) = &v {
+                      let classes = e.class_names();
+                      if self.core.props.read().unwrap_or_else(|x| x.into_inner()).iter().any(|p| p.prop == attr && matches!(p.ty, crate::syntax::VerbType::Ref(_)) && classes.iter().any(|c| c.eq_ignore_ascii_case(&p.cls))) {
+                          if let Ok((id, prop)) = expr::parse_ref(t) { v = V::Ref(id, prop); }
+                      }
+                  } }
                   return v;
               }
               // an engine-provided port value (a driver/host output): read it in place of a data cell (docs/field-as-derivation.md, the full rewrite)
@@ -607,6 +629,10 @@ impl<'a> Traced<'a> {
 impl<'a> expr::World for Traced<'a> {
     fn reads(&self, eid: &str) -> V { self.inner.reads(eid) }
     fn changes(&self, since: i64) -> V { self.inner.changes(since) }
+    fn changed_at(&self, eid: &str, prop: &str) -> V {
+        self.reads.borrow_mut().push((eid.to_string(), format!("{PROP_TIME}{prop}")));   // the reader depends on the change time, not on the value
+        self.inner.changed_at(eid, prop)
+    }
     fn attr(&self, eid: &str, attr: &str) -> V {
         self.reads.borrow_mut().push((eid.to_string(), attr.to_string()));
         if let Some(t) = self.inner.core.twin_key(eid) { self.reads.borrow_mut().push((t, attr.to_string())); }   // a bare id nobody holds: also read under its twin (born later, changed)
@@ -743,7 +769,7 @@ impl Core {
             props: Default::default(),
             why: Default::default(), nulled: Default::default(), nested_last: vec![], locals: Default::default(), getter_reads: Default::default(),
             lazy: Default::default(), lazy_parsed: Default::default(), lazy_count: Default::default(), 
-            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), evicted: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
+            inst_scans: Default::default(), inst_cache: Default::default(), docs: Default::default(), unloaded: HashMap::new(), evicted: HashMap::new(), wanted: Default::default(), rec_on: Default::default(), version: Default::default(), rec_reads: Default::default(), own_ns: None, open_asker: None, linked: Default::default(), replicas: Default::default(), foreign_reads: Default::default(), pending_s: None, timed_out: Default::default(), changes: Default::default(), log: Default::default(), loader: None, arrived: vec![], last_now: 0.0, updated: HashMap::new(), changed: HashMap::new(), born_by: HashMap::new(), engine_values: Default::default(), clock: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), mapped: Default::default(), vectors: Default::default(), ref_in: Default::default(), ref_of: Default::default(), ref_holders: Default::default(), virt_live: Default::default(), gc_candidates: Default::default(), gc_owners: Default::default(), host_held: Default::default(), collected: Default::default(), collected_set: Default::default(), order: Vec::new(), at: HashMap::new(), triggers: Vec::new(),
             by_prop: HashMap::new(), always: HashSet::new(), seen: HashMap::new(), state: HashMap::new(),
             q: VecDeque::new(), queue_writes: true, dropped: 0, fired: HashMap::new(), refused: HashMap::new(), errors: HashMap::new(),
             seq: 0, learner: false, trace: None, cur: None, cache: crate::fastmap::Locked::new(expr::Cache::new()), ref_ix: Default::default(),
@@ -863,6 +889,7 @@ impl Core {
     fn remove(&mut self, eid: &str) {
         if let Some(i) = self.at.remove(eid) { self.order[i] = None; }
         self.updated.remove(eid);
+        self.changed.remove(eid);
         self.born_by.remove(eid);
         if let Some(o) = self.docs.get(eid) { self.inst_touch(&o.cls, o.props.get("parents")); }
         self.bump_version();
@@ -1106,7 +1133,9 @@ impl Core {
                 self.seen.remove(&w.eid);
                 self.state.remove(&w.eid);
             } else if let Some((cls, props, pos)) = born {
+                let keys: Vec<String> = props.keys().cloned().collect();
                 self.load(w.eid.clone(), cls, props, pos, now);
+                self.stamp_changed(&w.eid, keys, now);
             }
         } else if self.docs.contains_key(&w.eid) {
             // a MAPPED class's `v` goes to the vector store; the entity keeps the summary text (the row never holds the numbers)
@@ -1133,8 +1162,11 @@ impl Core {
             }
             self.bump_version();
             let e = self.docs.get_mut(&w.eid).unwrap();
-            // a write that sets what the entity already holds changes nothing: it is not logged (the peers are not told)
-            if w.prop != "position" && !e.props.get(&w.prop).map_or(newv.is_null(), |o| o == newv) { self.log.note(&w.eid); }
+            // a write that sets what the entity already holds changes nothing: it is not logged (the peers are not told) and does not move the property's time
+            if w.prop != "position" && !e.props.get(&w.prop).map_or(newv.is_null(), |o| o == newv) {
+                self.log.note(&w.eid);
+                self.changed.entry(w.eid.clone()).or_default().insert(w.prop.clone(), now);
+            }
             if w.prop == "position" {
                 e.pos = match newv { J::Array(a) => Some(a.iter().map(f).collect()), _ => None };
             } else if newv.is_null() {
@@ -1152,6 +1184,17 @@ impl Core {
             self.dropped += 1;
         }
         self.q.push_back(w);
+    }
+
+    /// The properties an entity was born with changed at `now` (the first value is a change).
+    pub fn stamp_changed(&mut self, eid: &str, props: impl IntoIterator<Item = String>, now: f64) {
+        let m = self.changed.entry(eid.to_string()).or_default();
+        for p in props { m.insert(p, now); }
+    }
+    /// The times a stored row kept for its properties (a restore or a lazy load).
+    pub fn set_changed(&mut self, eid: &str, times: &Map<String, J>) {
+        let m: HashMap<String, f64> = times.iter().filter_map(|(k, v)| v.as_f64().map(|t| (k.clone(), t))).collect();
+        if !m.is_empty() { self.changed.insert(eid.to_string(), m); }
     }
 
     /// Drop an entity's mirror only (the learner's candidates): the class answers are made again.
@@ -1747,6 +1790,7 @@ impl Core {
         self.evicted.remove(eid);
         let Some(r) = self.loader.as_ref().and_then(|l| l(eid)) else { return false };
         self.updated.insert(eid.to_string(), r.updated);
+        self.set_changed(eid, &r.changed);
         match r.born_by { Some(b) => { self.born_by.insert(eid.to_string(), b); } None => { self.born_by.remove(eid); } }
         let now = self.last_now;
         self.log.mute(true);   // the row is what the entity was when it was unloaded: no change for the links
@@ -2167,5 +2211,5 @@ pub fn class_of_eid(eid: &str) -> String {
 
 /// What a value is, for a refusal that names it.
 fn describe(v: &V) -> &'static str {
-    match v { V::None | V::Nil(_) => "null", V::Error(_) => "an error", V::Bool(_) => "a bool", V::Int(_) | V::Float(_) => "a number", V::Str(_) => "a text", V::List(_) => "a list", V::Dict(_) => "a dict", V::Ent(_) => "an entity" }
+    match v { V::None | V::Nil(_) => "null", V::Error(_) => "an error", V::Bool(_) => "a bool", V::Int(_) | V::Float(_) => "a number", V::Str(_) => "a text", V::List(_) => "a list", V::Dict(_) => "a dict", V::Ent(_) => "an entity", V::Ref(..) => "a reference" }
 }

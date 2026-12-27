@@ -217,3 +217,213 @@ The paragraph above gains: `Getter` and `Setter` have `doc`: the contiguous whol
 An entity made as `Chat:...` and built as `ChatMessage(...)` (the eid names Chat; the kind ChatMessage is in its `parents`, `cls:chat`, `cls:chatmessage`) was not listed by a CACHED getter that lists the kind (`instances('ChatMessage')`) until something else dirtied the getter: a birth, an arrival and a removal marked only the class the eid names, and a `parents` write marked the class reads only on a replica. A getter that listed the kind stayed at its old value, the same expression read fresh was right (membrane `IdeBoard.needs`). Now a birth, an arrival (`arrive`, `complete_arrivals`), a removal and every `parents` write (a replica's or a local entity's: gained and lost kinds) mark the class reads of each class in the class list, matched without case (a `parents` entry is lower-cased).
 
 - docs/cliffvm.md, "An entity of several classes: the class list": add that `instances('<Class>')` lists a member by any class of its class list and recalculates when a member arrives, is born, is removed or gains or loses the class, however the entity was made (the door's birth, a constructor whose eid names another class, a later `parents` write). Test: `cliffvm:tests/instances_dirty_1143.rs`.
+
+## Doc changes for the membrane agent (docs/cliffvm.md, docs/time.md), #1143: `time(...)`, `ref(...)`, `ref of <type>`
+
+cliffvm cannot edit those; apply them with the cliffvm commits named here. The spellings `time`, `ref(<property>)` and `ref of <type>` are APPROVED (operator 12-27). The conversion grammar of `time(<text>)` is the operator's to extend.
+
+### `ref(<property path>)` and `ref of <type>`: one concept, two sides (built-in list, declaration types)
+
+A REFERENCE is a value that names a property, entity + property, without reading it.
+- **Calling side, `ref(<path>)`**: a special form. The path (`this.beats`, `x.big`, `Chat:1.state`) is never evaluated as a value: only the entity before the last dot is. It yields a reference value. `ref(a + b)`, `ref(3)`, `ref(this)` are refused: an error with the reason `ref needs a property path`.
+  Making a reference does not read the property: a getter that only builds `ref(this.p)` does not depend on `p`.
+- **Consuming side, `ref of <type>`**: the declared type of an argument or property that takes a reference to a property holding that `<type>`; spelled like `list of <type>` (`text`, `number`, `bool`, `object`, `list of ..`, a class). It parses and prints in verb signatures and `PROP` declarations.
+  **A stored reference is TEXT: `Entity:id.prop`** (operator 12-27): the entity id as the engine writes it, a dot, the property name. A property declared `ref of <type>` holds one: it reads back as a reference value (so `time(this.link)` is the change time of what it points at), and the store and the journal keep the text.
+  - **What is accepted.** A write (an outside one, a setter's) of that text, or of a `ref(...)` value (which is written as that text), when the text splits as below. Otherwise the write is refused, with a receipt that says why.
+  - **How a text splits.** The property is what follows the LAST dot, and it must be a name (letters, digits, `_`; it may not start with a digit). The entity is everything before it and must have the form of an id: a class, a colon, a rest (`Box:a`; a foreign `ns::Box:a` too). So an id that contains a dot is read right (`Peer:host.local.n` is the entity `Peer:host.local`, property `n`); an id with colons is read right (the property cannot hold a colon).
+    Refused, with a reason: no dot, an empty property, an empty or id-less entity part (`.n`, `nocolon.n`), a property that is not a name (`Box:a.b:c`: a colon after the last dot, `Box:1.5`: a property that starts with a digit, which is a number with a dot, not a property: write `Box:1.5.n`). The engine does not escape: a property whose name contains a dot cannot be referenced.
+  - **The declared `<type>` is checked** when the entity it points at is loaded and the property holds a value: that value must fit `<type>` (the rule of a typed `PROP`); a mismatch is refused, naming both. A target that is not loaded, a property with no value yet and a getter's value not computed yet are accepted: the type is not checked against a declaration on the target, only against its current value. Existence is not required.
+  - An UNDECLARED property that is written a `ref(...)` value holds the text and reads back as text.
+  - Tests: `cliffvm:tests/ref_stored_1143.rs` (accepted forms, the refusals, a type mismatch, a getter reading it, a restart and a replay of the journal).
+- Reading a reference's value is not built.
+
+### `time(...)`: dispatches on the TYPE of its argument (built-in list)
+
+- **`time()`**: the current time in the view being read, epoch seconds: the evaluation's clock (the host's injected clock today; a seek will move it). `clock` stays as it is and gives the same value; it is not retired (the engine binds it by name in seven evaluation paths and the packs and timers read it).
+- **`time(<reference>)`**, `time(ref(this.beats))`: the epoch time the property last CHANGED, for a stored property and for a getter's value. The value is not read and the getter does not depend on it: it depends on the property's change time and computes again when the value changes (not for a write of the same value).
+  `this.beats` alone is its VALUE, not a reference: `time(this.beats)` is `time` of a value (a number or a text, below).
+  A write of the same value is no change (it moves neither this time nor `updated`); a clear (a write of null) is a change; the first value (a birth's, a getter's first) is a change at that round's time. While the property never had a value it is a null with the reason `Absent:<eid>.<prop> has never had a value`.
+  Times are the ROUND's: an outside write's own time, and every derived write of that round takes it, so a replay (which applies the journal's times) ends with the same times (the same rule as `updated`).
+  A STORED property's time is kept in its row (`body.changed`, `{prop: time}`, written with the row in the same transaction) and survives a restart and an eviction. A GETTER's value is never stored, so its time is RAM: it starts again when the entity loads (a restart, or an eviction and reload) with the time of the round that computes it first;
+  within one run, and in a replay of the journal, it is the time of its last flip. A row an older seat wrote has no `changed`: its properties read as never changed until they change.
+- **`time(<number>)`**: **MILLISECONDS relative to now**: positive adds, negative subtracts. `time(-5000)` is five seconds ago, `time(60000)` is a minute from now. The result is epoch SECONDS as a float, like every other time in the engine: the argument is in ms, the result in s.
+- **`time(<text>)`**: a time string, in the seat's LOCAL zone. The grammar is small (the operator's to extend); anything else is refused with a reason that names what is accepted:
+  - `now`;
+  - a duration relative to now: an optional sign, a number, a unit `s`, `m`, `h` or `d`: `-5s`, `+10m`, `4h` (unsigned is the same as `+`), `2d`;
+  - an ISO date and time, `2026-12-27T14:30:00` or `2026-12-27 14:30` (seconds optional), or a date alone, `2026-12-27` (local midnight). No zone suffix: the zone is the seat's.
+- A getter that calls `time()`, `time(<number>)` or `time(<text>)` reads now, and is computed again at every tick as one that reads `clock`; `time(ref(...))` does not.
+- docs/cliffvm.md l.200 `updated` paragraph: add "(per property: `time(ref(<entity>.<prop>))`)". `updated` and `touched` are unchanged.
+- docs/time.md, "Schedule on a definition": the anchor "a property's last write" is `time(ref(<entity>.<prop>))`; a getter's flip is the same call on the getter (`time(ref(this.big))`). The offset itself is not built. Not built: `after`, `before`, `at`.
+- The hand-made stamps packs write (`reply_at`, `seen_at`, `last_input_at`, `done_at`) can be replaced by `time(ref(<entity>.<prop>))`; no pack is changed here.
+- Tests: `cliffvm:tests/prop_time_1143.rs`, `cliffvm:tests/ref_kind_1143.rs`.
+
+Journal: NO format change. Old journals read as before; the new `changed` key of a stored row is optional and ignored by older readers of the row.
+Cost: one `(prop -> f64)` entry per property in RAM (`Core::changed`), 93 bytes measured per property (50,000 entities x 5 properties: 22.9 MB on top of 74.8 MB for the entities); one hash insert per value change in `Core::hear`
+(500,000 writes through `hear` took 287 ms in all, release build; the extra insert was not timed alone: no baseline run). The marking of a change time per write is one flag test until some getter calls `time(ref)`.
+A stored row grows by `"changed": {prop: time}` (about 20 bytes per property).
+
+## Doc changes for the membrane agent (docs/cliffvm.md, docs/time.md), #1143: the schedule line of a getter or a setter
+
+cliffvm cannot edit those; apply them with the cliffvm commits named here. The design is the operator's (12-27); what is NOT approved is listed under "Flagged". Not built, as asked: reading the past, `seek`, `after`/`before`/`at`, the langolier, the model's wake, `ELSE` enforcement.
+
+### What it is
+
+A getter or a setter definition may END with one optional schedule line, part of the definition's own text. Without one it never runs on a clock (as before).
+
+```
+Note.late getter:
+  this.n > 5
+  offset 4s after time(ref(Boot:main.started))
+
+Note.nudge on-setter nudge:
+  ALWAYS:
+    this.n = (this.n or 0) + 1
+  every 1h
+```
+
+| line | meaning |
+|---|---|
+| `offset <duration> after <anchor>` | armed for anchor + duration, once (a getter or a setter) |
+| `offset <duration> before <anchor>` | refused when the text is read. Getter: `reading the past is not built yet`. Setter: `a setter cannot act in the past` |
+| `every <duration>` | recurring, a grid of the duration, anchored on the start of its first arming (a seat start, a birth, a rewrite) |
+| `every <cron string>` | the calendar form, through the builtin `cron_next` (below): armed for the next matching second, again after each fire |
+
+- `<duration>` is `<n><unit>`: `n` a whole number (`offset`: 0 or more; `every`: above 0), unit `s`, `m`, `h` or `d` (the grammar of `time(<text>)` and of the Future pack).
+- `<anchor>` is a TIME EXPRESSION: any expression that gives epoch seconds (`time(ref(Boot:main.started))`, `time('2026-12-28 09:00')`, `min(a, b + 4)`). It is evaluated per entity (`this` is the entity). No boolean operators on offsets.
+- The schedule line must be the LAST line of the definition and there is at most one; a body line after it is refused (`the schedule line ends the definition`).
+
+### How the text is read, and where the line lives
+
+Grounded in `cliffvm:src/syntax.rs` (`parse_pack_in`): a pack is read line by line. A getter is `<Class>.<prop> getter:` plus its expression on the header line or on the indented lines under it (locals, the value, `WHEN` arms); a setter is `<Class>.<prop> on-setter <name>:` plus indented `WHEN`/`ELSE`/`ALWAYS` branches of `target.prop = expr` lines. The result is `Getter {cls, prop, expr, ...}` and `OnSet {name, cls, prop, when, writes, els, ...}` in `cliffvm:src/fields.rs`; `compose` stacks the layers (a getter's arms of every layer form one expression; a setter of the same class, property and name in a higher layer replaces the one below).
+
+The existing grammar CAN take a trailing line, with no change to what it reads today: an indented line that begins with `offset <digit>` or `every <digit>` / `every @` is not an expression (two names side by side), not a local (`name = expr`) and not a write, so it is unambiguous in a getter body and in a setter body. It is recognised before those readings and stored on the definition (`Getter.sched`, `OnSet.sched`, a `Sched` value); `print` writes it back (`parse(print(s)) == s`). In a multi-arm getter the line goes after the last arm and belongs to the whole definition (the field); of several layers the TOP layer's line is the one in force (the layer that supplies the arms' first match supplies the clock, a layer without a line does not remove the one below).
+So the chosen form is: the last indented line of the body, `offset <duration> after <anchor>`, `offset <duration> before <anchor>` or `every <duration>`. No new header, no new block.
+
+### How it arms, how it runs
+
+- **A planner per definition, a getter.** `compose` adds, for each scheduled definition on class `C` named `k` (the getter's property, or the setter's name with `-` as `_`), one hidden getter `C.armed_<k>`: for `offset ... after` its expression is `(<anchor>) + <seconds>`, so its value is the epoch second the definition is armed for; for `every` it is the schedule text (a constant that changes when the line is rewritten). It is an ordinary getter: the engine's own read tracking makes it recompute when, and only when, something the anchor read changes. That is how an anchor that MOVES re-arms the definition (as the Future pack's `at` does), how a rewrite re-arms it (the planner's text changes, so it is computed again for every instance) and how a removal disarms it (the planner is gone; its timers are dropped). An anchor that has no time is a null with a reason, so the planner is a null with that reason (`why(this.armed_<k>)`) and the definition is UNARMED.
+- **The armed time is RAM.** One entry per (entity, definition) in `Fields::timers` (a sorted set of `(epoch second, entity, planner)`) and one in its index; nothing is stored. It is re-derived at every load: the planner is computed again when the pack loads and the entity is born or read from the store, so a seat start arms every scheduled definition from its text.
+- **No polling.** The planner reads no clock (the engine's `clock` input, `CLOCK`, is not marked for it: it is not a clock reader and it does not recompute per tick). The one wake is `Fields::take_due(now)`: the smallest entry of the sorted set, an O(1) look when nothing is due. `Host::wake_due` is called by `Host::tick` and by every turn of `Host::run` (every 50 ms): the loop wakes at the chosen time, not on a getter's recompute. `Host::next_wake()` names the next armed second.
+- **A fire is an outside write, so it is journalled.** When the time comes the host writes `fired_<k> = <the armed second>` to the entity (writer `schedule`) like any outside write: stored, journalled, replayable. The write itself is what the engine reacts to: for a getter it marks the getter dirty and the round re-evaluates it; for a setter it runs that setter once (its branches chosen as for a write of its property; `this.<prop>` is what the entity holds). A one-shot is never armed again for a second that is at or below its `fired_<k>`: that is how a restart knows it already ran. A recurring definition is armed again for the next second of its grid after the fire (a late wake skips the slots it missed; no catch-up).
+- **Restart.** At a seat start (`Host::rebuild`) a one-shot whose armed second has passed and that never fired FAILS with the reason `its time passed while the seat was down`: a getter's property reads as an Error with that reason (`failed`), a setter leaves its receipt (`refused`) on the entity; nothing is run. A recurring one is armed for its next second. A stored entity of a class that has a scheduled definition is loaded at the start (`Host::rebuild`) so that every one is armed from its text; a class that is not RESIDENT and has none of that is as lazy as before. A one-shot whose anchor moves later re-arms and, because it is later than its `fired_<k>`, may run again.
+- **Replay runs no timers.** Nothing in `Host::replay` ticks or wakes: the journalled `fired_<k>` lines are applied as writes and re-derive what the fire did (the setter's writes, the getter's value); every timer a replay arms is cleared by the `fired_<k>` line that follows it, and the ones not yet fired stay armed, as they are in the live host. A replay of the journal equals the live run (tests below).
+- **Cycles.** A ring of scheduled definitions, each anchored on what the next one makes (`a` after `time(ref(this.b))`, `b` after `time(ref(this.a))`), is refused: the pack that closes it is parked with `schedule ring: <A> -> <B> -> <A>` as its reason (`pack_errors`, as for a missing import). The check reads the anchors for the properties other scheduled definitions give or write; it is conservative by name.
+
+### Cost
+
+Measured, release build, 20,000 entities with one scheduled getter each (`cliffvm:tests/schedule_1143.rs`, `the_cost_of_a_scheduled_definition`, by hand with `--ignored`; the memory is the process footprint, a rough figure):
+- RAM: about 1.3 KB per scheduled definition per entity (the planner's value and its read list, one sorted-set entry and one index entry for the timer). Nothing is stored for the armed second.
+- Births: 733 ms against 641 ms for the same 20,000 without the line (the planner is one more getter per entity).
+- A tick with 20,000 armed and nothing due: 0.6 us (one look at the earliest second); the same as a seat with none.
+- 20,000 due in one wake: 555 ms, 28 us each (a fire is an outside write and a round: journalled, stored, then the getter or the setter runs).
+
+### Flagged, not approved
+
+1. **The calendar form is built through ONE builtin, `cron_next(schedule, after)`** (operator 12-27, terminal). The cron pack keeps its own c1f copy until a cliffvm release carries the builtin and the pin moves; the diff that retires it is under "cron.c1f, later".
+2. **The names `armed_<k>` and `fired_<k>`** (the planner and the fire write) are mine: properties of the entity, readable and journalled. Proposal, not approved.
+3. **The wake granularity** is the loop's turn (50 ms) and the tick's one second; nothing finer. Proposal, not approved (no constant was added: both exist).
+4. **The ring check is by name** (conservative); a false ring parks a pack with its reason.
+5. An entity that leaves memory (eviction) keeps its armed timers: the fire loads it for the run, and a reload does not judge it missed (only a seat start does). A scheduled definition loads every stored entity of its class at the start; on a large lazy class that is a cost the operator may want to decline (declare the class RESIDENT, or do not schedule it).
+6. A lazy getter cannot carry a line (refused: it has no run of its own). A setter's `fired_<k>` run takes its branches as for a write of its own property; a setter with `on-write`/`on-append`/a key is not special-cased (not tested).
+
+### For docs/time.md and docs/cliffvm.md
+
+- docs/time.md, section "Time", "The schedule line": replace "(spelling approved in shape, the grammar is not built)" with the grammar above (`offset <duration> after <anchor>`, `every <duration>` built; `offset ... before` refused for both kinds with their reasons; the cron string not built); "Lacks": drop "the schedule line on a definition".
+- docs/cliffvm.md: a section "The schedule line" with the table, the planner/fire flow, the restart and replay rules and the tests.
+- Tests: `cliffvm:tests/schedule_1143.rs` (in process, an injected clock), `cliffvm:tests/syntax_schedule_1143.rs`.
+
+Journal: NO format change. The fire is a `Write` line with writer `schedule` and property `fired_<k>`; an older reader replays it as the plain write it is.
+
+### `cron_next(schedule, after)`: the one cron (built-in function, `cliffvm:src/cron.rs`)
+
+`cron_next(schedule, after)` is the next epoch second STRICTLY after `after` (an epoch second, int or float) that matches `schedule`, in the seat's local zone; null with a reason when the schedule is refused or never matches (`why(...)` reads it). It takes exactly what `membrane/packs/cron.c1f` takes: five fields `minute hour day-of-month month day-of-week` (lists `1,2`, ranges `1-5`, steps `*/5` and `10-40/10`, `*`; numbers only; day-of-week 0-7, 0 and 7 Sunday; when BOTH day fields are restricted a day matches if EITHER does, a field that starts with `*` is not restricted), or `@every <n><unit>` (n a whole number above 0, unit s, m, h, d) which is `after + n * unit` with no minute rounding. The reasons for a refused schedule are the pack's `problem` texts word for word (an empty schedule, an unknown `@` form, `bad @every ...`, `a cron schedule has 5 fields ..., this one has N: ...`, `bad cron field <name>: <token> (...)`, `this schedule matches no day within about 4 years (...)`). Search: the day of the next minute, then the next 62 days, then days 63 to 1462 (a 29 February is found). Reserved name; typed Float; null in is null out.
+- **Zone and DST (proposal, not approved; operator 12-27: `cron_next` is THE cron, the pack will call it).** A day matches by its local calendar and a wall time is turned into an instant by the zone's rules AT THAT WALL TIME:
+  - an ordinary wall time is read with the offset in force then (unchanged);
+  - a wall time that does not exist (the hour the clock skips at spring-forward) fires at the FIRST INSTANT AFTER THE GAP, once: 02:30 on 2026-03-29 in Europe/Berlin is 03:00 local. A `*/30` that meets the gap fires once at 03:00, not at 02:00 and 02:30 as well (the same instant is not given twice: the answer is strictly after);
+  - a wall time that happens twice (fall-back) fires ONCE, at its FIRST occurrence: 02:30 on 2026-10-25 is the CEST one; the second 02:30 (CET) does not fire. The wall hour that follows the repeated one (03:00) is the one in force after it.
+  - The old rule, the pack's, which the builtin no longer keeps: the offset at the local NOON of the target day (for the day of the next minute, at that minute). On a change day a wall time after the change was right, one before it, or inside the gap, was an hour off (02:30 on 2026-03-29 gave 01:30 local; the repeated 02:30 was read once, at its second occurrence). The cron pack's tests did not pin it: `seat-tests/tests/cron_1143.rs` runs in `Etc/GMT-2` (UTC+2 all year) and lists daylight saving under "not covered". **When `cron.c1f` calls the builtin its behaviour on change days changes to the rule above**; nothing else in it does. The parity table (`cron_next_1143.rs`, taken from that file) avoids change days and is unchanged. `cron_dst_1143.rs` (Europe/Berlin) pins the new rule.
+- **The line.** `every <cron string>` is a cron string unless the text after `every` is ONE `<n><unit>` token (then it is the grid `every <n><unit>`). So `every 30s` is a grid, `every */30 * * * *` and `every 0 9 * * 1-5` and `every @every 90s` are cron strings; a cron string that is refused refuses the pack with the builtin's reason. The armed second is `cron_next(text, start of the first arming)`; after a fire it is `cron_next(text, the second that fired)`, and when that is already past (a late wake) `cron_next(text, now)`: late slots are skipped, none are queued. A restart arms the next matching second.
+- Tests: `cliffvm:tests/cron_next_1143.rs` (parity table: the schedules and answers of `seat-tests/tests/cron_1143.rs` `a_bad_schedule_is_refused...`, `a_good_schedule_has_no_problem`, `next_is_the_first_matching_minute...` on a clock of UTC+2 from Monday 2026-11-16 10:30:30, plus the cases of the pack's own comments and rules: dom OR dow, the 7 as Sunday, 29 February, `@every`), `cliffvm:tests/schedule_1143.rs` (the line).
+
+### cron.c1f, later (not done here: it can call the builtin only after the pin moves)
+
+The pack's `nx` getter becomes a call and these getters go: `names limits nums toks bad sets dom_star dow_star tod s0 l0 m0 off0 today days_near days_all hundred far` and, from `problem`, everything but the empty-text case and the pending reasons (the builtin's reason is the problem). `text w5 is_every rest every_n every_unit every_s` go too except `every_s` if `late` still needs the interval (it does: keep `is_every`, `every_s` for the `dropped` count). Sketch:
+
+```
+-Cron.names ... Cron.far   (the 17 getters above: about 70 lines)
+ Cron.problem getter:
+-  (the nine-way WHEN chain)
++  why(cron_next(this.text, 0))        -- null when fine: but the `matches no day` reason needs a real base, so:
++  None if this.pbase == None else why(cron_next(this.text, this.pbase))
+ Cron.nx getter:
+-  (the WHEN chain building {'at', 'base'} from today / days_near / days_all)
++  WHEN this.pbase == None: None
++  ELSE WHEN this.enabled == False or this.problem != None: {'at': None, 'base': this.pbase}
++  ELSE: {'at': cron_next(this.text, this.pbase), 'base': this.pbase}
+```
+(`@every` stays correct through the same call: `after + n * unit`.) The pack's tests (`cron_1143.rs`) are the proof and must pass unchanged on the released engine.
+
+## Doc changes for the membrane agent: driver receipts are in the journal (#1143, operator 12-27)
+
+cliffvm cannot edit membrane's docs; apply these with the cliffvm commits "doc changes: driver receipts...", "tests, red first: ...", "driver receipts are outside writes...".
+
+An effect's receipt is an OBSERVATION (what the world answered, and when): the engine cannot derive it again and a replay runs no effects, so it belongs in the journal, where the time index and a past view read it.
+Before: stamped `trigger:field:driver:<verb>` (a derived write: stored in the row, never journalled), so a replay lacked it (`seat-tests/tests/host_loop.rs` left `_result`/`_rc` out of its comparison).
+
+### What is a receipt (exactly)
+
+The engine writes two properties when a driver effect finishes (`cliffvm:src/fields.rs` `run`, the `core.effect_receipts()` loop, writer `driver:<verb>`): `<verb>_result` (the record `{id, status, rc, head, finished, ...}`) and `<verb>_rc` (its `rc`).
+The verbs are `cliffvm:src/drivers.rs` `VERBS`, eight of them (the others left the engine, DOC-CHANGES-1143.md section 1):
+
+| class | verb | receipt properties |
+|---|---|---|
+| `Store` | `run` | `run_result`, `run_rc` |
+| `Http` | `listen` | `listen_result`, `listen_rc` |
+| `Request` | `respond` `verify` `mint` `stream` `send` `end` | `<verb>_result`, `<verb>_rc` each |
+
+Not receipts, and unchanged: `stderr`, `status`, `stdout`, `<verb>_result` of Command/Channel/Cron/Fetch/SqlQuery are gone with their verbs; what a PEER makes of an effect (`os::Process:x.status`, `cron::Cron:x.fired`, ...) is the peer's own graph, a foreign replica (`ns::...`, stamp `link:val`): RAM only, never stored, never journalled, and it stays so;
+`direct:consumed` (the verb's slot emptied to `""` the moment it is written) is derived and re-derived by a replay; the refusal receipt below.
+
+**The refusal (`driver:refused`) is NOT journalled (proposal, not approved).** It is the engine's own answer to the verb write (a declared `VERB` signature that does not match; a write by a script or a peer): a replay of the verb write refuses it again, with the same text, so a journal line would be a second copy that a replay would then have to drop or double.
+The engine can re-derive it, so it stays a derived write (`trigger:field:driver:refused`); the receipt of an effect that RAN is the only thing it cannot re-derive. If the operator wants refusals in the time index as lines of their own, that needs the replay to know it is replaying (a state of the host), which this change does not add.
+
+### What changed
+
+- `cliffvm:src/host.rs` `stamp_driver_writer`: `drain_apply` stamps the receipt of a driver verb `host:driver:<verb>` (an OUTSIDE write, `is_outside`) instead of `trigger:field:driver:<verb>`. `journal_push` then keeps it: `Line::Write {ts, writer: "host:driver:<verb>", eid, prop, new}`, the `ts` of the round that drained it, the row's writer the same stamp.
+  The writer name `host:driver:<verb>` is mine (proposal, not approved); it follows `host:door`, `host:boot`, `host:virtual:<setter>`.
+- `Host::replay` hands a line with a `host:driver:` writer to the engine as `field:driver:<verb>`, the engine writer it had live.
+- Nothing else: the journal format is the same (a `Write` line; the writer is a string), the stored journal (`c_journal`), `journal_next`, the elision, the replay loop.
+
+### Questions asked of the design, and the answers (tests: `cliffvm:tests/receipts_journal_1143.rs`)
+
+- **Does replaying a receipt run a setter again?** It runs the setters that read it, ONCE, as the live run did (the engine gets the same write, with the same writer, in the same order). A replay used to have no receipt, so the setters that react to one did not run at all and what they wrote (a counter, the next effect, a state) was missing from a replayed graph; now they are re-derived like any reaction to an outside write.
+- **Does an effect run twice? Does a write double?** No. The effect: the replay host has `effects: false` (no store, no driver thread): a verb write is only consumed (`direct:consumed`), whoever wrote it (a person's journalled line, or a setter's derived write re-derived). What a setter writes in answer to a receipt is derived (`trigger:field:<setter>`), so it is not journalled: the journal holds each receipt once and the setter's effect (a next verb write) is not in it (test: the second statement is asked by a setter on the first receipt; the live journal and the replay's own journal are equal line for line). A replay into a host with effects ON would run the verb writes of the journal again; that was so before this change and is not a supported use (`Options.effects`: "off for a replay").
+- **A receipt written by a driver in the replay host?** There is none: effects off means no driver, so nothing writes a receipt except the journal's own lines (and the engine's derived refusal). The journalled value is applied as it was, `finished` (the system clock of the effect) included.
+- **Replay equals live including receipts?** Yes for values and writers of every entity and row (test: live seat with two `Store.run` statements, the second asked by a setter, and a refused write; `host_loop`: the door's `listen` and two `respond`s). The rows' `changed` clocks are the store's own bookkeeping read from the host's clock, not from the line: they are not part of the comparison (they never were reproducible: `a_pack_entity_written_outside...` fails on them in this tree, before this change).
+- **Virtual classes.** `Request` and `Http` are VIRTUAL in the seat (`door.c1f`): a line about a virtual entity is never journalled (`is_virtual_line`), so their receipts (`respond_result`, `listen_result`...) are NOT in the seat's journal, as nothing about them is. In the seat the journalled receipts are `Store.run` on stored entities (and any verb on a class that is stored). The journal-side change is the same for all; the seat's door is as it was.
+- **Old journals.** A journal written before has no receipt lines and replays as before (test: the journal of the live run with the receipt lines removed replays; `run_result` is only the refusal, `ran` is 0). No format break, nothing to migrate, nothing to ask. A new journal read by an OLD cliffvm: the line is a plain write with an unknown writer string, applied as an outside write of the effect's answer; it replays with the receipt (old cliffvm stamps it `host:driver:...` as given).
+
+### Size cost
+
+One `Store.run` that finished adds two lines: `run_result` about 200 bytes for `{id, status, rc, head, finished, changes}` and `run_rc` about 105 bytes (measured on the test's statements, `head` "0 row(s)"). So about 300 bytes a call. The `rows` of a RETURNING statement are in the receipt in full (as many bytes as the rows); `head` is cut at `HEAD_CHARS` (4000 characters) by the driver. Receipts of the door (`listen` about 250 bytes; `respond` about 190 + 110 per request) would cost that only for a stored `Http`/`Request`; in the seat they are virtual and cost nothing.
+The stored line (`c_journal`) is always whole. The RAM copy of the journal: `JOURNAL_RAM_MAX_BYTES` (`Host::set_journal_ram_max_bytes`) is UNSET by default (0), so receipts are kept in RAM like every outside write; when the owner sets it, a line longer than that is kept in RAM as `{"elided_bytes": n}` only (the stored line stays whole; a replay reads the store). That threshold is the owner's number and this change adds none.
+
+### docs/cliffvm.md (membrane): lines to change
+
+- l.269 (the Cron pack, "Restart"): replace "**Replay** runs no driver (no store, no timer): the journalled `arm_result` lines re-derive `fired`, `due`, `dropped` and what a setter on `fired` did, and nothing fires again." with: "**Replay** runs no driver and no peer, and fires nothing. There is no `arm_result` (the `Cron.arm` verb left the engine): the timer is the cron peer's, and what the peer says (`cron::Cron:<name>.fired`) is a foreign replica, RAM only, never journalled. So a replay does NOT re-derive `fired`, `dropped`, `late` or what a setter on `fired` did (their cause is not in the journal); the rows keep them across a restart. What a replay does re-derive is what follows from the journalled writes of the seat's own entities (`schedule`, `enabled`)."
+- l.350-351 (host loop): "The JOURNAL holds the outside writes only. Derived writes are never in it: replay re-derives them (`Host::replay`)." add: "A driver's RECEIPT (`<verb>_result`, `<verb>_rc` of `drivers::VERBS`, stamp `host:driver:<verb>`) counts as outside: an effect's answer the engine cannot derive again, kept with its time; the refusal (`driver:refused`) is derived and is not."
+- l.353-355 (the test): "A driver's receipt (`*_result`, `*_rc`) is an effect's answer and is not re-derived: a replay runs no effects, so the comparison leaves those props out." becomes "A driver's receipt is journalled: the comparison includes it (`*_result`, `*_rc`), and `cliffvm:tests/receipts_journal_1143.rs` shows the journal lines, the replay, a setter that reacts to a receipt (once), and a journal without receipts."
+- l.239 and the line that says the journal "holds ALL outside writes": add the receipts to the list of what an outside write is.
+- docs/graph-link.md l.99: "A read-once and a query answer are receipts of the effect (like `Fetch`/`SqlQuery`, journalled, `docs/cliffvm.md:280`): a replay applies them and never asks." is not true of today's engine (Fetch and SqlQuery left; a peer's answer is a replica). Say: "A `val` is an outside write by the link driver, RAM only: a replica is never stored or journalled. The journalled receipts are those of the seat's own driver verbs (`host:driver:<verb>`)."
+- docs/semtext-and-legs.md l.148: "the Fetch driver's receipt is a derived write (`driver:request`)": Fetch is gone; a driver receipt is now journalled (outside), and a MAPPED class is still journalled whole for the reason that holds there (a vector made by a rule from a peer's answer).
+
+### membrane's seat-tests/tests/host_loop.rs (membrane edits it when the pin moves)
+
+`state()` stops skipping receipts: delete the `skip`/`clean` lines and compare `h.snapshot()` and `h.rows()` as they are, minus the `changed` map of each row (see above). `a_live_run_is_journalled_outside_only_and_replays_to_the_same_state` asserts the door's `listen_result` (`host:driver:listen`) and the two `respond_result` lines are in the journal; the same asserts hold in membrane's copy only if its `Http`/`Request` are not virtual there (the test does not load `door.c1f`, so they are not). A copy of the file, without the boot-pack test that needs membrane's `packs/boot.c1f`, runs in cliffvm as `cliffvm:tests/host_loop.rs`.
+
+### Not done / open
+
+- The refusal is not journalled (above): the operator's call.
+- The writer name `host:driver:<verb>` is a proposal.
+- No test runs the effects-ON replay (not a supported use).
+- The time index and a past view read the lines; they are not built here.

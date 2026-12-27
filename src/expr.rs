@@ -176,6 +176,8 @@ pub enum V {
     List(Vec<V>),
     Dict(Vec<(String, V)>),
     Ent(String),
+    /// A REFERENCE to a property (entity, property): made by `ref(<path>)`, never read as a value. Not stored (to_json refuses it).
+    Ref(String, String),
 }
 
 impl V {
@@ -454,8 +456,8 @@ pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "bytes", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
-    "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
+    "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why", "time", "ref",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "cron_next", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -974,6 +976,8 @@ impl Cache {
 /// What an expression reads off an entity.
 pub trait World {
     fn attr(&self, eid: &str, attr: &str) -> V;
+    /// `time(<entity>.<prop>)`: when the property's value last changed (the property is passed, not its value). A world with no such time answers null.
+    fn changed_at(&self, _eid: &str, _prop: &str) -> V { V::None }
     /// The entities whose `prop` holds `eid` (a list containing it, or equal to it): `referencing(x, 'prop')`.
     fn refs(&self, _eid: &str, _prop: &str) -> Vec<String> { vec![] }
     /// A function the host runs (the seat's `recall(...)` and the other banner built-ins). None: not the host's.
@@ -1059,7 +1063,7 @@ pub fn truthy(v: &V) -> bool {
         V::Str(s) => !s.is_empty(),
         V::List(l) => !l.is_empty(),
         V::Dict(d) => !d.is_empty(),
-        V::Ent(_) => true,
+        V::Ent(_) | V::Ref(..) => true,
     }
 }
 
@@ -1111,6 +1115,7 @@ fn cmp_total(a: &V, b: &V) -> std::cmp::Ordering {
             V::List(_) => 4,
             V::Dict(_) => 5,
             V::Error(_) => 6,
+            V::Ref(..) => 7,
         }
     }
     fn cmp_int_float(i: i64, f: f64) -> Ordering {
@@ -1367,6 +1372,13 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let r = x.exp() as f32;
             if !r.is_finite() { return Err(format!("exp(x): the result is too large for a number, x is {}", py_str(&a[0]))); }
             Ok(V::Float(r as f64))
+        }
+        // cron_next(schedule, after) (#1143, operator 2026-12-27): the next epoch second strictly after `after` that matches the schedule (the cron pack's rules, `cron.rs`), or a null that says why
+        "cron_next" => {
+            argn(2)?;
+            let t = match &a[0] { V::Str(t) => t.clone(), e @ (V::None | V::Nil(_)) => return Ok(e.clone()), v => return Err(format!("cron_next(schedule, after): the schedule is a text, got a {}", kind_of(v))) };
+            let (after, int) = match &a[1] { V::Int(i) => (*i as f64, true), V::Float(x) => (*x, false), e @ (V::None | V::Nil(_)) => return Ok(e.clone()), v => return Err(format!("cron_next(schedule, after): after is an epoch second, got a {}", kind_of(v))) };
+            Ok(match crate::cron::next(&t, after) { Ok(x) if int || !t.trim().starts_with('@') => V::Int(x as i64), Ok(x) => V::Float(x), Err(why) => V::nil(why) })
         }
         "abs" => { argn(1)?; match &a[0] { V::Int(i) => Ok(V::Int(i.abs())), V::Float(x) => Ok(V::Float(x.abs())), V::Bool(b) => Ok(V::Int(*b as i64)), v => Err(format!("abs(x) takes a number, got a {}", kind_word(v))) } }
         "min" => { if a.is_empty() { return Err("min(xs) takes a list (or several values): min([a, b]) or min(a, b)".into()); } extreme(&a, std::cmp::Ordering::Less) }
@@ -1740,7 +1752,7 @@ pub(crate) fn kind_word(v: &V) -> &'static str { match v { V::Int(_) | V::Float(
 
 fn kind_of(v: &V) -> &'static str {
     match v { V::None | V::Nil(_) => "none", V::Error(_) => "error", V::Bool(_) => "bool", V::Int(_) => "int", V::Float(_) => "float", V::Str(_) => "text",
-              V::List(_) => "list", V::Dict(_) => "dict", V::Ent(_) => "entity" }
+              V::List(_) => "list", V::Dict(_) => "dict", V::Ent(_) => "entity", V::Ref(..) => "ref" }
 }
 
 /// Evaluate within the step budget (`Budget`): over it, the error is `budget exceeded (N steps)`. Time limits nothing.
@@ -2143,10 +2155,76 @@ fn ev_fold(init: &Node, step: &Node, var: &String, iter: &Node, keep: &Option<Bo
 }
 
 #[inline(never)]
+/// `ref(<property path>)`: a reference to the property, made without reading it. Only the entity before the last dot is evaluated.
+fn ev_ref(args: &[Node], env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
+    match args {
+        [Node::Attr(base, prop)] => match ev(base, env, w, m)? {
+            V::Ent(e) => Ok(V::Ref(e, prop.clone())),
+            V::Nil(r) => Ok(V::Nil(r)),
+            _ => Err(REF_USE.into()),
+        },
+        _ => Err(REF_USE.into()),
+    }
+}
+/// A reference as it is stored: the entity id, a dot, the property.
+pub fn ref_text(eid: &str, prop: &str) -> String { format!("{eid}.{prop}") }
+/// A stored reference text -> (entity id, property). The property is what follows the LAST dot and must be a name (letters, digits, `_`; not starting with a digit); the entity is what comes before it and must have the form of an id
+/// (`Class:rest`, a foreign `ns::Class:rest` too). A dot or a colon inside the id is fine; nothing is escaped. The reason when it does not split.
+pub fn parse_ref(t: &str) -> Result<(String, String), String> {
+    let Some((id, prop)) = t.rsplit_once('.') else { return Err(format!("`{t}` is not a reference: no dot (a reference is `Entity:id.prop`)")); };
+    if prop.is_empty() { return Err(format!("`{t}` is not a reference: empty property after the last dot")); }
+    if prop.chars().next().map_or(false, |c| c.is_ascii_digit()) { return Err(format!("`{t}` is not a reference: the property `{prop}` starts with a digit (an id with a dot is written with its property after the last dot: `Box:1.5.n`)")); }
+    if !prop.chars().all(|c| c.is_alphanumeric() || c == '_') { return Err(format!("`{t}` is not a reference: `{prop}` is not a property name (letters, digits and `_`; the property is what follows the last dot)")); }
+    if id.is_empty() { return Err(format!("`{t}` is not a reference: no entity before the property")); }
+    let tail = id.rsplit_once("::").map_or(id, |(_, r)| r);
+    match tail.split_once(':') { Some((c, rest)) if !c.is_empty() && !rest.is_empty() => Ok((id.to_string(), prop.to_string())), _ => Err(format!("`{t}` is not a reference: `{id}` is not an entity id (`Class:rest`)")) }
+}
+const REF_USE: &str = "ref needs a property path (`ref(this.prop)`, `ref(x.prop)`)";
+const TIME_USE: &str = "time takes nothing (now), a reference `ref(this.prop)` (when it last changed), a number (milliseconds from now) or a text: `now`, a duration `-5s` `+10m` `4h` `2d` (s, m, h, d) from now, or an ISO time `2026-12-27T14:30:00` / `2026-12-27 14:30` / `2026-12-27` in the local zone";
+
+/// `time(...)` by the TYPE of its argument: nothing is now (the evaluation's `clock`), a reference is when that property last changed, a number is milliseconds from now (the result is seconds), a text is the small grammar `TIME_USE` lists.
+fn ev_time(args: &[Node], env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
+    let now = |m: &mut Meter| -> Result<f64, Err> { match ev(&Node::Name("clock".into()), env, w, m)? { V::Int(n) => Ok(n as f64), V::Float(f) => Ok(f), _ => Err("time: the view has no clock".into()) } };
+    let a = match args { [] => return ev(&Node::Name("clock".into()), env, w, m), [x] => ev(x, env, w, m)?, _ => return Err(TIME_USE.into()) };
+    match a {
+        V::Ref(e, p) => Ok(w.changed_at(&e, &p)),
+        V::Int(n) => Ok(V::Float(now(m)? + n as f64 / 1000.0)),
+        V::Float(f) => Ok(V::Float(now(m)? + f / 1000.0)),
+        V::Str(t) => { let n = now(m)?; time_of_text(t.trim(), n).map(V::Float).ok_or_else(|| format!("time: `{t}` is not a time I read: {TIME_USE}")) }
+        e @ (V::Nil(_) | V::Error(_)) => Ok(e),
+        V::None => Ok(V::None),
+        _ => Err(TIME_USE.into()),
+    }
+}
+
+/// The text grammar of `time(<text>)`: `now`; `[+-]<number><s|m|h|d>` from `now`; an ISO local time `YYYY-MM-DD[T| HH:MM[:SS]]`.
+fn time_of_text(t: &str, now: f64) -> Option<f64> {
+    if t == "now" { return Some(now); }
+    let unit = |c: char| match c { 's' => Some(1.0), 'm' => Some(60.0), 'h' => Some(3600.0), 'd' => Some(86400.0), _ => None };
+    if let Some(u) = t.chars().last().and_then(unit) {
+        let num = &t[..t.len() - 1];
+        let body = num.strip_prefix('+').unwrap_or(num);
+        if body.chars().next().map_or(false, |c| c.is_ascii_digit() || c == '-') { if let Ok(x) = body.parse::<f64>() { return Some(now + x * u); } }
+    }
+    let b = t.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' { return None; }
+    let n = |r: std::ops::Range<usize>| t.get(r).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok());
+    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, s) = match b.len() {
+        10 => (0, 0, 0),
+        16 | 19 if b[10] == b'T' || b[10] == b' ' => (n(11..13)?, if b[13] == b':' { n(14..16)? } else { return None }, if b.len() == 19 { if b[16] == b':' { n(17..19)? } else { return None } } else { 0 }),
+        _ => return None,
+    };
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 { return None; }
+    Some(crate::clock::from_local(y, mo, d, h, mi, s))
+}
+
 fn ev_call(f: &String, args: &[Node], env: &Env, w: &dyn World, m: &mut Meter) -> Result<V, Err> {
             if f == "fold" {
                 return match args { [init, Node::Comp(step, var, iter, keep)] => ev_fold(init, step, var, iter, keep, env, w, m), _ => Err(FOLD_USE.into()) };
             }
+            if f == "time" { return ev_time(args, env, w, m); }
+            if f == "ref" { return ev_ref(args, env, w, m); }
             let a =args.iter().map(|x| ev(x, env, w, m)).collect::<Result<Vec<_>, _>>()?;
             // a call over an Error is that Error (`why` reads it)
             if f != "why" { if let Some(e) = first_error(&a.iter().collect::<Vec<_>>()) { return Ok(e); } }
@@ -2187,6 +2265,7 @@ pub fn to_json(v: &V) -> Result<serde_json::Value, Err> {
         V::List(l) => J::Array(l.iter().map(to_json).collect::<Result<_, _>>()?),
         V::Dict(d) => J::Object(d.iter().map(|(k, x)| Ok((k.clone(), to_json(x)?))).collect::<Result<_, Err>>()?),
         V::Ent(e) if reason_class(e).is_some() => J::String(reason_text(e).unwrap_or_default()),   // an engine reason has no row to point at: stored, it is its text
+        V::Ref(e, p) => J::String(ref_text(e, p)),   // stored as its text
         V::Ent(e) => J::Object(std::iter::once(("$ref".to_string(), J::String(e.clone()))).collect()),
     })
 }
