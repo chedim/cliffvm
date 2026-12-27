@@ -39,6 +39,8 @@ pub struct OnSet {
     pub on_load: bool,
     /// `Class.prop[name] on-write`: the name the handler calls the written key ("" for a setter of the whole property)
     pub key: String,
+    /// the contiguous `--` comment lines directly above the header, joined by newlines; "" when none (#1143)
+    pub doc: String,
 }
 
 /// The names a setter's expressions use for the entity written: `this`, and `x` for scripts written before the rename.
@@ -174,6 +176,8 @@ pub struct Getter {
     pub lazy: bool,
     /// `X.f lazy cached getter:`: the value is kept with the cells it read and dropped when one changes (`vm::LazyCache`)
     pub cached: bool,
+    /// the contiguous `--` comment lines directly above the definition (the first arm that has one), joined by newlines; "" when none (#1143)
+    pub doc: String,
 }
 
 /// The input key of a getter that reads `clock`.
@@ -1015,6 +1019,7 @@ impl Fields {
         for mut layers in stack {
             let (lowest_pack, mut g) = layers[0].clone();
             g.pack = lowest_pack;
+            g.doc = layers.iter().rev().map(|(_, l)| l.doc.clone()).find(|d| !d.is_empty()).unwrap_or_default();   // the top layer's comment, else the next one down
             if layers.len() > 1 {
                 layers.reverse();                                   // the top layer first
                 let mut list: Vec<(String, Option<String>, String)> = vec![];
@@ -1082,7 +1087,7 @@ impl Fields {
             let names = |v: Vec<String>| J::Array(v.into_iter().map(J::String).collect());
             let mut m = serde_json::Map::new();
             m.insert("cls".into(), json!(g.cls)); m.insert("prop".into(), json!(g.prop)); m.insert("pack".into(), json!(packs[0])); m.insert("layers".into(), names(packs));
-            m.insert("lazy".into(), json!(g.lazy)); m.insert("cached".into(), json!(g.cached)); m.insert("expr".into(), json!(g.expr));
+            m.insert("doc".into(), json!(g.doc)); m.insert("lazy".into(), json!(g.lazy)); m.insert("cached".into(), json!(g.cached)); m.insert("expr".into(), json!(g.expr));
             let classes: Option<Vec<String>> = crate::expr::parse_block(&g.expr).ok().map(|n| { let mut c = n.classes(); c.sort(); c });
             // the engine's read graph takes the last text argument of a call for a field name (`instances('Note')` reads `Note`): a name that is a class the expression names is a class, not a property
             m.insert("reads".into(), r.map_or(J::Null, |r| { let mut n: Vec<String> = r.into_iter().map(|x| x.name).filter(|x| !classes.as_ref().map_or(false, |c| c.contains(x))).collect(); n.sort(); n.dedup(); names(n) }));
@@ -1101,7 +1106,7 @@ impl Fields {
             let kind = if s.on_write { "on-write" } else if s.on_append { "on-append" } else if s.on_load { "on-load" } else { "on-setter" };
             let mut m = serde_json::Map::new();
             m.insert("cls".into(), json!(s.cls)); m.insert("prop".into(), json!(s.prop)); m.insert("name".into(), json!(s.name)); m.insert("pack".into(), json!(s.pack));
-            m.insert("kind".into(), json!(kind)); m.insert("key".into(), if s.key.is_empty() { J::Null } else { json!(s.key) });
+            m.insert("kind".into(), json!(kind)); m.insert("doc".into(), json!(s.doc)); m.insert("key".into(), if s.key.is_empty() { J::Null } else { json!(s.key) });
             m.insert("writes".into(), json!(writes)); m.insert("creates".into(), json!(creates));
             let id = if s.key.is_empty() { format!("Setter:{}:{}:{}", s.cls, s.prop, s.name) } else { format!("Setter:{}:{}:{}:{}", s.cls, s.prop, s.name, s.key) };
             now.entry(id).or_insert(m);

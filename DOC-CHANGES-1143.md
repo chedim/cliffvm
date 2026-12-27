@@ -207,3 +207,7 @@ docs/cliffvm.md, new section after "Storage modes" (and a line in the `instances
 Tests: `cliffvm:tests/member_entities_1143.rs`.
 
 Not built, an open decision: `doc` (the `--` comment lines directly above a definition). The loader drops comments (`syntax.rs` `strip_comment`, before any line is read) and `Getter` / `OnSet` keep none, so no `doc` prop exists; building it means the loader keeping the comment lines it already skips (a `doc: String` on `Getter` and `OnSet`, filled from the contiguous `--` lines above the header). Not documented as a prop until the operator decides.
+
+## `doc` on the exposed definitions (cliffvm `src/syntax.rs` `doc_above`, `Getter.doc`, `OnSet.doc`), #1143
+
+The paragraph above gains: `Getter` and `Setter` have `doc`: the contiguous whole-line `--` comment lines directly above the definition's header line, each without the `--` and one following space, joined by newlines; `""` when there are none. A blank line (or any other line) between the comment and the header detaches it. A getter written as several arms (`WHEN` lines, or layers) shows the comment of its first arm that has one, the top layer's first. A trailing comment on the header line is not a doc. The comment is read from the pack text where the definition is parsed (no second parser: the line number the parser already holds).

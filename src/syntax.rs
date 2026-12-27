@@ -530,7 +530,22 @@ fn logical_lines(src: &str) -> Vec<(usize, String)> {
 }
 fn parse_pack_as(src: &str, root: bool) -> Result<(Vec<OnSet>, Vec<Getter>), String> { parse_pack_in(src, root, true) }
 /// `strict` = a pack's text: a setter that writes nothing is its author's mistake. A BLOCK (`eval`'s text, `parse_block`) may write nothing: its value is its result.
+/// The comment of a definition (#1143): the contiguous whole-line `--` comments directly above the header line `at` (1-based), without the `--` and one space, joined by newlines.
+/// A blank line (or any other line) between the comment and the header detaches it; none = "".
+fn doc_above(raw: &[&str], at: usize) -> String {
+    let mut lines: Vec<&str> = vec![];
+    let mut i = at.saturating_sub(1);
+    while i > 0 {
+        let t = raw[i - 1].trim();
+        let Some(c) = t.strip_prefix("--") else { break };
+        lines.push(c.strip_prefix(' ').unwrap_or(c));
+        i -= 1;
+    }
+    lines.reverse();
+    lines.join("\n")
+}
 fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec<Getter>), String> {
+    let raw: Vec<&str> = src.lines().collect();
     let mut getters: Vec<Getter> = vec![];
     // each getter definition's arm: its WHEN condition (None: the default) and the line it starts on
     let mut arms: Vec<(Option<String>, usize)> = vec![];
@@ -582,7 +597,7 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
                 let (cls, prop) = path.trim().split_once('.').ok_or(format!("line {}: expected `<Class>.<field> getter:`", at))?;
                 reserved_class(cls, at, root)?;
                 if when == Some("") { return Err(format!("line {}: the getter arm `WHEN` has no condition (or no `:` after it)", at)); }
-                getters.push(Getter { cls: cls.into(), prop: prop.into(), expr: expr.trim().into(), arms: 1, lazy, cached, ..Default::default() });
+                getters.push(Getter { cls: cls.into(), prop: prop.into(), expr: expr.trim().into(), arms: 1, lazy, cached, doc: doc_above(&raw, at), ..Default::default() });
                 arms.push((when.map(|w| w.to_string()), at));
                 in_getter = true;
                 gstate = 0;
@@ -609,7 +624,7 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
             };
             let name = name.trim();
             if name.is_empty() || name.contains(char::is_whitespace) { return Err(format!("line {}: the setter needs a one-word name", at)); }
-            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, on_load, key: key.into(), ..Default::default() });
+            out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, on_load, key: key.into(), doc: doc_above(&raw, at), ..Default::default() });
             state = 0;
             continue;
         }
@@ -727,10 +742,12 @@ fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result
     let mut lazy_keys: std::collections::HashSet<(String, String)> = Default::default();   // `X.f lazy getter:` on any arm makes the getter lazy
     let mut cached_keys: std::collections::HashSet<(String, String)> = Default::default();   // and `lazy cached` on any arm makes it cached
     let mut by: std::collections::HashMap<(String, String), Vec<(Option<String>, usize, String)>> = Default::default();
+    let mut docs: std::collections::HashMap<(String, String), String> = Default::default();   // the comment of the first arm that has one
     for (g, (when, at)) in getters.into_iter().zip(arms) {
         let k = (g.cls.clone(), g.prop.clone());
         if g.lazy { lazy_keys.insert(k.clone()); }
         if g.cached { cached_keys.insert(k.clone()); }
+        if !g.doc.is_empty() { docs.entry(k.clone()).or_insert(g.doc.clone()); }
         if !by.contains_key(&k) { order.push(k.clone()); }
         let v = by.entry(k).or_default();
         if let Some((None, first, _)) = v.iter().find(|a| a.0.is_none()) {
@@ -747,7 +764,8 @@ fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result
         let parts: Vec<(Option<String>, String)> = v.iter().map(|(w, _, e)| (w.clone(), e.clone())).collect();
         let lazy = lazy_keys.contains(&k);
         let cached = cached_keys.contains(&k);
-        Getter { cls: k.0, prop: k.1, expr: fold_parts(&parts), arms: v.len(), parts, lazy, cached, ..Default::default() }
+        let doc = docs.remove(&k).unwrap_or_default();
+        Getter { cls: k.0, prop: k.1, expr: fold_parts(&parts), arms: v.len(), parts, lazy, cached, doc, ..Default::default() }
     }).collect())
 }
 

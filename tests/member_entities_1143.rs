@@ -101,3 +101,38 @@ fn a_getter_of_two_layers_shows_the_composed_definition() {
     assert_eq!(h.get("V:v", "reads"), json!(["a", "b", "top_a"]), "the composed expression is what the entity reads");
     assert_eq!(h.get("V:v", "pack"), json!("top"));
 }
+
+const DOCS: &str = "PACK docs 1
+-- How many things.
+-- Counts them twice.
+D.n getter: 1
+-- detached by a blank line
+
+D.m getter: 2
+D.k getter: 3
+-- Runs when go is written.
+D.go on-setter s:
+  ALWAYS:
+    this.done = 1
+";
+const DOCVIEW: &str = "PACK dview 1
+V.dn getter: ${'Getter:D:n'}.doc
+V.dm getter: ${'Getter:D:m'}.doc
+V.dk getter: ${'Getter:D:k'}.doc
+V.ds getter: ${'Setter:D:go:s'}.doc
+";
+
+#[test]
+fn a_definition_carries_the_comment_directly_above_it() {
+    let mut o = Options::new(Some(tmpfile())); o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("docs", DOCS).unwrap();
+    h.load_pack("dview", DOCVIEW).unwrap();
+    h.rebuild();
+    h.born("V:v", "V", props(json!({})), "person");
+    h.pump();
+    assert_eq!(h.get("V:v", "dn"), json!("How many things.\nCounts them twice."));
+    assert_eq!(h.get("V:v", "dm"), json!(""), "a comment a blank line away is not attached");
+    assert_eq!(h.get("V:v", "dk"), json!(""), "no comment: empty");
+    assert_eq!(h.get("V:v", "ds"), json!("Runs when go is written."));
+}
