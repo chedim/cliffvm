@@ -155,11 +155,38 @@ fn a_recurring_getter_runs_again_each_time() {
 }
 
 #[test]
-fn a_cron_string_is_refused_with_its_reason() {
+fn a_cron_string_is_refused_with_the_reason_of_the_one_cron() {
     let c = clock();
     let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
-    let e = h.load_pack("sc", &setter_pack("sg", "  every */5 * * * *")).unwrap_err();
-    assert!(e.contains("cron"), "{e}");
+    let e = h.load_pack("sc", &setter_pack("sg", "  every 61 * * * *")).unwrap_err();
+    assert!(e.contains("bad cron field minute: 61"), "{e}");
+    let e = h.load_pack("sc", &setter_pack("sg", "  every @daily")).unwrap_err();
+    assert!(e.contains("the only @-form"), "{e}");
+}
+
+#[test]
+fn a_cron_string_arms_for_the_next_matching_second_and_again_after_each_fire() {
+    let c = clock(); let h = seat(None, &c, &setter_pack("sq", "  every * * * * *"));
+    born(&h, &c, 100.0, "Note:a", json!({"n": 1}));
+    assert_eq!(h.next_wake(), Some(120.0));
+    tick_at(&h, &c, 119.0);
+    assert_eq!(h.get("Note:a", "runs"), J::Null);
+    tick_at(&h, &c, 120.0);
+    assert_eq!(h.get("Note:a", "runs"), json!(1));
+    assert_eq!(h.next_wake(), Some(180.0));
+    tick_at(&h, &c, 400.0);   // late: one run, the slots between are skipped, the next is the first minute after now
+    assert_eq!(h.get("Note:a", "runs"), json!(2));
+    assert_eq!(h.next_wake(), Some(420.0));
+}
+
+#[test]
+fn a_single_duration_after_every_is_a_grid_and_anything_else_is_a_cron_string() {
+    let c = clock(); let h = seat(None, &c, &setter_pack("sy", "  every 90s"));
+    born(&h, &c, 100.0, "Note:a", json!({"n": 1}));
+    assert_eq!(h.next_wake(), Some(190.0), "a grid from the first arming, not a minute boundary");
+    let c = clock(); let h = seat(None, &c, &setter_pack("sz", "  every @every 90s"));
+    born(&h, &c, 100.0, "Note:a", json!({"n": 1}));
+    assert_eq!(h.next_wake(), Some(190.0), "`@every` is a cron string too: after + 90s");
 }
 
 #[test]
