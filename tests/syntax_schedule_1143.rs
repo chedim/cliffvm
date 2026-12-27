@@ -11,7 +11,7 @@ fn a_setter_keeps_its_line_and_print_writes_it_back() {
 
 #[test]
 fn a_getter_keeps_its_line_whatever_its_form() {
-    let (_, gets) = parse_pack("Note.a getter: 1\n  offset 4s after this.t\nNote.b getter:\n  x = 2\n  x + 1\n  every 1d\nNote.c getter:\n  WHEN this.q: 1\n  ELSE: 2\n  offset 0s after 5\nNote.d getter: 7\n").unwrap();
+    let (_, gets) = parse_pack("Note.a getter: 1\n  offset 4s after this.t\nNote.b getter:\n  q = 2\n  q + 1\n  every 1d\nNote.c getter:\n  WHEN this.q: 1\n  ELSE: 2\n  offset 0s after 5\nNote.d getter: 7\n").unwrap();
     let by = |p: &str| gets.iter().find(|g| g.prop == p).unwrap();
     assert_eq!(by("a").sched, Some(Sched::After { secs: 4.0, anchor: "this.t".into() }));
     assert_eq!(by("a").expr, "1", "the line is not part of the expression");

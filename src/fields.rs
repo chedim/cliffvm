@@ -41,6 +41,8 @@ pub struct OnSet {
     pub key: String,
     /// the contiguous `--` comment lines directly above the header, joined by newlines; "" when none (#1143)
     pub doc: String,
+    /// the schedule line the definition ends with (`syntax::Sched`), if any: the engine runs the setter once at its armed second
+    pub sched: Option<crate::syntax::Sched>,
 }
 
 /// The names a setter's expressions use for the entity written: `this`, and `x` for scripts written before the rename.
@@ -178,6 +180,8 @@ pub struct Getter {
     pub cached: bool,
     /// the contiguous `--` comment lines directly above the definition (the first arm that has one), joined by newlines; "" when none (#1143)
     pub doc: String,
+    /// the schedule line the definition ends with (`syntax::Sched`), if any: the engine evaluates the getter again at its armed second
+    pub sched: Option<crate::syntax::Sched>,
 }
 
 /// The input key of a getter that reads `clock`.

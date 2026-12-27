@@ -175,6 +175,58 @@ fn map_block(expr: &str, at: usize) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
+/// The schedule line a getter or a setter may end with (#1143, operator 2026-12-27): armed for an anchor plus an offset (once), or recurring on a grid. No line, never runs on a clock.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sched {
+    /// `offset <duration> after <anchor>`: armed for the epoch second the anchor expression gives (per entity) plus `secs`
+    After { secs: f64, anchor: String },
+    /// `every <duration>`: a grid of `secs` from the start of its first arming
+    Every { secs: f64 },
+}
+
+impl Sched {
+    /// The line as written (`parse(print(s)) == s`).
+    pub fn line(&self) -> String {
+        let d = |s: f64| if s.fract() == 0.0 { format!("{}s", s as i64) } else { format!("{s}s") };
+        match self { Sched::After { secs, anchor } => format!("offset {} after {}", d(*secs), anchor), Sched::Every { secs } => format!("every {}", d(*secs)) }
+    }
+}
+
+/// `<n><unit>`: a whole number and s, m, h or d, in seconds.
+fn duration(t: &str) -> Result<f64, String> {
+    let t = t.trim();
+    let unit = t.chars().last().and_then(|c| match c { 's' => Some(1.0), 'm' => Some(60.0), 'h' => Some(3600.0), 'd' => Some(86400.0), _ => None });
+    let n = t.get(..t.len().saturating_sub(1)).filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())).and_then(|n| n.parse::<f64>().ok());
+    match (n, unit) { (Some(n), Some(u)) => Ok(n * u), _ => Err(format!("`{t}` is not a duration: a whole number and a unit s, m, h or d (`4s`, `10m`, `1h`, `2d`)")) }
+}
+
+/// Is this body line a schedule line (`offset <digit>...`, `every <digit>`/`every @`/a cron string), and what does it say? A name `offset` or `every` in an expression is never followed by a number.
+/// `setter`: the definition it ends (the reason `before` is refused differs).
+fn sched_line(b: &str, setter: bool, at: usize) -> Option<Result<Sched, String>> {
+    if let Some(rest) = b.strip_prefix("offset ").map(str::trim_start).filter(|r| r.starts_with(|c: char| c.is_ascii_digit())) {
+        return Some((|| {
+            let (d, rest) = rest.split_once(char::is_whitespace).ok_or(format!("line {at}: expected `offset <duration> after <anchor>`"))?;
+            let secs = duration(d).map_err(|e| format!("line {at}: {e}"))?;
+            let rest = rest.trim_start();
+            if rest.strip_prefix("before").map_or(false, |a| a.is_empty() || a.starts_with(char::is_whitespace)) {
+                return Err(format!("line {at}: {}", if setter { "a setter cannot act in the past" } else { "reading the past is not built yet" }));
+            }
+            let anchor = rest.strip_prefix("after").filter(|a| a.starts_with(char::is_whitespace)).map(str::trim).filter(|a| !a.is_empty())
+                .ok_or(format!("line {at}: expected `offset <duration> after <anchor>`, the anchor is a time expression"))?;
+            crate::expr::parse(anchor).map_err(|e| format!("line {at}: the anchor `{anchor}` is not an expression: {e}"))?;
+            Ok(Sched::After { secs, anchor: anchor.to_string() })
+        })());
+    }
+    let rest = b.strip_prefix("every ")?.trim();
+    let cron = rest.starts_with('@') || (rest.starts_with('*') && rest.split_whitespace().count() >= 5);
+    if !cron && !rest.starts_with(|c: char| c.is_ascii_digit()) { return None; }
+    Some(if cron || rest.split_whitespace().count() > 1 {
+        Err(format!("line {at}: `every {rest}`: a cron string is not built here: its rules are the cron pack's (`Cron:<name>` with a `schedule`); write `every <n><unit>` (s, m, h, d)"))
+    } else {
+        duration(rest).map_err(|e| format!("line {at}: {e}")).and_then(|secs| if secs > 0.0 { Ok(Sched::Every { secs }) } else { Err(format!("line {at}: `every` needs a duration above 0")) })
+    })
+}
+
 /// Add a body line to a getter arm: a local before the value, or the value (continued on later lines).
 fn add_line(g: &mut Getter, t: &str, at: usize) -> Result<(), String> {
     let value_begun = !g.expr.is_empty() && !g.expr.ends_with('\n');
@@ -566,6 +618,7 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
     }
     // a getter in block form (`X.f getter:` then WHEN / ELSE WHEN / ELSE lines): 0 none yet, 1 after WHEN, 2 after ELSE
     let mut gstate = 0u8;
+    let mut sched_closed = false;   // the schedule line of the definition being read was seen: it ends the definition
     let mut arm_indent = 0usize;       // the indent of the block-form arm line being read: deeper lines are its block
     fn close(out: &mut Vec<OnSet>, branches: &mut Vec<(String, Vec<W>)>) -> Result<(), String> {
         let Some(last) = out.last_mut() else { return Ok(()) };
@@ -602,6 +655,7 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
                 arms.push((when.map(|w| w.to_string()), at));
                 in_getter = true;
                 gstate = 0;
+                sched_closed = false;
                 continue;
             }
             end_fors(&mut fors, &mut branches, None);
@@ -627,11 +681,19 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
             if name.is_empty() || name.contains(char::is_whitespace) { return Err(format!("line {}: the setter needs a one-word name", at)); }
             out.push(OnSet { name: name.into(), cls: cls.into(), prop: prop.into(), on_write, on_append, on_load, key: key.into(), doc: doc_above(&raw, at), ..Default::default() });
             state = 0;
+            sched_closed = false;
             continue;
         }
         if in_getter {
             // the block form, as a setter's: WHEN c: e / ELSE WHEN c: e / ELSE: e under `X.f getter:` (e may be the lines below)
             let b = line.trim();
+            if let Some(sl) = sched_line(b, false, at) {
+                if sched_closed { return Err(format!("line {}: a definition has one schedule line", at)); }
+                getters.last_mut().unwrap().sched = Some(sl?);
+                sched_closed = true;
+                continue;
+            }
+            if sched_closed { return Err(format!("line {}: the schedule line ends the definition: nothing follows it", at)); }
             let indent = line.len() - line.trim_start().len();
             let kw = if b.starts_with("ELSE WHEN ") { Some("ELSE WHEN") } else if b.starts_with("WHEN ") { Some("WHEN") }
                 else if b.starts_with("ELSE:") { Some("ELSE") } else { None };
@@ -664,6 +726,13 @@ fn parse_pack_in(src: &str, root: bool, strict: bool) -> Result<(Vec<OnSet>, Vec
         }
         if out.is_empty() { return Err(format!("line {}: indented line before any setter header", at)); }
         let body = line.trim();
+        if let Some(sl) = sched_line(body, true, at) {
+            if sched_closed { return Err(format!("line {}: a definition has one schedule line", at)); }
+            out.last_mut().unwrap().sched = Some(sl?);
+            sched_closed = true;
+            continue;
+        }
+        if sched_closed { return Err(format!("line {}: the schedule line ends the definition: nothing follows it", at)); }
         let indent = line.len() - line.trim_start().len();
         end_fors(&mut fors, &mut branches, Some(indent));
         if let Some(rest) = body.strip_prefix("FOR ") {           // a FOR block: its writes run once per item
@@ -742,6 +811,7 @@ fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result
     let mut order: Vec<(String, String)> = vec![];
     let mut lazy_keys: std::collections::HashSet<(String, String)> = Default::default();   // `X.f lazy getter:` on any arm makes the getter lazy
     let mut cached_keys: std::collections::HashSet<(String, String)> = Default::default();   // and `lazy cached` on any arm makes it cached
+    let mut scheds: std::collections::HashMap<(String, String), Sched> = Default::default();   // the schedule line, one per getter however many arms it has
     let mut by: std::collections::HashMap<(String, String), Vec<(Option<String>, usize, String)>> = Default::default();
     let mut docs: std::collections::HashMap<(String, String), String> = Default::default();   // the comment of the first arm that has one
     for (g, (when, at)) in getters.into_iter().zip(arms) {
@@ -749,6 +819,7 @@ fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result
         if g.lazy { lazy_keys.insert(k.clone()); }
         if g.cached { cached_keys.insert(k.clone()); }
         if !g.doc.is_empty() { docs.entry(k.clone()).or_insert(g.doc.clone()); }
+        if let Some(sc) = &g.sched { if scheds.insert(k.clone(), sc.clone()).is_some() { return Err(format!("line {}: getter {}.{} has more than one schedule line: a definition has one schedule line", at, g.cls, g.prop)); } }
         if !by.contains_key(&k) { order.push(k.clone()); }
         let v = by.entry(k).or_default();
         if let Some((None, first, _)) = v.iter().find(|a| a.0.is_none()) {
@@ -766,7 +837,8 @@ fn fold_arms(getters: Vec<Getter>, arms: Vec<(Option<String>, usize)>) -> Result
         let lazy = lazy_keys.contains(&k);
         let cached = cached_keys.contains(&k);
         let doc = docs.remove(&k).unwrap_or_default();
-        Getter { cls: k.0, prop: k.1, expr: fold_parts(&parts), arms: v.len(), parts, lazy, cached, doc, ..Default::default() }
+        let sched = scheds.remove(&k);
+        Getter { cls: k.0, prop: k.1, expr: fold_parts(&parts), arms: v.len(), parts, lazy, cached, doc, sched, ..Default::default() }
     }).collect())
 }
 
@@ -809,6 +881,7 @@ pub fn print(sets: &[OnSet]) -> String {
             if c == "True" { out.push_str("  ELSE:\n"); } else { out.push_str(&format!("  ELSE WHEN {}:\n", c)); }
             print_writes(&mut out, ws, "    ");
         }
+        if let Some(sc) = &s.sched { out.push_str(&format!("  {}\n", sc.line())); }
     }
     out
 }
