@@ -24,7 +24,7 @@ fn feed(h: &Host, eid: &str, v: J, rev: f64) { h.feed_val(eid, LinkVal::Props(pr
 #[test]
 fn what_the_seat_reads_of_another_namespace_is_named_and_the_owners_answer_is_the_value() {
     let h = seat();
-    assert_eq!(keys(&h), vec![("p7a1b2c3d::Shell:main".to_string(), "n".to_string()), ("p7a1b2c3d::Shell:main".to_string(), "view".to_string())], "what the seat reads of the owner");
+    assert_eq!(keys(&h), vec![("p7a1b2c3d::Shell:main".to_string(), "n".to_string()), ("p7a1b2c3d::Shell:main".to_string(), "parents".to_string()), ("p7a1b2c3d::Shell:main".to_string(), "view".to_string())], "what the seat reads of the owner, and its class list");
     assert!(h.get("Box:a", "why").is_null(), "until the owner answers it is pending: {}", h.get("Box:a", "why"));
     feed(&h, "p7a1b2c3d::Shell:main", json!({"view": "settings", "n": 3}), 1.0);
     assert_eq!(h.get("Box:a", "view"), json!("settings"), "the owner's value is what the seat reads");

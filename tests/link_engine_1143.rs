@@ -60,7 +60,7 @@ fn a_foreign_read_is_pending_and_makes_one_subscription() {
     assert_eq!(v.prop("Light:a", "title"), J::Null);
     assert_eq!(v.why("Light:a", "title"), "pending: membrane::Setting:t.val");
     let (subs, unsubs, _) = v.f.link_drain();
-    assert_eq!(subs, vec![json!({"eid": SET, "props": ["val"]})]);
+    assert_eq!(subs, vec![json!({"eid": SET, "props": ["parents", "val"]})]);
     assert!(unsubs.is_empty());
     assert!(v.f.link_drain().0.is_empty(), "the notice is a delta: said once");
 }
@@ -71,8 +71,8 @@ fn two_readers_make_one_subscription() {
     v.born("Light:a", json!({"x": 1}), 1.0);
     v.born("Light:b", json!({"x": 1}), 1.0);
     let (subs, _, _) = v.f.link_drain();
-    assert_eq!(subs, vec![json!({"eid": SET, "props": ["val"]})], "four getters, one key");
-    assert_eq!(v.f.link_keys().len(), 1);
+    assert_eq!(subs, vec![json!({"eid": SET, "props": ["parents", "val"]})], "four getters, one key and the class list");
+    assert_eq!(v.f.link_keys().len(), 2);
 }
 
 const PACK_TOGGLE: &str = "PACK t 1\nLight.title getter: membrane::Setting:t.val if this.on else 'off'\n";
@@ -89,7 +89,7 @@ fn dropping_the_last_reader_unsubscribes_once_after_the_grace() {
     v.settle(2.6);
     let (s, u, due) = v.f.link_drain();
     assert!(s.is_empty());
-    assert_eq!(u, vec![json!({"eid": SET, "props": ["val"]})]);
+    assert_eq!(u, vec![json!({"eid": SET, "props": ["parents", "val"]})]);
     assert_eq!(due, None);
     v.settle(9.0);
     assert!(v.f.link_drain().1.is_empty(), "once");
@@ -176,7 +176,7 @@ fn a_reset_announces_every_subscription_again() {
     v.born("Light:a", json!({"x": 1}), 1.0);
     assert_eq!(v.f.link_drain().0.len(), 1);
     v.f.link_reset();
-    assert_eq!(v.f.link_drain().0, vec![json!({"eid": SET, "props": ["val"]})]);
+    assert_eq!(v.f.link_drain().0, vec![json!({"eid": SET, "props": ["parents", "val"]})]);
 }
 
 /// A frame pipe between two engines: the subscriber's notices go to the owner, the owner answers with the values of what is subscribed. Counts the frames.
@@ -254,7 +254,7 @@ fn the_host_has_the_same_notices() {
     h.write("Pack:t", "text", json!(pack), "test");
     h.born("Light:a", "Light", Map::new(), "test");
     let (subs, unsubs, _) = h.link_notices();
-    assert_eq!(subs, vec![json!({"eid": "p1::Setting:t", "props": ["val"]})]);
+    assert_eq!(subs, vec![json!({"eid": "p1::Setting:t", "props": ["parents", "val"]})]);
     assert!(unsubs.is_empty());
     h.feed_val("p1::Setting:t", LinkVal::Props(json!({"val": "page says"}).as_object().unwrap().clone()), 1.0);
     assert_eq!(h.get("Light:a", "title"), json!("page says"));

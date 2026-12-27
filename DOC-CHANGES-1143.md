@@ -185,3 +185,10 @@ What the door does when the engine thread is saturated (measured by reading the 
 - `GET /global/busy` is answered BY THE DOOR'S CONNECTION THREAD (after the same token check as any request, never the engine): `{running, round_s, key, budget_s, last}` where `running` is whether a round is open now, `round_s` its age,
   `key` the innermost open evaluation, `last` the longest round that passed the budget since the start (`{key, round_s}`) or null. With no budget set the route is not the door's: the request goes to the engine like any other.
 - Tests: `cliffvm:tests/round_busy_1143.rs`.
+
+## A replica carries its owner's class list (cliffvm `src/fields.rs` `link_round`, `step`), #1143
+
+The class set of an entity is the same on every peer. An entity another namespace owns (a replica) holds its owner's class list, the property `parents` (nearest class first, `Entity` implicitly last; an entity whose owner stored none is the list [its eid class]), like any value the owner publishes. Only the LIST is shared: no getter or setter of those classes runs on a replica.
+
+- docs/cliffvm.md, "An entity of several classes: the class list": add that a replica has the owner's list: the subscription of every foreign entity a getter holds also names its `parents` (so `link_keys` and a peer's `asked` carry it; a reader of one value, or `instances('<Class>')`, need not read `parents` itself), and a change of the list wakes what reads it (`x is Class`, `meta`) and what lists a class the replica gained or lost (`instances`). Test: `cliffvm:tests/replica_classes_1143.rs`.
+- docs/graph-link.md, "A replica is inert" (section 2, 15b): the replica's class list is the one thing of its classes it holds; the owner publishes it as the property `parents`.
