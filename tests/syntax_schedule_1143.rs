@@ -40,3 +40,16 @@ fn a_cron_string_is_a_line_and_one_duration_token_is_a_grid() {
     assert_eq!(sets[2].sched, Some(Sched::Cron { text: "@every 90s".into() }));
     assert_eq!(parse(&print(&sets)).unwrap(), sets);
 }
+
+#[test]
+fn a_documented_scheduled_setter_prints_back_with_its_comment_and_its_line() {
+    // 0.8.4's printer writes a setter's doc as comment lines; the schedule line stays the last line of the definition (#1143)
+    let src = "-- tidy the notes\n-- once a day\nNote.go on-setter s1:\n  ALWAYS:\n    this.a = 1\n  every 1d\n";
+    let (sets, _) = parse_pack(src).unwrap();
+    assert_eq!(sets[0].doc, "tidy the notes\nonce a day");
+    assert_eq!(sets[0].sched, Some(Sched::Every { secs: 86400.0 }));
+    let text = print(&sets);
+    assert!(text.starts_with("-- tidy the notes\n-- once a day\nNote.go on-setter s1:"), "{}", text);
+    assert!(text.trim_end().ends_with("every 86400s"), "{}", text);
+    assert_eq!(parse(&text).unwrap(), sets, "print then parse is the same setters, doc and line included");
+}
