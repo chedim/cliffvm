@@ -41,6 +41,16 @@ pub fn from_local(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> f64 {
     (wall - zone(first as f64).0) as f64
 }
 
+/// The local calendar at `ts` as numbers: the day number (days since 1970-01-01 of the local date), month, day, hour, minute, and the zone's offset from UTC in seconds.
+pub struct Broken { pub days: i64, pub month: i64, pub day: i64, pub hour: i64, pub minute: i64, pub offset: i64 }
+pub fn broken(ts: f64) -> Broken {
+    let (offset, _) = zone(ts);
+    let secs = ts.floor() as i64 + offset;
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let (_, m, d) = civil(days);
+    Broken { days, month: m as i64, day: d as i64, hour: rem / 3600, minute: (rem % 3600) / 60, offset }
+}
+
 pub fn local(ts: f64) -> V {
     let (off, name) = zone(ts);
     let secs = ts.floor() as i64 + off;

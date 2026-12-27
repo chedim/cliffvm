@@ -15,6 +15,7 @@ pub mod packs;
 pub mod expr;
 pub mod infer;
 pub mod clock;
+pub mod cron;
 pub mod walk;
 pub mod fields;
 pub mod link;

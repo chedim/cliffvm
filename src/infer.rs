@@ -452,6 +452,7 @@ fn call_ty_in(f: &str, args: &[Node], tys: &[Ty], env: &Env) -> Ty {
         "fold" => { ar(2, 2); Ty::any() }
         "log" => { if ar(1, 1) { chk(0, Acc::Num); } Ty::float().null_if(any_null) }
         "exp" => { if ar(1, 1) { chk(0, Acc::Num); } Ty::float().null_if(any_null) }
+        "cron_next" => { if ar(2, 2) { chk(1, Acc::Num); } Ty::float().null_if(true) }
         "abs" => {
             if !ar(1, 1) { return Ty::any(); }
             chk(0, Acc::Num);

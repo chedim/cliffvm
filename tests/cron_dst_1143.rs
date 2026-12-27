@@ -17,14 +17,14 @@ fn next(s: &str, after: f64) -> Option<f64> {
 }
 // 2026-03-28 12:00 UTC = 13:00 CET; 2026-10-24 12:00 UTC = 14:00 CEST
 const MAR28_NOON_UTC: f64 = 1774699200.0;
-const OCT24_NOON_UTC: f64 = 1790251200.0;
+const OCT24_NOON_UTC: f64 = 1792843200.0;
 
 #[test]
 fn an_ordinary_time_on_a_change_day_is_read_with_that_days_offset() {
     // after 2026-03-28 13:00 CET: 09:00 on the 29th (CEST, UTC+2) is 07:00 UTC
     assert_eq!(next("0 9 * * *", MAR28_NOON_UTC), Some(1774767600.0));   // 2026-03-29 07:00 UTC
     // after 2026-10-24 14:00 CEST: 09:00 on the 25th (CET, UTC+1) is 08:00 UTC
-    assert_eq!(next("0 9 * * *", OCT24_NOON_UTC), Some(1790323200.0));   // 2026-10-25 08:00 UTC
+    assert_eq!(next("0 9 * * *", OCT24_NOON_UTC), Some(1792915200.0));   // 2026-10-25 08:00 UTC
 }
 
 #[test]
@@ -32,5 +32,5 @@ fn a_time_the_clock_skips_takes_the_offset_of_noon_and_a_time_that_repeats_is_re
     // 02:30 on 2026-03-29 does not exist. The noon offset (CEST, +2) puts it at 00:30 UTC, which the clock calls 01:30 CET: the instant before the gap, not after it.
     assert_eq!(next("30 2 * * *", MAR28_NOON_UTC), Some(1774744200.0));   // 2026-03-29 00:30 UTC
     // 02:30 on 2026-10-25 happens twice (00:30 UTC and 01:30 UTC). The noon offset (CET, +1) reads it once, the second time: 01:30 UTC.
-    assert_eq!(next("30 2 * * *", OCT24_NOON_UTC), Some(1790299800.0));   // 2026-10-25 01:30 UTC
+    assert_eq!(next("30 2 * * *", OCT24_NOON_UTC), Some(1792891800.0));   // 2026-10-25 01:30 UTC
 }

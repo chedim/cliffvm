@@ -457,7 +457,7 @@ pub const RESERVED: &[&str] = &[
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "bytes", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
     "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why", "time", "ref",
-    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
+    "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "cron_next", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
 ];
@@ -1372,6 +1372,13 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
             let r = x.exp() as f32;
             if !r.is_finite() { return Err(format!("exp(x): the result is too large for a number, x is {}", py_str(&a[0]))); }
             Ok(V::Float(r as f64))
+        }
+        // cron_next(schedule, after) (#1143, operator 2026-12-27): the next epoch second strictly after `after` that matches the schedule (the cron pack's rules, `cron.rs`), or a null that says why
+        "cron_next" => {
+            argn(2)?;
+            let t = match &a[0] { V::Str(t) => t.clone(), e @ (V::None | V::Nil(_)) => return Ok(e.clone()), v => return Err(format!("cron_next(schedule, after): the schedule is a text, got a {}", kind_of(v))) };
+            let (after, int) = match &a[1] { V::Int(i) => (*i as f64, true), V::Float(x) => (*x, false), e @ (V::None | V::Nil(_)) => return Ok(e.clone()), v => return Err(format!("cron_next(schedule, after): after is an epoch second, got a {}", kind_of(v))) };
+            Ok(match crate::cron::next(&t, after) { Ok(x) if int || !t.trim().starts_with('@') => V::Int(x as i64), Ok(x) => V::Float(x), Err(why) => V::nil(why) })
         }
         "abs" => { argn(1)?; match &a[0] { V::Int(i) => Ok(V::Int(i.abs())), V::Float(x) => Ok(V::Float(x.abs())), V::Bool(b) => Ok(V::Int(*b as i64)), v => Err(format!("abs(x) takes a number, got a {}", kind_word(v))) } }
         "min" => { if a.is_empty() { return Err("min(xs) takes a list (or several values): min([a, b]) or min(a, b)".into()); } extreme(&a, std::cmp::Ordering::Less) }
