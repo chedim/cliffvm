@@ -571,9 +571,6 @@ impl<'a> P<'a> {
     }
 }
 
-impl K { pub fn is_bad(&self) -> bool { matches!(self, K::Bad) } }
-
-impl<'a> P<'a> { #[allow(dead_code)] fn text(&self, e: &E) -> &str { self.src_of(e.s, e.e) } }
 
 /// an expression written inside a text (a schedule's anchor)
 pub fn parse_expr_text(text: &str) -> (Option<E>, Vec<Diag>) {
