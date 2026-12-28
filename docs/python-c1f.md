@@ -15,7 +15,7 @@ c1f stays the engine's language and the packs stay c1f. The transpiler sits in f
 
 Builtins for packs: `py_to_c1f(text)` (the c1f text, or an `Error` VALUE whose reason is the rendered refusals, one per line: read it in a comprehension, `[... for r in [py_to_c1f(t)]]`, and it is a value, not a failure) and `c1f_to_py(text)`. A third, `py_error(python, message, header)`, is `engine_error` for a pack that writes the c1f it made behind `header` lines of its own (`PACK`, `IMPORT`): the engine's refusal `message` with each `line N` the line of the Python.
 
-`Options { pack, version, imports }`: when `pack` is set the transpiler writes the `PACK <name> <version>` and `IMPORT <pack> <major>` lines; the model's text never carries them. A Python text that carries the module-level directives below keeps its own.
+`Options { pack, version, imports, functions, known }` (`known`: the names of the bases' properties, `None` = not checked): when `pack` is set the transpiler writes the `PACK <name> <version>` and `IMPORT <pack> <major>` lines; the model's text never carries them. A Python text that carries the module-level directives below keeps its own.
 
 ## Parser
 
@@ -78,7 +78,8 @@ Every refusal is `line L, col C: `<what was written>`: <why>. <the rewrite that 
 4. a method that is not mapped (`x.title()`), `.append(...)` and the other mutations, `.format(...)`, `%`, `//`, `**`, a general slice;
 5. a field with a default, a class base other than `Phase`, `BaseModel` or `Entity`, a getter with a parameter, a setter whose second parameter is not the one written value, a `return` in a setter, a write in a getter, a nested `if` in a getter arm, an `if` inside a `for`, statements after an `if`/`else` in a setter, a `def` without a decorator, an unknown decorator, `@field_validator` (it checks before the write and returns the value; a setter reacts after the write: `@on_set`);
 6. a dict key that is not a text literal, a tuple assignment, a chained assignment, a comprehension with two `for`, a generator expression, a set, a dict comprehension, a walrus, a starred argument, a keyword argument on an engine function (arguments are positional);
-7. an engine refusal of the c1f the transpiler made: its message, with `line N` of the Python (`engine_error`).
+7. a name nothing defines: `self.<x>` where `<x>` is no property, getter or setter of the class the model wrote, none of the names the host lists as the class's bases' (`Options.known`, the third argument of `py_to_c1f(text, known)`: the host builds it from the engine's own definitions of `Phase` and `Entity`), and none of the engine's VM-provided names (`vm::vm_provided`); the nearest known names are offered (`no property chat_ref: nothing in this class or its bases defines it. Did you mean chat?`). Also a property whose getter returns one text of the form `Class:key` or `ns::Class:key` and is used as an entity (`self.chat.unanswered`, `self.chat.report = v`): `self.chat is a text, not an entity. entity(self.chat).unanswered reads the entity.` Without `known` (the one-argument builtin) the first check is not made; the second needs only the model's own text;
+8. an engine refusal of the c1f the transpiler made: its message, with `line N` of the Python (`engine_error`).
 
 The exact texts are in `src/pyc1f/words.rs` and are listed in the report of #1143 for the operator.
 
