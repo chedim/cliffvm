@@ -75,6 +75,9 @@ pub fn format_() -> String { "no format(). Join texts with +, and str(x) for a v
 pub fn mutation() -> String { "a value is never changed in place. self.items += [x] appends to a property; concat(xs, [x]) makes a new list.".into() }
 pub fn method(m: &str) -> String { format!("no method {m}(). The engine calls functions: f(x), not x.f().") }
 pub fn directive(n: &str) -> String { format!("{n}(...) takes text arguments.") }
+pub fn property_in_id(id: &str, prop: &str) -> String { format!("the property is not part of the id. entity('{id}').{prop} reads it, entity('{id}').{prop} = <value> writes it.") }
+pub fn entity_assign(id: Option<&str>, prop: Option<&str>) -> String { format!("entity() takes one id; a property is written by assignment: entity('{}').{} = <value>.", id.unwrap_or("Class:key"), match prop { Some(p) => p.to_string(), None => "<prop>".to_string() }) }
+pub fn decorator_id(d: &str) -> String { format!("@{d} names a property of this class, as in @{d}('situations'); an id is read in the body with entity('<id>').") }
 pub fn arity(f: &str, n: &str) -> String { format!("{f}() takes {n}.") }
 pub fn aug(o: &str) -> String { format!("{o}= is not an assignment here. Only += appends to a property.") }
 pub fn target() -> String { "a write names its target: self.x = v, entity('Class:key').x = v.".into() }

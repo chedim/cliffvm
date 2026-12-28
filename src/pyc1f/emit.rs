@@ -45,6 +45,13 @@ pub fn is_entity_literal(s: &str) -> bool {
     true
 }
 
+/// an id with a property written after it: `membrane::Chat:main.unanswered` is the id `membrane::Chat:main` and the property `unanswered` (c1f reads the same text so: an id is followed by `.<name>`); a tail that is not a name (`Box:1.5`) is no property
+pub fn id_with_property(s: &str) -> Option<(&str, &str)> {
+    let (id, prop) = s.rsplit_once('.')?;
+    let ok = prop.chars().next().map_or(false, |c| c.is_alphabetic() || c == '_') && prop.chars().all(name_char);
+    (ok && is_entity_literal(id)).then_some((id, prop))
+}
+
 pub fn c1f_str(s: &str) -> String {
     let mut o = String::from("'");
     for c in s.chars() { match c { '\\' => o.push_str("\\\\"), '\'' => o.push_str("\\'"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), '\0' => o.push_str("\\0"), c => o.push(c) } }
@@ -219,8 +226,15 @@ impl<'a> Em<'a> {
 
     /// the entity an id names: `Goal:board` when the id is a literal, `${expr}` otherwise
     fn entity_ref(&mut self, e: &E, args: &[E], kw: &[(String, E)], cx: &mut Cx) -> X {
+        if args.len() == 2 && kw.is_empty() {
+            let prop = match &args[0].k { K::Str(s) => id_with_property(s).map(|(_, p)| p.to_string()), _ => None };
+            let at = match &args[0].k { K::Str(s) => id_with_property(s).map(|(i, _)| i.to_string()).or_else(|| is_entity_literal(s).then(|| s.clone())), _ => None };
+            self.refuse(e.s, e.e, words::entity_assign(at.as_deref(), prop.as_deref()));
+            return None;
+        }
         if args.len() != 1 || !kw.is_empty() { self.refuse(e.s, e.e, words::arity("entity", "one id: entity('Class:key')")); return None; }
         let a = &args[0];
+        if let K::Str(s) = &a.k { if let Some((id, prop)) = id_with_property(s) { self.refuse(e.s, e.e, words::property_in_id(id, prop)); return None; } }
         match &a.k {
             K::Str(s) if is_entity_literal(s) => Some((s.clone(), 8)),
             K::FStr(parts) => {
@@ -491,7 +505,8 @@ impl<'a> Em<'a> {
                 "cached" => cached = true,
                 "on_set" | "on_write" | "on_append" | "on_load" => {
                     let key = kw.iter().find(|(k, _)| k == "key").and_then(|(_, v)| match &v.k { K::Str(s) => Some(s.clone()), _ => None }).unwrap_or_default();
-                    match strs.as_slice() { [Some(p)] if kw.iter().all(|(k, _)| k == "key") && (name == "on_write" || kw.is_empty()) => {
+                    match strs.as_slice() { [Some(p)] if p.contains(':') => { self.refuse(dec.s, dec.e, words::decorator_id(&name)); bad = true; }
+                    [Some(p)] if kw.iter().all(|(k, _)| k == "key") && (name == "on_write" || kw.is_empty()) => {
                         if kind.is_some() { self.refuse(dec.s, dec.e, words::both_kinds()); bad = true; } else { kind = Some((match name.as_str() { "on_set" => "on-setter", "on_write" => "on-write", "on_append" => "on-append", _ => "on-load" }, p.clone(), key)); }
                     } _ => { self.refuse(dec.s, dec.e, words::decorator_args(&name)); bad = true; } }
                 }
