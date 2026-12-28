@@ -80,10 +80,18 @@ Every refusal is `line L, col C: `<what was written>`: <why>. <the rewrite that 
 6. a dict key that is not a text literal, a tuple assignment, a chained assignment, a comprehension with two `for`, a generator expression, a set, a dict comprehension, a walrus, a starred argument, a keyword argument on an engine function (arguments are positional);
 7. an engine refusal of the c1f the transpiler made: its message, with `line N` of the Python (`engine_error`).
 
-The exact texts are in `pyc1f::WORDS` and are listed in the report of #1143 for the operator.
+The exact texts are in `src/pyc1f/words.rs` and are listed in the report of #1143 for the operator.
 
 ## Round trip
 
 `c1f -> Python -> c1f` over every pack of `membrane/packs` and `membrane/apps` is the test `tests/pyc1f_corpus_1143.rs`: the packs are parsed (`syntax::parse_full`) before and after and compared field by field, each expression through the engine's own parser (`expr::parse`, the syntax tree compared, an entity literal and a `${'<same text>'}` read being the same read). What differs is listed here, with the reason.
 
-(filled from the test run, see the end of this page)
+Result of the run: 99 of 99 files round-trip (310 classes, 3011 getters and setters). Nothing is listed as not round-tripping. What the comparison does not cover, and what is not kept:
+
+- the order of definitions across classes (they come back grouped by class; the order inside a class is kept);
+- a comment that is not the doc of a definition (the parser does not keep it);
+- `match` and a nested block expression are carried as `c1f('<text>')`; no shipped pack has either in a form the printer refuses, so the test never uses the hatch;
+- a setter name that mixes `_` and `-` (no shipped setter name has a `_`);
+- the host's own functions (a peer's `walk`, `grep`) are accepted only when the host names them in `Options.functions`; the corpus test names every lowercase name the packs call.
+
+A property written with a `-` (`aria-label`) is `x['aria-label'] = v`; a computed name is `x[expr] = v` (c1f `x.[expr]`). `int` is accepted as a property type and means `number`.
