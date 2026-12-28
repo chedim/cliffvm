@@ -314,8 +314,8 @@ fn py_to_c1f_and_c1f_to_py_are_builtins() {
     assert!(v.as_str().unwrap().contains("A.x getter"), "{v}");
     let v = ev("c1f_to_py('A.x getter: 1\\n')").unwrap();
     assert!(v.as_str().unwrap().contains("def x(self):"), "{v}");
-    let e = ev("py_to_c1f('import os\\n')").unwrap_err();
-    assert!(e.contains("line 1, col 1: `import os`: no module os is loaded."), "{e}");
+    let e = ev("[str(why(r)) for r in [py_to_c1f('import os\\n')]][0]").unwrap();
+    assert!(e.as_str().unwrap().contains("line 1, col 1: `import os`: no module os is loaded."), "{e}");
 }
 
 #[test]

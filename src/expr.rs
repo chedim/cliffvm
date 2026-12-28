@@ -1425,7 +1425,7 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "structure" => { argn(1)?; match &a[0] { V::Str(c) => Ok(w.structure(c)), V::None | V::Nil(_) => Ok(w.structure("")), _ => Err("structure(cls): cls is a class name ('' for every class)".into()) } }
         "changes" => { argn(1)?; let since = match &a[0] { V::Int(n) => *n, V::Float(f) => *f as i64, _ => 0 }; Ok(w.changes(since)) }
         // the transpiler of docs/python-c1f.md: the model's Python as the c1f the engine loads (its refusals, one per line, are the reason), and a pack's c1f shown as Python
-        "py_to_c1f" => { argn(1)?; let t = text_of(&a[0])?; crate::pyc1f::python_to_c1f(&t, &Default::default()).map(|o| V::Str(o.c1f)).map_err(|d| d.iter().map(crate::pyc1f::render).collect::<Vec<_>>().join("\n")) }
+        "py_to_c1f" => { argn(1)?; let t = text_of(&a[0])?; crate::pyc1f::python_to_c1f(&t, &Default::default()).map(|o| V::Str(o.c1f)).or_else(|d| Ok(V::err(d.iter().map(crate::pyc1f::render).collect::<Vec<_>>().join("\n")))) }
         "c1f_to_py" => { argn(1)?; let t = text_of(&a[0])?; crate::pyc1f::c1f_to_python(&t).map(V::Str) }
         // an engine refusal of the c1f the seat made behind `header` lines of its own: each `line N` is the line of the Python
         "py_error" => { argn(3)?; let (py, msg) = (text_of(&a[0])?, text_of(&a[1])?); let head = match &a[2] { V::Int(n) => *n as usize, V::Float(f) => *f as usize, _ => return Err("py_error(python, message, header): header is a number of lines".into()) };
