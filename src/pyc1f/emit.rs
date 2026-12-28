@@ -72,7 +72,7 @@ struct Cx { subst: Option<(String, String)>, bound: Vec<String>, depth: usize }
 
 /// `known`: the properties of the classes the model's class extends, as the host lists them (None: `self.<name>` is not checked); `own`: the names the class being read defines;
 /// `ids`: its properties whose getter returns one id text (`'membrane::Chat:main'`), which is a text and no entity
-pub struct Em<'a> { pub src: &'a str, pub diags: Vec<Diag>, pub out: Vec<Line>, pub m: &'a Module, pub functions: &'a [String], pub known: Option<&'a [String]>, pub own: Vec<String>, pub ids: Vec<String> }
+pub struct Em<'a> { pub src: &'a str, pub diags: Vec<Diag>, pub out: Vec<Line>, pub m: &'a Module, pub functions: &'a [String], pub known: Option<&'a [String]>, pub exists: Option<&'a dyn Fn(&str) -> bool>, pub own: Vec<String>, pub ids: Vec<String> }
 
 type X = Option<(String, u8)>;   // the c1f text and its precedence: 0 conditional, 1 or, 2 and, 3 not, 4 comparison, 5 + -, 6 * /, 7 unary minus, 8 atom
 
@@ -224,17 +224,24 @@ impl<'a> Em<'a> {
         }
     }
 
+    /// the id and the property of a text written as `<id>.<name>`, when the host says the whole text is no entity and the id is one (no host answer: nothing is said)
+    fn split_id(&self, s: &str) -> Option<(String, String)> {
+        let exists = self.exists?;
+        let (id, prop) = id_with_property(s)?;
+        (!exists(s) && exists(id)).then(|| (id.to_string(), prop.to_string()))
+    }
+
     /// the entity an id names: `Goal:board` when the id is a literal, `${expr}` otherwise
     fn entity_ref(&mut self, e: &E, args: &[E], kw: &[(String, E)], cx: &mut Cx) -> X {
         if args.len() == 2 && kw.is_empty() {
-            let prop = match &args[0].k { K::Str(s) => id_with_property(s).map(|(_, p)| p.to_string()), _ => None };
-            let at = match &args[0].k { K::Str(s) => id_with_property(s).map(|(i, _)| i.to_string()).or_else(|| is_entity_literal(s).then(|| s.clone())), _ => None };
-            self.refuse(e.s, e.e, words::entity_assign(at.as_deref(), prop.as_deref()));
+            let split = match &args[0].k { K::Str(s) => self.split_id(s), _ => None };
+            let at = match (&split, &args[0].k) { (Some((i, _)), _) => Some(i.clone()), (None, K::Str(s)) if is_entity_literal(s) => Some(s.clone()), _ => None };
+            self.refuse(e.s, e.e, words::entity_assign(at.as_deref(), split.as_ref().map(|(_, p)| p.as_str())));
             return None;
         }
         if args.len() != 1 || !kw.is_empty() { self.refuse(e.s, e.e, words::arity("entity", "one id: entity('Class:key')")); return None; }
         let a = &args[0];
-        if let K::Str(s) = &a.k { if let Some((id, prop)) = id_with_property(s) { self.refuse(e.s, e.e, words::property_in_id(id, prop)); return None; } }
+        if let K::Str(s) = &a.k { if let Some((id, prop)) = self.split_id(s) { self.refuse(e.s, e.e, words::property_in_id(&id, &prop)); return None; } }
         match &a.k {
             K::Str(s) if is_entity_literal(s) => Some((s.clone(), 8)),
             K::FStr(parts) => {
@@ -569,7 +576,7 @@ impl<'a> Em<'a> {
     /// an expression written inside a text (a schedule's anchor): Python, read as such; its refusals are reported at the decorator
     fn sub_expr(&mut self, text: &str, dec: &E) -> Option<String> {
         let (e, mut diags) = super::parse::parse_expr_text(text);
-        let mut sub = Em { src: text, diags: vec![], out: vec![], m: self.m, functions: self.functions, known: self.known, own: self.own.clone(), ids: self.ids.clone() };
+        let mut sub = Em { src: text, diags: vec![], out: vec![], m: self.m, functions: self.functions, known: self.known, exists: self.exists, own: self.own.clone(), ids: self.ids.clone() };
         let mut cx = Cx { subst: None, bound: vec![], depth: 0 };
         let r = match &e { Some(e) => sub.ex(e, &mut cx), None => None };
         diags.append(&mut sub.diags);

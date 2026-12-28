@@ -13,7 +13,12 @@ pub struct Diag { pub line: usize, pub col: usize, pub written: String, pub why:
 
 /// What the host tells the transpiler: the `PACK` and `IMPORT` lines of the model's text, the names of the functions the host registers besides the engine's own, and the names of the properties of the classes the model's class extends (`known`: `None` = `self.<name>` is not checked).
 #[derive(Debug, Clone, Default)]
-pub struct Options { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String>, pub known: Option<Vec<String>> }
+pub struct Options<'a> { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String>, pub known: Option<Vec<String>>, pub exists: Option<Exists<'a>> }
+
+/// The host's answer to "is there an entity with this id" (None: an id is not checked): a text that is an id followed by `.<name>` is a property written inside the id only when the whole text is no entity and the id before the dot is one (`Setting:chat.name` is an entity: its key has a dot).
+#[derive(Clone, Copy)]
+pub struct Exists<'a>(pub &'a dyn Fn(&str) -> bool);
+impl std::fmt::Debug for Exists<'_> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Exists") } }
 
 /// The c1f text, and for each of its lines the line of the Python it came from (0 for a derived line).
 #[derive(Debug, Clone, PartialEq)]
@@ -28,7 +33,7 @@ pub fn render(d: &Diag) -> String { format!("line {}, col {}: `{}`: {}", d.line,
 pub fn python_to_c1f(src: &str, opt: &Options) -> Result<Out, Vec<Diag>> {
     let (module, mut diags) = parse::parse_module(src);
     let Some(m) = module else { return Err(diags) };
-    let mut em = emit::Em { src, diags: vec![], out: vec![], m: &m, functions: &opt.functions, known: opt.known.as_deref(), own: vec![], ids: vec![] };
+    let mut em = emit::Em { src, diags: vec![], out: vec![], m: &m, functions: &opt.functions, known: opt.known.as_deref(), exists: opt.exists.map(|e| e.0), own: vec![], ids: vec![] };
     em.module(opt);
     diags.append(&mut em.diags);
     if !diags.is_empty() { diags.sort_by_key(|d| (d.line, d.col)); return Err(diags); }

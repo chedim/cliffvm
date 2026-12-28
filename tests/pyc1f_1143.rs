@@ -4,7 +4,7 @@ use cliffvm::expr;
 use cliffvm::pyc1f::{c1f_to_python, engine_error, python_to_c1f, render, Options};
 use cliffvm::syntax::{self, Pack};
 
-fn opts() -> Options { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![], known: None } }
+fn opts() -> Options<'static> { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![], known: None, exists: None } }
 
 fn c1f(py: &str) -> String {
     match python_to_c1f(py, &opts()) { Ok(o) => o.c1f, Err(d) => panic!("refused: {}", d.iter().map(render).collect::<Vec<_>>().join(" | ")) }
@@ -423,36 +423,46 @@ fn a_bare_name_near_a_property_offers_it() {
     assert_eq!(r[0], "line 8, col 16: `chats`: no name chats: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>; entity('<id>') reads any other entity. Did you mean self.chat?");
 }
 
+const IDS: &[&str] = &["membrane::Chat:main", "Box:1"];
+fn ids_opts<'a>(ids: &'a [&str]) -> Options<'a> {
+    // a leaked closure per test is fine: the tests are short
+    let f: &'a dyn Fn(&str) -> bool = Box::leak(Box::new({ let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect(); move |id: &str| ids.iter().any(|i| i == id) }));
+    Options { exists: Some(cliffvm::pyc1f::Exists(f)), ..opts() }
+}
+
 // ---- a property written inside an id ------------------------------------------------------------------------------------------------
 
 /// the live text of 12-28 15:44 (Haiku on Memo): the property is written inside the id; the class loaded and read an entity that does not exist
 #[test]
 fn a_property_written_inside_an_entity_id_is_refused_with_the_rewrite() {
-    let r = python_to_c1f("class A(Phase):\n    @property\n    def situations(self):\n        return entity('membrane::Chat:main.unanswered')\n", &opts()).unwrap_err();
+    let r = python_to_c1f("class A(Phase):\n    @property\n    def situations(self):\n        return entity('membrane::Chat:main.unanswered')\n", &ids_opts(IDS)).unwrap_err();
     let r: Vec<String> = r.iter().map(render).collect();
     assert_eq!(r, vec!["line 4, col 16: `entity('membrane::Chat:main.unanswered')`: the property is not part of the id. entity('membrane::Chat:main').unanswered reads it, entity('membrane::Chat:main').unanswered = <value> writes it.".to_string()]);
 }
 
 #[test]
 fn a_second_argument_to_entity_is_refused_with_the_assignment() {
-    let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main.report', 1)\n", &opts()).unwrap_err();
+    let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main.report', 1)\n", &ids_opts(IDS)).unwrap_err();
     let r: Vec<String> = r.iter().map(render).collect();
     assert_eq!(r, vec!["line 4, col 16: `entity('membrane::Chat:main.report', 1)`: entity() takes one id; a property is written by assignment: entity('membrane::Chat:main').report = <value>.".to_string()]);
-    let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1', 1)\n", &opts()).unwrap_err();
+    let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1', 1)\n", &ids_opts(IDS)).unwrap_err();
     let r: Vec<String> = r.iter().map(render).collect();
     assert_eq!(r, vec!["line 4, col 16: `entity('Box:1', 1)`: entity() takes one id; a property is written by assignment: entity('Box:1').<prop> = <value>.".to_string()]);
 }
 
 #[test]
 fn an_id_as_the_argument_of_a_setter_decorator_is_refused() {
-    let r = python_to_c1f("class A(Phase):\n    @on_set('membrane::Chat:main.unanswered')\n    def run(self, v):\n        self.x = v\n", &opts()).unwrap_err();
+    let r = python_to_c1f("class A(Phase):\n    @on_set('membrane::Chat:main.unanswered')\n    def run(self, v):\n        self.x = v\n", &ids_opts(IDS)).unwrap_err();
     let r: Vec<String> = r.iter().map(render).collect();
     assert_eq!(r, vec!["line 2, col 5: `@on_set('membrane::Chat:main.unanswered')`: @on_set names a property of this class, as in @on_set('situations'); an id is read in the body with entity('<id>').".to_string()]);
 }
 
-/// nothing certain is refused: a plain id, a keyed id, an id whose tail is not a name
+/// nothing certain is refused: a plain id, a keyed id, an id whose tail is not a name, an entity whose key has a dot (`Setting:chat.name` is one in the shipped packs), and every id when the host says nothing about ids
 #[test]
 fn ids_that_are_ids_are_not_refused() {
+    let with = |py: &str| python_to_c1f(py, &ids_opts(&["Setting:chat", "Setting:chat.name", "Box:1"])).unwrap_or_else(|d| panic!("{:?}", d.iter().map(render).collect::<Vec<_>>()));
+    with("class A(Phase):\n    @property\n    def x(self):\n        return entity('Setting:chat.name').current\n");
+    python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main.unanswered')\n", &opts()).unwrap();
     c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main').unanswered\n");
     c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Identifier:name:abc')\n");
     c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1.5')\n");
