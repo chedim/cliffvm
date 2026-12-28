@@ -1,4 +1,6 @@
 PACK goalgraph 1
+PROP Wait.armed_since: number
+PROP Wait.check: text
 RESIDENT Goal
 RESIDENT Task
 RESIDENT Wait
