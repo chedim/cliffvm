@@ -179,6 +179,8 @@ pub struct Peers {
     /// the entries the seat could not make, so that one is not tried again every turn
     failed: HashMap<String, J>,
     next_gen: u64,
+    /// the items of the fact, until the first turn makes each an entity (a peer of the fact is a `Peer:<name>` entity from the start of the seat, like any other)
+    adopt: Vec<J>,
 }
 
 /// The door secret's pieces (the `PeerAuth` the caller hands `from_fact`), kept so a route can mint a peer's token the same way a declared peer's is.
@@ -331,7 +333,7 @@ impl Peers {
             list.push(peer);
             if let Some(sup) = list.last_mut().and_then(|p| p.sup.as_mut()) { sup.start(&name); }
         }
-        Ok(Peers { list, wanted: BTreeMap::new(), seat_ns: seat_ns.to_string(), auth, routes, routed: BTreeSet::new(), route_failed: HashSet::new(), managed: HashMap::new(), failed: HashMap::new(), next_gen: 0 })
+        Ok(Peers { list, wanted: BTreeMap::new(), seat_ns: seat_ns.to_string(), auth, routes, routed: BTreeSet::new(), route_failed: HashSet::new(), managed: HashMap::new(), failed: HashMap::new(), next_gen: 0, adopt: items.clone() })
     }
 
     /// A namespace the engine reads that no peer owns and a route covers: make the routed peer now and start its bridge (which dials the router and seeks the namespace). Once per namespace; a
@@ -372,6 +374,16 @@ impl Peers {
     /// A peer is an entity: make the list agree with the `Peer:<name>` entities that have an `entry`. A new entry makes the peer, a changed one replaces it (the old program stops first), an
     /// entity that is gone stops the peer it made; an entry the seat cannot make is `refused` on the entity (once per entry). The peers of the fact are never touched.
     fn entities(&mut self, h: &Host) {
+        // a peer of the fact is an entity (docs/graph-link.md, section 18): the entity is made with the fact's entry, which wins over a stored one (the launch fact is the owner's, an erase of the store loses nothing)
+        for item in std::mem::take(&mut self.adopt) {
+            let Some(n) = item.get("name").and_then(J::as_str).map(str::to_string) else { continue };
+            if n.contains(':') || !self.list.iter().any(|p| p.name == n) { continue; }
+            let eid = format!("Peer:{n}");
+            if h.exists(&eid) { h.write(&eid, "entry", item.clone(), "peers"); }
+            else { let mut m = serde_json::Map::new(); m.insert("entry".into(), item.clone()); h.born(&eid, "Peer", m, "peers"); }
+            self.next_gen += 1;
+            self.managed.insert(n, (self.next_gen, item));
+        }
         let mut wanted: BTreeMap<String, (String, J)> = BTreeMap::new();
         for eid in h.eids_with_prefix("Peer:") {
             let n = eid["Peer:".len()..].to_string();

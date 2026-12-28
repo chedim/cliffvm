@@ -1,6 +1,5 @@
 //! A peer is an entity (membrane docs/graph-link.md, section 18, "a peer is an entity"): the seat's peer driver makes its list agree with the `Peer:<name>` entities every turn. An entity with an
-//! `entry` (one item of the fact `peers`) makes the peer, a changed `entry` replaces it, a retired entity stops it, an entry the seat cannot make is `refused` on the entity. The peers of the
-//! fact are not entities and no turn touches them. The test plays no peer program: it asks what the driver holds (`Peers::names`) and what the entity says.
+//! `entry` (one item of the fact `peers`) makes the peer, a changed `entry` replaces it, a retired entity stops it, an entry the seat cannot make is `refused` on the entity. A peer of the fact is adopted at the first turn: it becomes the entity `Peer:<name>` with its `entry` (the launch fact wins over a stored entity), and from then on it is managed like any other: a changed `entry` replaces it, a retired entity stops it. The test plays no peer program: it asks what the driver holds (`Peers::names`) and what the entity says.
 #![cfg(all(unix, feature = "store"))]
 mod common;
 
@@ -71,7 +70,7 @@ fn an_entry_the_seat_cannot_make_is_refused_on_the_entity_and_makes_no_peer() {
 }
 
 #[test]
-fn an_entry_whose_name_is_not_the_entitys_is_refused_and_a_peer_of_the_fact_is_never_touched() {
+fn an_entry_whose_name_is_not_the_entitys_is_refused_and_a_peer_of_the_fact_is_left_as_it_is() {
     let (f, e) = (name("d"), name("e"));
     let (h, mut peers) = seat(json!([entry(&f, 65536)]));
     h.born(&format!("Peer:{e}"), "Peer", props(entry(&f, 65536)), "t");   // the entity is named e, the entry f (which the fact holds)
@@ -80,8 +79,37 @@ fn an_entry_whose_name_is_not_the_entitys_is_refused_and_a_peer_of_the_fact_is_n
     assert!(h.get(&format!("Peer:{e}"), "refused").as_str().is_some());
     h.write(&format!("Peer:{e}"), "", J::Null, "t");
     peers.pump(&h);
-    assert_eq!(peers.names(), vec![f.clone()], "retiring the entity does not stop a peer of the fact");
+    assert_eq!(peers.names(), vec![f.clone()], "retiring the refused entity does not stop the peer of the fact");
     cleanup(&[&f, &e]);
+}
+
+#[test]
+fn a_peer_of_the_fact_is_an_entity_with_its_entry_and_a_retired_entity_stops_it() {
+    let n = name("f");
+    let (h, mut peers) = seat(json!([entry(&n, 65536)]));
+    peers.pump(&h);
+    assert!(h.exists(&format!("Peer:{n}")), "the peer of the fact is an entity");
+    assert_eq!(h.get(&format!("Peer:{n}"), "entry"), entry(&n, 65536));
+    assert_eq!(h.get(&format!("Peer:{n}"), "refused"), J::Null);
+    assert_eq!(peers.names(), vec![n.clone()], "adopting it did not make it twice");
+    h.write(&format!("Peer:{n}"), "", J::Null, "t");   // retire
+    peers.pump(&h);
+    assert!(peers.names().is_empty(), "the model unloaded a peer of the fact by retiring its entity");
+    cleanup(&[&n]);
+}
+
+#[test]
+fn a_changed_entry_of_an_adopted_peer_replaces_it() {
+    let n = name("g");
+    let (h, mut peers) = seat(json!([entry(&n, 65536)]));
+    peers.pump(&h);
+    let g0 = peers.generation(&n);
+    assert!(g0.is_some(), "adopted peers are managed");
+    h.write(&format!("Peer:{n}"), "entry", entry(&n, 131072), "t");
+    peers.pump(&h);
+    assert_eq!(peers.names(), vec![n.clone()]);
+    assert_ne!(peers.generation(&n), g0, "the changed entry made it again");
+    cleanup(&[&n]);
 }
 
 #[test]
