@@ -432,3 +432,7 @@ The stored line (`c_journal`) is always whole. The RAM copy of the journal: `JOU
 
 Every write (a setter's, an outside write, a constructor argument, the props of an outside birth) must name a property that a class of the entity declares: a `PROP`, a getter or a setter. The engine declares its own (its properties, `ENGINE_VOCAB`, its native verbs, the classes it makes, the boot facts). Applied in docs/cliffvm.md, "A write lands on a declared property" (membrane `5994bb1d`, `1dec3b7f`). Packs that write a property no class declares must declare it with a `PROP` line before they run on 0.8.6.
 
+
+## 0.8.7: the property type `any`
+
+`PROP <Class>.<name>: any` declares a property that holds a value of any kind (what an expression gave: a number, text, a list, an object). docs/cliffvm.md, the list of PROP types in "A write lands on a declared property": add `any`.

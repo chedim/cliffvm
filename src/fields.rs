@@ -3400,6 +3400,7 @@ fn value_fits(t: &crate::syntax::VerbType, v: &J, core: &Core) -> bool {
         VerbType::Number => v.is_number(),
         VerbType::Bool => v.is_boolean(),
         VerbType::Object => v.is_object(),
+        VerbType::Any => true,
         VerbType::Ref(t) => ref_refusal(t, v, core).is_none(),
         VerbType::List(i) => v.as_array().map_or(false, |a| a.iter().all(|x| value_fits(i, x, core))),
         VerbType::Class(c) => v.as_str().and_then(|id| core.docs.get(id)).map_or(false, |e| {

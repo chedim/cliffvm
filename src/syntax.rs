@@ -388,7 +388,7 @@ pub struct Pack {
 
 /// The type of a verb argument: a scalar, a list of a type, or a class (an existing entity of that class, given by its id; `Entity` is any).
 #[derive(Debug, Clone, PartialEq)]
-pub enum VerbType { Text, Number, Bool, Object, List(Box<VerbType>), Class(String), /** a reference to a property holding the type (`ref of <type>`): the consuming side of `ref(<path>)` */ Ref(Box<VerbType>) }
+pub enum VerbType { Text, Number, Bool, Object, /** any value: a property that holds what an expression gave */ Any, List(Box<VerbType>), Class(String), /** a reference to a property holding the type (`ref of <type>`): the consuming side of `ref(<path>)` */ Ref(Box<VerbType>) }
 
 impl VerbType {
     fn parse(s: &str) -> Result<VerbType, String> {
@@ -396,14 +396,14 @@ impl VerbType {
         if let Some(rest) = s.strip_prefix("ref of ") { return Ok(VerbType::Ref(Box::new(VerbType::parse(rest)?))); }
         if let Some(rest) = s.strip_prefix("list of ") { return Ok(VerbType::List(Box::new(VerbType::parse(rest)?))); }
         match s {
-            "text" => Ok(VerbType::Text), "number" => Ok(VerbType::Number), "bool" => Ok(VerbType::Bool), "object" => Ok(VerbType::Object),
+            "text" => Ok(VerbType::Text), "number" => Ok(VerbType::Number), "bool" => Ok(VerbType::Bool), "object" => Ok(VerbType::Object), "any" => Ok(VerbType::Any),
             c if c.chars().next().map_or(false, |x| x.is_ascii_uppercase()) && c.chars().all(|x| x.is_ascii_alphanumeric() || x == '_') => Ok(VerbType::Class(c.to_string())),
-            other => Err(format!("unknown type `{other}` (text, number, bool, object, list of <type>, ref of <type>, or a class name)")),
+            other => Err(format!("unknown type `{other}` (text, number, bool, object, any, list of <type>, ref of <type>, or a class name)")),
         }
     }
     /// The words of the type as a pack writes it.
     pub fn name(&self) -> String {
-        match self { VerbType::Text => "text".into(), VerbType::Number => "number".into(), VerbType::Bool => "bool".into(), VerbType::Object => "object".into(), VerbType::List(t) => format!("list of {}", t.name()), VerbType::Ref(t) => format!("ref of {}", t.name()), VerbType::Class(c) => c.clone() }
+        match self { VerbType::Text => "text".into(), VerbType::Number => "number".into(), VerbType::Bool => "bool".into(), VerbType::Object => "object".into(), VerbType::Any => "any".into(), VerbType::List(t) => format!("list of {}", t.name()), VerbType::Ref(t) => format!("ref of {}", t.name()), VerbType::Class(c) => c.clone() }
     }
 }
 
@@ -988,7 +988,7 @@ pub fn parse_block(text: &str) -> Result<Vec<W>, String> {
 /// A declared verb as a JSON-schema tool signature (what a model is offered): the arguments by type, and the `why` and `context` every model tool carries (the write check lets them through).
 pub fn verb_schema(v: &VerbSig) -> crate::expr::V {
     use crate::expr::V;
-    let ty = |t: &VerbType| match t { VerbType::Text => "string", VerbType::Number => "number", VerbType::Bool => "boolean", VerbType::Object => "object", VerbType::List(_) => "array", VerbType::Class(_) | VerbType::Ref(_) => "string" };
+    let ty = |t: &VerbType| match t { VerbType::Text => "string", VerbType::Number => "number", VerbType::Bool => "boolean", VerbType::Object => "object", VerbType::Any => "any", VerbType::List(_) => "array", VerbType::Class(_) | VerbType::Ref(_) => "string" };
     let say = |a: &VerbArg| match (&a.ty, &a.default) {
         (VerbType::Class(c), _) => format!("an existing {c}: its id"),
         (t, Some(d)) if !d.is_null() => format!("{}, default {d}", t.name()),

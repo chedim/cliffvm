@@ -60,3 +60,19 @@ fn the_properties_of_an_outside_birth_must_be_declared_too() {
     assert!(h.get("Lamp:2", "colour").is_null(), "an undeclared birth property is not kept: {:?}", h.get("Lamp:2", "colour"));
     assert!(refused(&h, "Lamp:2").contains("declared by no class"), "{}", refused(&h, "Lamp:2"));
 }
+
+#[test]
+fn an_any_property_takes_a_value_of_any_kind() {
+    let mut o = Options::new(None);
+    o.effects = false;
+    let h = Host::open(o).unwrap();
+    h.load_pack("anyp", "PACK anyp 1\nPROP Cell.val: any\n").unwrap();
+    h.rebuild();
+    h.born("Cell:1", "Cell", serde_json::Map::new(), "person");
+    for v in [json!(3), json!("t"), json!([1, "a"]), json!({"k": 1}), json!(true)] {
+        h.write("Cell:1", "val", v.clone(), "person");
+        h.pump();
+        assert_eq!(h.get("Cell:1", "val"), v, "stored as it came");
+        assert!(refused(&h, "Cell:1").is_empty(), "{}", refused(&h, "Cell:1"));
+    }
+}
