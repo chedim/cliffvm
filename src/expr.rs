@@ -456,7 +456,7 @@ pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "bytes", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
-    "plain", "num", "py_to_c1f", "c1f_to_py", "epoch", "localtime", "json", "str", "referencing", "why", "time", "ref",
+    "plain", "num", "py_to_c1f", "c1f_to_py", "py_error", "epoch", "localtime", "json", "str", "referencing", "why", "time", "ref",
     "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "cron_next", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
@@ -1427,6 +1427,9 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         // the transpiler of docs/python-c1f.md: the model's Python as the c1f the engine loads (its refusals, one per line, are the reason), and a pack's c1f shown as Python
         "py_to_c1f" => { argn(1)?; let t = text_of(&a[0])?; crate::pyc1f::python_to_c1f(&t, &Default::default()).map(|o| V::Str(o.c1f)).map_err(|d| d.iter().map(crate::pyc1f::render).collect::<Vec<_>>().join("\n")) }
         "c1f_to_py" => { argn(1)?; let t = text_of(&a[0])?; crate::pyc1f::c1f_to_python(&t).map(V::Str) }
+        // an engine refusal of the c1f the seat made behind `header` lines of its own: each `line N` is the line of the Python
+        "py_error" => { argn(3)?; let (py, msg) = (text_of(&a[0])?, text_of(&a[1])?); let head = match &a[2] { V::Int(n) => *n as usize, V::Float(f) => *f as usize, _ => return Err("py_error(python, message, header): header is a number of lines".into()) };
+            Ok(V::Str(match crate::pyc1f::python_to_c1f(&py, &Default::default()) { Ok(o) => { let mut lines = vec![0; head]; lines.extend(o.lines); crate::pyc1f::engine_error(&msg, &lines) } Err(_) => msg })) }
         "words" => { argn(1)?; Ok(V::List(text_of(&a[0])?.split_whitespace().map(|w| V::Str(w.to_string())).collect())) }
         "spans" => {      // the tokenizer (#1143): [{start, end, text}] of a layer, offsets in chars (docs/semtext-and-legs.md)
             argn(2)?;
