@@ -393,3 +393,26 @@ fn a_refusal_of_py_to_c1f_is_an_error_value_a_getter_can_read() {
     let v = ev("[(str(why(r)) if r is Error else r) for r in [py_to_c1f('class A:\\n    x: str\\n')]][0]").unwrap();
     assert!(v.as_str().unwrap().contains("A.x"), "an accepted text is the c1f: {v}");
 }
+
+// ---- a bare name nothing defines ----------------------------------------------------------------------------------------------------
+
+/// the live text of 12-28 14:55 (Haiku on Memo): `channel` is defined nowhere; the class loaded and did nothing
+const CHANNEL: &str = "class AnswerUnansweredChat(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def situations(self):\n        return [m for m in channel.chat.unanswered if m.via in ('api', 'chat')]\n\n    @on_set('situations')\n    def run(self, situation):\n        channel.chat.report = {'text': 'Yes, I am here.', 'since': situation.at}\n";
+
+#[test]
+fn a_bare_name_nothing_defines_is_refused_with_the_nearest_property() {
+    let r = with_known(CHANNEL, &["args", "state"]).unwrap_err();
+    assert!(r.iter().any(|d| d == "line 8, col 33: `channel`: no name channel: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>. Did you mean self.chat?"), "{r:?}");
+    assert!(r.iter().any(|d| d.starts_with("line 12, col 9: `channel`: no name channel:")), "{r:?}");
+}
+
+#[test]
+fn a_bare_name_the_code_defines_is_accepted() {
+    let py = "class A(Phase):\n    reply: str\n\n    @property\n    def xs(self):\n        return [len(y) for y in ['a', 'b']]\n\n    @on_set('reply')\n    def run(self, v):\n        t = v\n        self.reply = t + str(len(self.xs)) + str(clock)\n";
+    with_known(py, &["args"]).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn a_bare_name_is_not_checked_without_the_known_names() {
+    python_to_c1f(CHANNEL, &opts()).unwrap();
+}
