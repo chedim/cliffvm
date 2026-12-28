@@ -13,12 +13,17 @@ pub struct Diag { pub line: usize, pub col: usize, pub written: String, pub why:
 
 /// What the host tells the transpiler: the `PACK` and `IMPORT` lines of the model's text, the names of the functions the host registers besides the engine's own, and the names of the properties of the classes the model's class extends (`known`: `None` = `self.<name>` is not checked).
 #[derive(Debug, Clone, Default)]
-pub struct Options<'a> { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String>, pub known: Option<Vec<String>>, pub exists: Option<Exists<'a>> }
+pub struct Options<'a> { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String>, pub known: Option<Vec<String>>, pub exists: Option<Exists<'a>>, pub class_exists: Option<ClassExists<'a>> }
 
 /// The host's answer to "is there an entity with this id" (None: an id is not checked): a text that is an id followed by `.<name>` is a property written inside the id only when the whole text is no entity and the id before the dot is one (`Setting:chat.name` is an entity: its key has a dot).
 #[derive(Clone, Copy)]
 pub struct Exists<'a>(pub &'a dyn Fn(&str) -> bool);
 impl std::fmt::Debug for Exists<'_> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Exists") } }
+
+/// The host's answer to "is there a class with this name" (None: a class is not checked): an id with no namespace whose class does not exist names no entity, now or later.
+#[derive(Clone, Copy)]
+pub struct ClassExists<'a>(pub &'a dyn Fn(&str) -> bool);
+impl std::fmt::Debug for ClassExists<'_> { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("ClassExists") } }
 
 /// The c1f text, and for each of its lines the line of the Python it came from (0 for a derived line).
 #[derive(Debug, Clone, PartialEq)]

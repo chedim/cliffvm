@@ -4,7 +4,7 @@ use cliffvm::expr;
 use cliffvm::pyc1f::{c1f_to_python, engine_error, python_to_c1f, render, Options};
 use cliffvm::syntax::{self, Pack};
 
-fn opts() -> Options<'static> { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![], known: None, exists: None } }
+fn opts() -> Options<'static> { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![], known: None, exists: None, class_exists: None } }
 
 fn c1f(py: &str) -> String {
     match python_to_c1f(py, &opts()) { Ok(o) => o.c1f, Err(d) => panic!("refused: {}", d.iter().map(render).collect::<Vec<_>>().join(" | ")) }
@@ -466,4 +466,73 @@ fn ids_that_are_ids_are_not_refused() {
     c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main').unanswered\n");
     c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Identifier:name:abc')\n");
     c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1.5')\n");
+}
+
+// ---- a field nothing reads, an id that cannot exist -----------------------------------------------------------------------------
+
+fn host(py: &str, ids: &'static [&'static str], classes: &'static [&'static str]) -> Result<cliffvm::pyc1f::Out, Vec<String>> {
+    let ex = move |id: &str| ids.contains(&id);
+    let cl = move |c: &str| classes.contains(&c);
+    let o = Options { known: Some(vec!["args".into(), "state".into()]), exists: Some(cliffvm::pyc1f::Exists(&ex)), class_exists: Some(cliffvm::pyc1f::ClassExists(&cl)), ..opts() };
+    python_to_c1f(py, &o).map_err(|d| d.iter().map(cliffvm::pyc1f::render).collect())
+}
+
+/// live (Memo, 12-28 18:02): the model's class declares the field it is to fill in and nothing reads it
+const UNREAD: &str = "class ChatAnswerFinal(Phase):\n    @property\n    def situations(self):\n        return [m for m in entity('membrane::Chat:main').unanswered]\n\n    # the model fills this in: the reply text for the chat report\n    text: str\n";
+
+#[test]
+fn a_field_nothing_reads_is_refused_with_the_rewrite_from_the_text() {
+    let r = host(UNREAD, &["membrane::Chat:main"], &["Chat"]).unwrap_err();
+    assert_eq!(r, vec!["line 7, col 5: `text: str`: field text is never read: an @on_set('text') acts on what the model fills in, e.g. entity('membrane::Chat:main').<prop> = self.text".to_string()]);
+}
+
+#[test]
+fn a_field_a_setter_acts_on_is_accepted() {
+    let py = "class A(Phase):\n    @property\n    def situations(self):\n        return [m for m in entity('membrane::Chat:main').unanswered]\n\n    text: str\n\n    @on_set('text')\n    def go(self, v):\n        entity('membrane::Chat:main').report = {'text': self.text, 'since': 1}\n";
+    host(py, &["membrane::Chat:main"], &["Chat"]).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn a_field_a_getter_reads_is_accepted() {
+    let py = "class A(Phase):\n    text: str\n\n    @property\n    def shown(self):\n        return self.text\n";
+    host(py, &[], &[]).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn a_field_nothing_reads_is_not_checked_without_the_host() {
+    python_to_c1f(UNREAD, &opts()).unwrap();
+}
+
+#[test]
+fn a_field_nothing_reads_without_an_id_in_the_class_has_no_example() {
+    let r = host("class A(Phase):\n    text: str\n", &[], &[]).unwrap_err();
+    assert_eq!(r, vec!["line 2, col 5: `text: str`: field text is never read: an @on_set('text') acts on what the model fills in".to_string()]);
+}
+
+/// live (Memo, 12-28 18:02): the id is no id at all
+const NOID: &str = "class AnswerChat(Phase):\n    @property\n    def situations(self):\n        return [m for m in entity('Chat_main').unanswered]\n\n    @property\n    def sent(self):\n        return entity('membrane::Chat:main').report\n";
+
+#[test]
+fn an_entity_text_that_is_no_id_is_refused() {
+    let r = host(NOID, &["membrane::Chat:main"], &["Chat"]).unwrap_err();
+    assert!(r.iter().any(|d| d == "line 4, col 29: `entity('Chat_main')`: no such entity: an id is Class:key or ns::Class:key. Did you mean entity('membrane::Chat:main')?"), "{r:?}");
+}
+
+#[test]
+fn an_entity_text_that_is_no_id_and_has_no_near_one_has_no_suggestion() {
+    let r = host(&NOID.replace("Chat_main", "Zed_zed"), &["membrane::Chat:main"], &["Chat"]).unwrap_err();
+    assert!(r.iter().any(|d| d == "line 4, col 29: `entity('Zed_zed')`: no such entity: an id is Class:key or ns::Class:key."), "{r:?}");
+}
+
+#[test]
+fn an_id_of_a_class_that_does_not_exist_is_refused() {
+    let py = "class A(Phase):\n    @property\n    def x(self):\n        return entity('Nope:1').n\n";
+    let r = host(py, &[], &["Chat"]).unwrap_err();
+    assert!(r.iter().any(|d| d == "line 4, col 16: `entity('Nope:1')`: no such class Nope: no entity of it exists or can be born."), "{r:?}");
+}
+
+#[test]
+fn an_id_of_a_class_the_text_defines_or_a_namespace_or_an_entity_not_yet_born_is_accepted() {
+    let py = "class A(Phase):\n    @property\n    def x(self):\n        return [entity('A:next').n, entity('Chat:later').n, entity('os::Process:1').n]\n";
+    host(py, &[], &["Chat"]).unwrap_or_else(|e| panic!("{e:?}"));
 }
