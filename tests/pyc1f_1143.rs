@@ -328,3 +328,12 @@ fn py_error_gives_an_engine_refusal_the_line_of_the_python() {
     let v = ev("py_error('class Bad(Phase):\\n    reply: str\\n', 'pack bad: line 2: unknown pack', 5)").unwrap();
     assert_eq!(v.as_str().unwrap(), "pack bad: line 2: unknown pack");
 }
+
+#[test]
+fn a_refusal_of_py_to_c1f_is_an_error_value_a_getter_can_read() {
+    // the seat reads the refusal inside a comprehension, so it is a value and no failure of the entity
+    let v = ev("[(str(why(r)) if r is Error else r) for r in [py_to_c1f('import os\\n')]][0]").unwrap();
+    assert!(v.as_str().unwrap().contains("line 1, col 1: `import os`: no module os is loaded."), "{v}");
+    let v = ev("[(str(why(r)) if r is Error else r) for r in [py_to_c1f('class A:\\n    x: str\\n')]][0]").unwrap();
+    assert!(v.as_str().unwrap().contains("A.x"), "an accepted text is the c1f: {v}");
+}
