@@ -436,3 +436,7 @@ Every write (a setter's, an outside write, a constructor argument, the props of 
 ## 0.8.7: the property type `any`
 
 `PROP <Class>.<name>: any` declares a property that holds a value of any kind (what an expression gave: a number, text, a list, an object). docs/cliffvm.md, the list of PROP types in "A write lands on a declared property": add `any`.
+
+## 0.8.8: the peers of the fact are entities
+
+At the first turn each peer of the fact `peers` becomes the entity `Peer:<name>` with its `entry` (the launch fact wins over a stored entity), and is managed like any other: a changed `entry` replaces it, a retired entity stops it, a seat started on an erased store makes them again. The comment of `Peers::entities` and docs/graph-link.md section 18 (membrane) say so.
