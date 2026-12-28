@@ -30,7 +30,7 @@ fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 fn packs_load_in_dependency_order_then_alphabetical_and_data_files_are_not_packs() {
     let d = tmp("order");
     let app = d.join("shop.c1f");
-    put(&app, "z_base.c1f", "PACK z_base 1\nBox.zb getter: 1\n");
+    put(&app, "z_base.c1f", "PACK z_base 1\nPROP Pack.text: text\nBox.zb getter: 1\n");
     put(&app, "a_top.c1f", "PACK a_top 1\nIMPORT z_base 1\nBox.at getter: this.zb\n");
     put(&app, "c.c1f", "PACK c 1\nCrate.c getter: 1\n");
     put(&app, "m.c1f", "PACK m 1\nMug.m getter: 1\n");

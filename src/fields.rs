@@ -2210,6 +2210,27 @@ impl Fields {
         if let crate::syntax::VerbType::Ref(t) = &p.ty { if let Some(why) = ref_refusal(t, new, core) { return Some(format!("{eid}.{prop} is a {}: {why}; it was refused", p.ty.name())); } }
         Some(format!("{eid}.{prop} is {} {}: {} was refused", if matches!(p.ty, crate::syntax::VerbType::Class(_)) { "an existing" } else { "a" }, p.ty.name(), new))
     }
+    /// the refusal of a write to a property that NO class of the list declares (no `PROP`, no getter, no setter on a class of it, the root `Entity` included), None when it is
+    /// declared. The engine's own properties are never refused (the engine vocabulary `host::ENGINE_VOCAB`, the VM-provided ones).
+    pub fn undeclared_in(&self, cl: &[String], eid: &str, prop: &str, val: &J) -> Option<String> {
+        if matches!(prop, "parents" | "refused" | "outbox" | "due" | "retire" | "failed") || self.engine_props.contains(prop) || crate::vm::vm_provided(prop).is_some() || prop == crate::vm::VECTOR_PROP { return None; }
+        // the classes the engine itself makes and writes (a link's `Vm` and `LinkWrite`, a `Peer`, the counters `Stats` and `Activity`, a loaded `Pack`, the `Environment`): it declares them
+        if cl.iter().any(|c| matches!(c.as_str(), "Vm" | "LinkWrite" | "Peer" | "Stats" | "Activity" | "Pack" | "Environment")) { return None; }
+        // the effects the engine runs (`drivers::VERBS`: `Http.listen`, `Request.respond`, ...) and the slot of an adapter method (`Method.invoke`) are the engine's own
+        if prop == "invoke" && cl.iter().any(|c| c == "Method") { return None; }
+        #[cfg(feature = "store")]
+        if crate::drivers::VERBS.iter().any(|(c, v)| *v == prop && cl.iter().any(|x| x == c)) { return None; }
+        let hit = |c: &str| c.eq_ignore_ascii_case("Entity") || cl.iter().any(|x| x.eq_ignore_ascii_case(c));
+        if self.props.read().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.prop == prop && hit(&p.cls)) { return None; }
+        if self.getters.iter().any(|g| g.prop == prop && hit(&g.cls)) { return None; }
+        if self.setters.iter().any(|s| s.prop == prop && hit(&s.cls)) { return None; }
+        Some(format!("refused: {eid}.{prop} is declared by no class of the entity ({}): write a property it declares (a PROP, a getter or a setter)", cl.join(", ")))
+    }
+    /// `undeclared_in` for a loaded entity (None when it is not loaded)
+    pub fn undeclared_error(&self, core: &Core, eid: &str, prop: &str, val: &J) -> Option<String> {
+        let cl = core.docs.get(eid)?.class_names();
+        self.undeclared_in(&cl, eid, prop, val)
+    }
     fn receipt(&mut self, core: &mut Core, eid: &str, writer: &str, reason: String, refused: J, seq: &mut i64, now: f64) {
         self.last = Some(Err(reason.clone()));
         self.refusals.push(json!({"eid": eid, "prop": "", "refused": refused, "writer": writer, "reason": reason}));
@@ -2260,6 +2281,7 @@ impl Fields {
         if core.docs.get(eid).map(|e| e.props.get(prop) == Some(&new)).unwrap_or(false) { return; }   // idempotent
         // a declared property type (`PROP Class.name: type`, docs/cliffvm.md in membrane): a value of another type is refused with a receipt; a clear is always allowed
         if let Some(why) = self.prop_type_error(core, eid, prop, &new) { self.receipt(core, eid, writer, why, new, seq, now); return; }
+        if !new.is_null() && !writer.starts_with("driver:") { if let Some(why) = self.undeclared_error(core, eid, prop, &new) { self.receipt(core, eid, writer, why, new, seq, now); return; } }
         // a driver verb (`Request.send`, `Store.run`, ...) is a COMMAND, not a state: each write of it is one effect, run in write order, and the slot is consumed
         // at once. The loop check guards state that could cycle inside a cascade; two commands in one cascade (two producers sending to one stream) are both run.
         let check = check && !Self::is_driver_verb(core, eid, prop);
@@ -3218,6 +3240,22 @@ impl Fields {
         { let props: serde_json::Map<String, J> = args.iter().cloned().collect(); if self.forward(core, eid, name, &tgt, "", json!({"cls": cls, "props": props}), seq, now) { return; } }
         let mut args = args;
         self.ensure(core, &tgt, now);   // stored but not loaded: it loads, it is not created anew
+        // the arguments are writes to properties of the entity's classes: one that no class declares refuses the constructor before anything is made (the receipt is the writer's)
+        {
+            let tail = tgt.rsplit_once("::").map_or(tgt.as_str(), |(_, r)| r);
+            let own = tail.split(':').next().unwrap_or("").to_string();
+            let cl: Vec<String> = match core.docs.get(&tgt) {
+                Some(e) => e.class_names(),
+                None => match args.iter().find(|(k, v)| k == "parents" && !v.is_null()) {
+                    Some((_, p)) => { let mut l = vec![own.clone()]; l.extend(crate::vm::parent_names(p)); l }
+                    None => if own != cls { vec![own.clone(), cls.clone()] } else { vec![own.clone()] },
+                },
+            };
+            for (k, v) in &args {
+                if v.is_null() { continue; }
+                if let Some(why) = self.undeclared_in(&cl, &tgt, k, v) { self.receipt(core, eid, name, format!("{why}; nothing was created"), J::Null, seq, now); return; }
+            }
+        }
         if !core.docs.contains_key(&tgt) {
             // the class the eid names: after a namespace, up to the next colon
             let tail = tgt.rsplit_once("::").map_or(tgt.as_str(), |(_, r)| r);
@@ -3244,6 +3282,7 @@ impl Fields {
             }
         }
         let kind_stamped = args.iter().any(|(k, _)| k == "parents");
+        args.sort_by_key(|(k, _)| k != "parents");   // the class list first: the other arguments are checked against it
         for (prop, v) in args {
             if v.is_null() { continue; }
             if core.docs.get(&tgt).and_then(|e| e.props.get(&prop)).map_or(false, |old| !old.is_null()) { continue; }   // only what is unset

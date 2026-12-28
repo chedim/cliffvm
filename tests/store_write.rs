@@ -33,7 +33,7 @@ fn db() -> (std::path::PathBuf, rusqlite::Connection) {
 
 fn world(p: &std::path::Path) -> (Core, Fields) {
     let mut f = Fields::goalgraph();
-    f.set_pack("std", "PACK std 1\nStore.kind getter: 'store'\n").unwrap();
+    f.set_pack("std", "PACK std 1\nPROP Store.run: text\nPROP Store.run_rc: number\nPROP Store.run_result: object\nStore.kind getter: 'store'\n").unwrap();
     let mut c = Core::new();
     let path = p.to_str().unwrap().to_string();
     c.store = Some(Store::with_exec(&path, std::sync::Arc::new(cliffvm::sqlexec::NativeSqlExec::new(&path).unwrap())));

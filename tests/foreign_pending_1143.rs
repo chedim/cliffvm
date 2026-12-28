@@ -8,6 +8,10 @@ use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 // `reply` holds (null) while the foreign meta is pending, as the door's `mc_r_text` does; the setter on it is the door's answer
 const PACK: &str = "PACK fp 1
+PROP Box.vanswered: text
+PROP Box.answered: text
+PROP Box.spec: text
+PROP Box.go: bool
 Box.target getter: str(this.spec)
 Box.names getter: meta(this.target) if this.go == True else None
 Box.view getter: ${this.target}['view'] if this.go == True else None
@@ -70,6 +74,9 @@ fn a_foreign_read_that_the_owner_never_answers_ends_with_the_timeout_not_with_pe
 
 // the door's own chain for `entity_read` (membrane door_tools.c1f), minus the tool plumbing: a spec that names a foreign entity, its meta, a reply that is held while the meta is pending
 const DOOR: &str = "PACK fd 1
+PROP Req.respond: object
+PROP Req.args: object
+PROP Req.tool: text
 Req.spec getter: strip(str(${this.args}['spec'] or ''))
 Req.id getter: str(${this.spec}['eid']) if ${this.spec}['eid'] != None else this.spec
 Req.meta getter: meta(this.id) if this.tool == 'entity_read' else None

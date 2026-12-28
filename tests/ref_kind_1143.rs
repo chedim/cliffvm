@@ -5,7 +5,7 @@ use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const PACK: &str = "PACK rk 1\n\
+const PACK: &str = "PACK rk 1\nPROP Box.n: number\n\
 PROP Box.link: ref of number\n\
 Box.ms_ahead getter: time(2000)\n\
 Box.ms_back getter: time(-5000)\n\

@@ -97,6 +97,7 @@ fn a_read_never_fires_a_setter() {
 #[test]
 fn a_looping_setter_chain_is_refused_at_the_revisit() {
     let mut fs = Fields::goalgraph();
+    fs.set_pack("decl", "PACK decl 1\nPROP Task.side: number\nPROP Task.pong: number\n").unwrap();
     fs.setters = vec![
         OnSet { name: "side".into(), cls: "Task".into(), prop: "ping".into(), when: "x.ping >= 0".into(), writes: vec![("x".into(), "side".into(), "1".into())], ..Default::default() },
         OnSet { name: "ping".into(), cls: "Task".into(), prop: "ping".into(), when: "x.ping >= 0".into(), writes: vec![("x".into(), "pong".into(), "x.ping + 1".into())], ..Default::default() },
@@ -200,6 +201,7 @@ fn a_getter_recalculated_twice_in_a_round_is_not_refused() {
 #[test]
 fn else_branches_run_the_first_true_one_only() {
     let mut fs = Fields::goalgraph();
+    fs.set_pack("decl", "PACK decl 1\nPROP Task.grade: text\nPROP Task.legacy: number\n").unwrap();
     fs.setters = cliffvm::syntax::parse("
 Task.level on-setter grade:
   WHEN this.level >= 10: this.grade = 'high'
@@ -224,6 +226,7 @@ Task.old on-setter legacy:
 #[test]
 fn an_erroring_condition_stops_the_setter_and_never_runs_else() {
     let mut fs = Fields::goalgraph();
+    fs.set_pack("decl", "PACK decl 1\nPROP Task.ok: number\nPROP Task.a: number\nPROP Task.b: number\nPROP Task.note: text\nPROP Task.note2: text\nPROP Task.legacy: number\n").unwrap();
     fs.setters = cliffvm::syntax::parse("
 Task.level on-setter typo:
   WHEN nope == 1: this.a = 1
@@ -272,7 +275,7 @@ fn a_status_write_recounts_only_what_the_blocker_blocks() {
 #[test]
 fn a_pack_writes_and_creates_only_in_classes_it_owns_or_imports() {
     let mut fs = Fields::goalgraph();
-    fs.set_pack("dom", "PACK dom 1\nDomNode.html getter: this.text\n").unwrap();
+    fs.set_pack("dom", "PACK dom 1\nPROP DomNode.text: text\nDomNode.html getter: this.text\n").unwrap();
     fs.set_pack("inflight", "PACK inflight 1\nIMPORT goalgraph 1\nIMPORT dom 1\nTask.status on-setter row:\n  ALWAYS: ('DomNode:inflight:' + this.eid).text = this.status\n").unwrap();
     fs.set_pack("lamps", "PACK lamps 1\nLamp.power on-setter meddle:\n  ALWAYS: this.target.note = 'touched'\n").unwrap();
     let mut w = World::new(fs);

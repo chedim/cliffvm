@@ -19,6 +19,9 @@ impl Host for H {
 }
 
 const PACK: &str = "PACK web 1
+PROP Request.respond: object
+PROP Request.respond: text
+PROP Request.verify: text
 Request.reply getter:
   WHEN this.path == '/missing': {'status': 404, 'body': 'no ' + this.path}
   ELSE: {'status': 200, 'headers': {'x-seen': this.method}, 'body': 'hello ' + this.path + ' ' + this.query + ' ' + this.body}

@@ -22,6 +22,16 @@ fn open(path: &str, effects: bool) -> Host {
 }
 /// `boom` writes a value, an entity of another class, an entity it makes and a program run, then spends more steps than the budget allows; `fine` does the same and finishes.
 const PACK: &str = "PACK at 1
+PROP Box.big: list of number
+PROP Box.small: list of number
+PROP Box.c: number
+PROP Other.seen: number
+PROP Made.x: number
+PROP Box.dir: text
+PROP Store.run: object
+PROP Box.a: number
+PROP Box.b: number
+PROP Box.d: number
 Made.shown getter: this.eid
 Box.boom on-setter boom:
   WHEN this.boom == True:

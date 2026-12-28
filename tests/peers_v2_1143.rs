@@ -17,7 +17,7 @@ use graphlink_shm::Shm;
 use serde_json::{json, Map, Value as J};
 
 /// what the seat shows a peer: the classes its pack EXPORTs (no subscription: the peer is given all of them, and every change)
-const EXPORTS: &str = "PACK ex 1\nEXPORT Req\nEXPORT Msg\nEXPORT Doc\nReq.k getter: 1\nMsg.k getter: 1\nDoc.k getter: 1\n";
+const EXPORTS: &str = "PACK ex 1\nPROP LinkWrite.id: text\nPROP LinkWrite.peer: text\nPROP LinkWrite.prop: text\nPROP Doc.body: text\nPROP Doc.small: number\nPROP LinkWrite.value: number\nPROP Msg.delivered: bool\nPROP Msg.sent_by: text\nPROP Msg.text: text\nPROP Vm.link: text\nPROP Vm.peer_build: text\nPROP Vm.peer_epoch: number\nPROP Vm.peer_name: text\nEXPORT Req\nEXPORT Msg\nEXPORT Doc\nReq.k getter: 1\nMsg.k getter: 1\nDoc.k getter: 1\n";
 
 fn props(v: i64) -> Map<String, J> { let mut m = Map::new(); m.insert("v".into(), json!(v)); m }
 

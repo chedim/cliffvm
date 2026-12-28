@@ -12,7 +12,9 @@ fn tmp(tag: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     d
 }
-fn open(store: &std::path::Path) -> Host { Host::open(Options::new(Some(store.to_string_lossy().to_string()))).unwrap() }
+fn open(store: &std::path::Path) -> Host { let h = Host::open(Options::new(Some(store.to_string_lossy().to_string()))).unwrap(); declare(&h); h }
+/// the class the runs write: its properties are declared
+fn declare(h: &Host) { h.load_pack("note", "PACK note 1\nPROP Note.n: number\nPROP Note.blob: text\n").unwrap(); h.rebuild(); }
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 fn rows(store: &std::path::Path) -> std::collections::BTreeMap<String, J> {
     let db = rusqlite::Connection::open(store).unwrap();
@@ -52,7 +54,7 @@ fn three_runs_leave_every_line_in_the_stored_journal_in_order_and_a_replay_rebui
         "write Note:b.m=9", "write Note:c.n=101",
     ], "every run's lines, in the order they happened");
     // a replay of the stored journal on a fresh host ends with the entities the rows hold
-    let fresh = Host::open(Options::new(None)).unwrap();
+    let fresh = Host::open(Options::new(None)).unwrap(); declare(&fresh);
     fresh.replay(&h.journal_stored().unwrap());
     fresh.pump();
     let snap = fresh.snapshot();

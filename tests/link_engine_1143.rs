@@ -51,7 +51,7 @@ impl Vm {
     fn why(&self, eid: &str, p: &str) -> String { self.c.why.get(&(eid.to_string(), p.to_string())).map(|r| r.text()).unwrap_or_default() }
 }
 
-const PACK_ONE: &str = "PACK t 1\nLight.title getter: membrane::Setting:t.val\n";
+const PACK_ONE: &str = "PACK t 1\nPROP Seen.hit: number\nPROP Shell.open: bool\nLight.title getter: membrane::Setting:t.val\n";
 
 #[test]
 fn a_foreign_read_is_pending_and_makes_one_subscription() {
@@ -67,7 +67,7 @@ fn a_foreign_read_is_pending_and_makes_one_subscription() {
 
 #[test]
 fn two_readers_make_one_subscription() {
-    let mut v = Vm::new("p1", "PACK t 1\nLight.title getter: membrane::Setting:t.val\nLight.again getter: membrane::Setting:t.val\n");
+    let mut v = Vm::new("p1", "PACK t 1\nPROP Shell.open: bool\nLight.title getter: membrane::Setting:t.val\nLight.again getter: membrane::Setting:t.val\n");
     v.born("Light:a", json!({"x": 1}), 1.0);
     v.born("Light:b", json!({"x": 1}), 1.0);
     let (subs, _, _) = v.f.link_drain();
@@ -75,7 +75,7 @@ fn two_readers_make_one_subscription() {
     assert_eq!(v.f.link_keys().len(), 2);
 }
 
-const PACK_TOGGLE: &str = "PACK t 1\nLight.title getter: membrane::Setting:t.val if this.on else 'off'\n";
+const PACK_TOGGLE: &str = "PACK t 1\nPROP Shell.open: bool\nLight.title getter: membrane::Setting:t.val if this.on else 'off'\n";
 
 #[test]
 fn dropping_the_last_reader_unsubscribes_once_after_the_grace() {
@@ -136,7 +136,7 @@ fn pending_becomes_the_value_and_the_reader_recomputes() {
 
 #[test]
 fn a_replicas_getters_and_setters_never_run() {
-    let pack = "PACK t 1\nSetting.double getter: this.val * 2\nSetting.val on-setter hit:\n  ALWAYS:\n    Seen:x.hit = this.val\n";
+    let pack = "PACK t 1\nPROP Shell.open: bool\nPROP Seen.hit: number\nSetting.double getter: this.val * 2\nSetting.val on-setter hit:\n  ALWAYS:\n    Seen:x.hit = this.val\n";
     let mut v = Vm::new("p1", pack);
     v.born("Seen:x", json!({"hit": 0}), 1.0);
     v.born("Setting:local", json!({"val": 4}), 1.0);
@@ -152,7 +152,7 @@ fn a_replicas_getters_and_setters_never_run() {
 #[test]
 fn a_local_entity_with_a_foreign_looking_id_is_not_a_replica() {
     // the slice-1 case: the seat holds `<ns>::Page:main` written through the door; its setters run and it is read as it is
-    let mut v = Vm::new("membrane", "PACK t 1\nPage.shout getter: this.report\n");
+    let mut v = Vm::new("membrane", "PACK t 1\nPROP Shell.open: bool\nPage.shout getter: this.report\n");
     v.born("p7a::Page:main", json!({"report": "hi"}), 1.0);
     assert_eq!(v.prop("p7a::Page:main", "shout"), json!("hi"));
     assert!(v.f.link_drain().0.is_empty(), "no subscription for what the VM holds itself");
@@ -182,8 +182,8 @@ fn a_reset_announces_every_subscription_again() {
 /// A frame pipe between two engines: the subscriber's notices go to the owner, the owner answers with the values of what is subscribed. Counts the frames.
 #[test]
 fn two_engines_over_a_frame_pipe() {
-    let mut sub = Vm::new("p1", "PACK t 1\nLight.title getter: membrane::Setting:t.val\n");
-    let mut owner = Vm::new("membrane", "PACK t 1\n");
+    let mut sub = Vm::new("p1", "PACK t 1\nPROP Shell.open: bool\nLight.title getter: membrane::Setting:t.val\n");
+    let mut owner = Vm::new("membrane", "PACK t 1\nPROP Shell.open: bool\n");
     owner.born(SET, json!({"val": "one", "other": "never read"}), 1.0);
     let (mut frames_up, mut frames_down, mut rev) = (0, 0, 0.0);
     let mut subscribed: Vec<(String, String)> = vec![];
@@ -250,7 +250,7 @@ fn retiring_a_vm_retires_its_namespace() {
 #[test]
 fn the_host_has_the_same_notices() {
     let h = mem();
-    let pack = "PACK t 1\nLight.title getter: p1::Setting:t.val\n";
+    let pack = "PACK t 1\nPROP Shell.open: bool\nLight.title getter: p1::Setting:t.val\n";
     h.write("Pack:t", "text", json!(pack), "test");
     h.born("Light:a", "Light", Map::new(), "test");
     let (subs, unsubs, _) = h.link_notices();

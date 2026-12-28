@@ -30,8 +30,8 @@ fn tick_at(h: &Host, c: &Clock, t: f64) { at(c, t); h.tick(); }
 fn calls(prop: &str) -> u64 { stats::global_lifetime().iter().filter(|r| r.prop == prop).map(|r| r.calls).sum() }
 fn tmpfile(tag: &str) -> String { std::env::temp_dir().join(format!("sched-{tag}-{}-{}.sqlite3", std::process::id(), common::unique())).to_string_lossy().to_string() }
 
-fn getter_pack(prop: &str, line: &str) -> String { format!("PACK sc 1\nNote.{prop} getter:\n  this.n\n{line}\nNote.why_{prop} getter: str(why(this.armed_{prop}))\n") }
-fn setter_pack(name: &str, line: &str) -> String { format!("PACK sc 1\nNote.go on-setter {name}:\n  ALWAYS:\n    this.runs = (this.runs or 0) + 1\n{line}\nNote.why_{name} getter: str(why(this.armed_{name}))\n") }
+fn getter_pack(prop: &str, line: &str) -> String { format!("PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_ga: number\nPROP Note.fired_gz: number\nPROP Note.fired_gg: number\nPROP Note.fired_sf: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.{prop} getter:\n  this.n\n{line}\nNote.why_{prop} getter: str(why(this.armed_{prop}))\n") }
+fn setter_pack(name: &str, line: &str) -> String { format!("PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.go on-setter {name}:\n  ALWAYS:\n    this.runs = (this.runs or 0) + 1\n{line}\nNote.why_{name} getter: str(why(this.armed_{name}))\n") }
 
 #[test]
 fn a_getter_with_an_offset_runs_at_the_second_and_not_before() {
@@ -157,7 +157,7 @@ fn a_recurring_getter_runs_again_each_time() {
 #[test]
 fn a_cron_string_is_refused_with_the_reason_of_the_one_cron() {
     let c = clock();
-    let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
+    let h = seat(None, &c, "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.x getter: 1\n");
     let e = h.load_pack("sc", &setter_pack("sg", "  every 61 * * * *")).unwrap_err();
     assert!(e.contains("bad cron field minute: 61"), "{e}");
     let e = h.load_pack("sc", &setter_pack("sg", "  every @daily")).unwrap_err();
@@ -192,7 +192,7 @@ fn a_single_duration_after_every_is_a_grid_and_anything_else_is_a_cron_string() 
 #[test]
 fn before_is_refused_for_a_getter_and_for_a_setter_with_their_reasons() {
     let c = clock();
-    let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
+    let h = seat(None, &c, "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.x getter: 1\n");
     let e = h.load_pack("sc", &getter_pack("gb", "  offset 4s before this.t0")).unwrap_err();
     assert!(e.contains("reading the past is not built yet"), "{e}");
     let e = h.load_pack("sc", &setter_pack("sb2", "  offset 4s before this.t0")).unwrap_err();
@@ -202,10 +202,10 @@ fn before_is_refused_for_a_getter_and_for_a_setter_with_their_reasons() {
 #[test]
 fn a_line_that_is_not_the_last_or_not_one_is_refused() {
     let c = clock();
-    let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
+    let h = seat(None, &c, "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.x getter: 1\n");
     let e = h.load_pack("sc", &setter_pack("sh", "  every 5s\n  every 6s")).unwrap_err();
     assert!(e.contains("one schedule line"), "{e}");
-    let e = h.load_pack("sc", "PACK sc 1\nNote.go on-setter si:\n  ALWAYS:\n    this.a = 1\n  every 5s\n    this.b = 2\n").unwrap_err();
+    let e = h.load_pack("sc", "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.go on-setter si:\n  ALWAYS:\n    this.a = 1\n  every 5s\n    this.b = 2\n").unwrap_err();
     assert!(e.contains("ends the definition"), "{e}");
     let e = h.load_pack("sc", &setter_pack("sj", "  offset 4x after this.t0")).unwrap_err();
     assert!(e.contains("duration"), "{e}");
@@ -214,11 +214,11 @@ fn a_line_that_is_not_the_last_or_not_one_is_refused() {
 #[test]
 fn a_ring_of_anchors_is_refused_naming_the_ring() {
     let c = clock();
-    let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
-    let ring = "PACK sc 1\nNote.ra getter:\n  1\n  offset 2s after time(ref(this.rb))\nNote.rb getter:\n  2\n  offset 3s after time(ref(this.ra))\n";
+    let h = seat(None, &c, "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.x getter: 1\n");
+    let ring = "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.ra getter:\n  1\n  offset 2s after time(ref(this.rb))\nNote.rb getter:\n  2\n  offset 3s after time(ref(this.ra))\n";
     let e = h.load_pack("sc", ring).unwrap_err();
     assert!(e.contains("schedule ring") && e.contains("ra") && e.contains("rb"), "{e}");
-    let own = "PACK sc 1\nNote.rc getter:\n  1\n  offset 2s after time(ref(this.rc))\n";
+    let own = "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.rc getter:\n  1\n  offset 2s after time(ref(this.rc))\n";
     let e = h.load_pack("sc", own).unwrap_err();
     assert!(e.contains("schedule ring") && e.contains("rc"), "{e}");
 }
@@ -227,7 +227,7 @@ fn a_ring_of_anchors_is_refused_naming_the_ring() {
 fn a_one_shot_that_passed_while_the_seat_was_down_fails_with_its_reason_and_one_that_ran_does_not() {
     let file = tmpfile("down");
     let c = clock();
-    let pack = format!("PACK sc 1\nNote.go on-setter ran_early:\n  ALWAYS:\n    this.early = (this.early or 0) + 1\n  offset 4s after this.t0\nNote.go on-setter ran_late:\n  ALWAYS:\n    this.late = (this.late or 0) + 1\n  offset 50s after this.t0\nNote.g_down getter:\n  this.n\n  offset 50s after this.t0\n");
+    let pack = format!("PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.t1: number\nPROP Note.early: number\nPROP Note.fired_ran_early: number\nPROP Note.n: number\nPROP Note.t0: number\nNote.go on-setter ran_early:\n  ALWAYS:\n    this.early = (this.early or 0) + 1\n  offset 4s after this.t0\nNote.go on-setter ran_late:\n  ALWAYS:\n    this.late = (this.late or 0) + 1\n  offset 50s after this.t0\nNote.g_down getter:\n  this.n\n  offset 50s after this.t0\n");
     {
         let h = seat(Some(&file), &c, &pack);
         born(&h, &c, 100.0, "Note:a", json!({"n": 1, "t0": 100}));
@@ -264,8 +264,8 @@ fn a_one_shot_that_ran_is_not_failed_at_the_next_start() {
 #[test]
 fn a_lazy_getter_cannot_be_scheduled() {
     let c = clock();
-    let h = seat(None, &c, "PACK sc 1\nNote.x getter: 1\n");
-    let e = h.load_pack("sc", "PACK sc 1\nNote.lz lazy getter:\n  this.n\n  every 5s\n").unwrap_err();
+    let h = seat(None, &c, "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.x getter: 1\n");
+    let e = h.load_pack("sc", "PACK sc 1\nPROP Note.fired_sa: number\nPROP Note.fired_sb: number\nPROP Note.fired_sd: number\nPROP Note.fired_se: number\nPROP Note.fired_sf: number\nPROP Note.fired_sl: number\nPROP Note.fired_sr: number\nPROP Note.fired_sw: number\nPROP Note.fired_sx: number\nPROP Note.runs: number\nPROP Note.runs2: number\nPROP Note.fired_sk: number\nPROP Note.fired_sl2: number\nPROP Note.fired_sq: number\nPROP Note.n: number\nPROP Note.t0: number\nPROP Note.t1: number\nNote.lz lazy getter:\n  this.n\n  every 5s\n").unwrap_err();
     assert!(e.contains("lazy"), "{e}");
 }
 

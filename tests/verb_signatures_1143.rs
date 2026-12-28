@@ -24,6 +24,11 @@ fn dir() -> std::path::PathBuf {
 }
 
 const PACK: &str = "PACK sig 1
+PROP Request.stream_result: object
+PROP Request.stream: text
+PROP Store.run_rc: number
+PROP Store.run: text
+PROP Store.run_result: object
 Store.kind getter: 'store'
 Dir.kind getter: 'dir'
 Request.kind getter: 'request'
@@ -124,14 +129,14 @@ fn an_argument_of_a_class_is_an_existing_entity_that_holds_the_class() {
 #[test]
 fn a_verb_with_no_declaration_is_written_as_before() {
     let d = dir();
-    let (mut c, mut f) = world(&d, "PACK sig 1\nStore.kind getter: 'store'\n").unwrap();
+    let (mut c, mut f) = world(&d, "PACK sig 1\nPROP Store.run: text\nPROP Store.run_rc: number\nPROP Store.run_result: object\nStore.kind getter: 'store'\n").unwrap();
     store(&mut c, &mut f, "Store:n");
     put(&mut c, &mut f, "Store:n", "run", json!({"id": "w1", "sql": "select 1", "anything": 1}));
     land(&mut c, &mut f);
     assert_eq!(c.docs["Store:n"].props["run_result"]["head"], json!("this seat has no store attached"));
 }
 
-const TYPED: &str = "PACK typed 1\nPROP Box.n: number\nPROP Box.on: bool\nPROP Box.tags: list of text\nPROP Box.owner: Person\nBox.kind getter: 'box'\nPerson.kind getter: 'person'\n";
+const TYPED: &str = "PACK typed 1\nPROP Box.other: text\nPROP Box.n: number\nPROP Box.on: bool\nPROP Box.tags: list of text\nPROP Box.owner: Person\nBox.kind getter: 'box'\nPerson.kind getter: 'person'\n";
 
 fn typed_host() -> cliffvm::host::Host {
     use cliffvm::host::{Host, Options};

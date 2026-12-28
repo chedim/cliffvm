@@ -136,7 +136,7 @@ const CLS: &str = "Item.shown getter: this.eid\n";   // makes `Item` a class the
 
 #[test]
 fn an_entity_literal_on_the_left_of_a_write_creates_and_writes_it() {
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:board.status = 'open'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:board.status = 'open'\n");
     let (c, _) = run(&pack, json!({}));
     assert_eq!(c.docs["Item:board"].props["status"], json!("open"));
     assert_eq!(c.docs["Item:board"].cls, "Item");
@@ -144,7 +144,7 @@ fn an_entity_literal_on_the_left_of_a_write_creates_and_writes_it() {
 
 #[test]
 fn a_key_on_the_left_of_a_write_names_the_entity_with_an_int_or_text() {
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:board[this.n].status = 'open'\n    Item:board[this.slug].status = 'shut'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.text: text\nPROP Item.status: text\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:board[this.n].status = 'open'\n    Item:board[this.slug].status = 'shut'\n");
     let (c, _) = run(&pack, json!({"n": 3, "slug": "ann-b"}));
     assert_eq!(c.docs["Item:board:3"].props["status"], json!("open"));
     assert_eq!(c.docs["Item:board:ann-b"].props["status"], json!("shut"));
@@ -152,14 +152,14 @@ fn a_key_on_the_left_of_a_write_names_the_entity_with_an_int_or_text() {
 
 #[test]
 fn a_bad_or_null_key_creates_nothing() {
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:board[this.f].status = 'x'\n    Item:board[this.missing].status = 'x'\n    Item:board[this.l].status = 'x'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:board[this.f].status = 'x'\n    Item:board[this.missing].status = 'x'\n    Item:board[this.l].status = 'x'\n");
     let (c, _) = run(&pack, json!({"f": 1.5, "l": [1]}));
     assert!(!c.docs.keys().any(|k| k.starts_with("Item:")), "{:?}", c.docs.keys().collect::<Vec<_>>());
 }
 
 #[test]
 fn a_continued_path_on_the_left_of_a_write() {
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:message[this.n]:response.text = 'hi'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    Item:message[this.n]:response.text = 'hi'\n");
     let (c, _) = run(&pack, json!({"n": 9}));
     assert_eq!(c.docs["Item:message:9:response"].props["text"], json!("hi"));
 }
@@ -167,27 +167,27 @@ fn a_continued_path_on_the_left_of_a_write() {
 #[test]
 fn the_end_of_line_colon_of_a_condition_still_ends_it() {
     // WHEN c: stmt on one line, WHEN c: then lines, a condition ending in `]` or in a name, an entity literal inside the condition
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  WHEN this.xs[0] == 1: Item:one.status = 'a'\n  ELSE WHEN Item:board[this.n].status == 'x':\n    Item:two.status = 'b'\n  ELSE:\n    Item:three.status = 'c'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  WHEN this.xs[0] == 1: Item:one.status = 'a'\n  ELSE WHEN Item:board[this.n].status == 'x':\n    Item:two.status = 'b'\n  ELSE:\n    Item:three.status = 'c'\n");
     let (c, _) = run(&pack, json!({"xs": [1], "n": 1}));
     assert_eq!(c.docs["Item:one"].props["status"], json!("a"));
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  WHEN this.ok:\n    Item:one.status = 'a'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  WHEN this.ok:\n    Item:one.status = 'a'\n");
     let (c, _) = run(&pack, json!({"ok": true}));
     assert_eq!(c.docs["Item:one"].props["status"], json!("a"));
-    let pack = format!("PACK t 1\n{CLS}Box.ok getter WHEN this.xs[0]: True\nBox.ok getter: False\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.ok getter WHEN this.xs[0]: True\nBox.ok getter: False\n");
     let (c, _) = run(&pack, json!({"xs": [1]}));
     assert_eq!(c.docs["Box:a"].props["ok"], json!(true));
 }
 
 #[test]
 fn a_for_loop_over_entity_literals() {
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  FOR k IN [Item:a, Item:b[1]]: Item:log.seen = k\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  FOR k IN [Item:a, Item:b[1]]: Item:log.seen = k\n");
     let (c, _) = run(&pack, json!({}));
     assert!(c.docs.contains_key("Item:log"));
 }
 
 #[test]
 fn the_quoted_spellings_still_work() {
-    let pack = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    ('Item:' + this.slug).status = 'open'\n    ('Item:fixed').status = 'ok'\n");
+    let pack = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.text: text\nPROP Item.status: text\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    ('Item:' + this.slug).status = 'open'\n    ('Item:fixed').status = 'ok'\n");
     let (c, _) = run(&pack, json!({"slug": "q"}));
     assert_eq!(c.docs["Item:q"].props["status"], json!("open"));
     assert_eq!(c.docs["Item:fixed"].props["status"], json!("ok"));
@@ -195,7 +195,7 @@ fn the_quoted_spellings_still_work() {
 
 #[test]
 fn print_and_parse_round_trip_an_entity_target() {
-    let src = format!("PACK t 1\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    membrane::Chat:message[this.id]:response.text = 'x'\n    Item:board.status = this.s\n");
+    let src = format!("PACK t 1\nPROP Item.seen: object\nPROP Item.status: text\nPROP Item.text: text\n{CLS}Box.go on-setter t:\n  ALWAYS:\n    membrane::Chat:message[this.id]:response.text = 'x'\n    Item:board.status = this.s\n");
     let a = parse(&src).unwrap();
     let again = parse(&print(&a)).unwrap();
     assert_eq!(a, again);

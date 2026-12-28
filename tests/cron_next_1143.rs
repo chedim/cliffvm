@@ -15,7 +15,7 @@ fn host() -> Host {
     zone();
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("cn", "PACK cn 1\nBox.v getter: cron_next(this.s, this.a)\nBox.r getter: str(why(cron_next(this.s, this.a)))\n").unwrap();
+    h.load_pack("cn", "PACK cn 1\nPROP Box.a: number\nPROP Box.s: text\nBox.v getter: cron_next(this.s, this.a)\nBox.r getter: str(why(cron_next(this.s, this.a)))\n").unwrap();
     h.rebuild();
     h
 }

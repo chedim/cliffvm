@@ -51,7 +51,7 @@ fn n_evaluations_of_a_known_getter_are_n_counts() {
 #[test]
 fn a_setter_run_is_counted_under_its_class_and_property() {
     stats::set_on(true);
-    let (mut c, mut f, mut seq) = world("StatsB", "PACK sb 1\nStatsB.w on-setter copy:\n  ALWAYS:\n    this.z = this.w + 1\n");
+    let (mut c, mut f, mut seq) = world("StatsB", "PACK sb 1\nPROP StatsB.z: number\nStatsB.w on-setter copy:\n  ALWAYS:\n    this.z = this.w + 1\n");
     let before = row("StatsB", "w", KIND_SETTER).map_or(0, |r| r.calls);
     for i in 0..7 { poke(&mut c, &mut f, &mut seq, "StatsB:a", 5 + i, 2.0 + i as f64); }
     let r = row("StatsB", "w", KIND_SETTER).expect("the setter has a row");

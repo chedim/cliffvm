@@ -562,7 +562,7 @@ impl Host {
         if self.eng().0.is_def(eid) { return; }   // a definition exposed as an entity (#1143): read-only, dropped, not journalled
         let ts = self.now();
         // a MAPPED class's `v` is journalled COMPACT (base64 of the f16 bytes), so a replay restores the same f16 values; a refused one is a receipt, not a journal line
-        let new = match self.vector_form(eid, prop, new, ts) { Ok(n) => n, Err(()) => return };
+        let new = match self.vector_form(eid, prop, new, ts, !writer.starts_with("driver:")) { Ok(n) => n, Err(()) => return };
         self.journal_push(Line::Write { ts, writer: writer.into(), eid: eid.into(), prop: prop.into(), new: new.clone() });
         self.inject_write(ts, eid, prop, new, writer, writer);
     }
@@ -576,7 +576,7 @@ impl Host {
 
     /// An outside write of `v` to an entity of a MAPPED class, in its compact form; any other write passes as it is. A refusal (not a list of numbers, the wrong dimension) is
     /// told by a receipt on the entity (`refused`) and returns Err; the very same stored values are a no-op (Err too: nothing to do, nothing to journal).
-    fn vector_form(&self, eid: &str, prop: &str, new: J, ts: f64) -> Result<J, ()> {
+    fn vector_form(&self, eid: &str, prop: &str, new: J, ts: f64, declared_only: bool) -> Result<J, ()> {
         let declared = self.eng().1.declares_prop(prop);
         if declared { self.ensure_loaded(eid, ts); }
         let typed = if declared { let g = self.eng(); g.1.prop_type_error(&g.0, eid, prop, &new) } else { None };
@@ -586,6 +586,17 @@ impl Host {
             { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, eid, why, ts, &mut s); *seq = s; }
             self.drain_apply();
             return Err(());
+        }
+        if declared_only && !new.is_null() {
+            self.ensure_loaded(eid, ts);
+            let why = { let g = self.eng(); g.1.undeclared_error(&g.0, eid, prop, &new) };
+            if let Some(why) = why {
+                let _t = self.txn();
+                let _r = self.round_at(ts);
+                { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, eid, why, ts, &mut s); *seq = s; }
+                self.drain_apply();
+                return Err(());
+            }
         }
         if prop != crate::vm::VECTOR_PROP || self.mapped_class(eid).is_none() { return Ok(new); }
         self.ensure_loaded(eid, ts);
@@ -626,8 +637,21 @@ impl Host {
 
     fn born_plain(&self, eid: &str, cls: &str, props: Map<String, J>, writer: &str) {
         let ts = self.now();
+        // the properties of a birth are writes: the ones no class of the entity declares are not kept (a receipt on the entity each), nothing of them is journalled
+        let all = crate::vm::birth_props(cls, props.clone());
+        let cl: Vec<String> = all.get("parents").map(crate::vm::parent_names).filter(|l| !l.is_empty()).unwrap_or_else(|| vec![cls.to_string()]);
+        let mut kept = Map::new();
+        let mut refused: Vec<String> = vec![];
+        for (k, v) in props { match if v.is_null() { None } else { self.eng().1.undeclared_in(&cl, eid, &k, &v) } { Some(why) => refused.push(why), None => { kept.insert(k, v); } } }
+        let props = kept;
         self.journal_push(Line::Born { ts, writer: writer.into(), eid: eid.into(), cls: cls.into(), props: props.clone(), by: None });
         self.inject_born(ts, eid, cls, props, writer, writer, None);
+        for why in refused {
+            let _t = self.txn();
+            let _r = self.round_at(ts);
+            { let mut g = self.eng(); let (core, f, seq) = &mut *g; let mut s = *seq; f.refuse_outside(core, eid, why, ts, &mut s); *seq = s; }
+            self.drain_apply();
+        }
     }
 
     /// The cause of an entity's birth (`<entity>.born_by`): None for one that has none. A stored entity that is not loaded loads first.
@@ -645,7 +669,7 @@ impl Host {
         let _t = self.txn();
         let _r = self.round_at(ts);
         self.ensure_loaded(eid, ts);
-        let new = match self.vector_form(eid, prop, new, ts) { Ok(n) => n, Err(()) => return };   // a replayed line is compact already; the same values stored are a no-op
+        let new = match self.vector_form(eid, prop, new, ts, false) { Ok(n) => n, Err(()) => return };   // a replayed line is compact already; the same values stored are a no-op
         let row = self.vector_row(eid, prop, &new);
         self.store_prop(eid, None, prop, &row, stamp);
         if prop == "text" { self.pack_text(eid, &new); }

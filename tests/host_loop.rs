@@ -18,6 +18,7 @@ fn fake() -> u64 { NOW.with(|n| { let v = n.get(); n.set(v + STEP.with(|s| s.get
 fn use_clock(step_ms: u64) { NOW.with(|n| n.set(0)); STEP.with(|s| s.set(step_ms * MS)); expr::set_clock(Some(fake)); }
 
 const WEB: &str = "PACK web 1
+PROP Http.listen: object
 Request.reply getter:
   WHEN this.path == '/missing': {'status': 404, 'body': 'no ' + this.path}
   ELSE: {'status': 200, 'body': 'hello ' + this.path + ' ' + str(this.authed)}
@@ -28,7 +29,7 @@ Request.reply on-setter answer:
 
 fn slow() -> String {
     let items = (0..600).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-    format!("PACK t 1\nBox.slow getter: this.w + len([x for x in [{items}]])\n")
+    format!("PACK t 1\nPROP Box.w: number\nBox.slow getter: this.w + len([x for x in [{items}]])\n")
 }
 
 fn tmpfile(tag: &str) -> String {
@@ -162,7 +163,7 @@ fn a_live_run_is_journalled_outside_only_and_replays_to_the_same_state() {
 #[test]
 fn a_pack_entity_written_outside_loads_reloads_refuses_and_replays_to_the_same_packs() {
     use_clock(0);
-    let tag = |s: &str| format!("PACK mine 1\nBox.label getter: '{s}' + str(this.w)\n");
+    let tag = |s: &str| format!("PACK mine 1\nPROP Box.w: number\nBox.label getter: '{s}' + str(this.w)\n");
     let h = Host::open({ let mut o = Options::new(None); o.clock = ticking(); o }).unwrap();
     h.rebuild();
     h.born("Box:a", "Box", props(json!({"w": 1})), "person");
@@ -212,7 +213,7 @@ fn a_pack_entity_written_outside_loads_reloads_refuses_and_replays_to_the_same_p
 #[test]
 fn a_setter_retires_an_entity_by_writing_retire_true_and_a_replay_ends_the_same() {
     use_clock(0);
-    let pack = "PACK keep 1\nBox.done on-setter bye:\n  WHEN this.done == True:\n    this.retire = True\n";
+    let pack = "PACK keep 1\nPROP Box.w: number\nBox.done on-setter bye:\n  WHEN this.done == True:\n    this.retire = True\n";
     let fresh = |store: Option<String>| { let h = Host::open({ let mut o = Options::new(store); o.clock = ticking(); o.effects = false; o }).unwrap(); h.load_pack("keep", pack).unwrap(); h.rebuild(); h };
     let h = fresh(None);
     h.born("Box:a", "Box", props(json!({"w": 1})), "person");
@@ -252,7 +253,7 @@ fn retiring_an_entity_retires_what_its_path_owns_and_replays() {
 /// a setter's `<entity> = None` does the same, and a Pack entity written None unloads the pack (its getter reads as absent).
 #[test]
 fn a_plain_none_written_to_an_entity_destroys_it_by_an_outside_write_a_setter_and_for_a_pack_and_replays() {
-    let pack = "PACK keep 1\nBox.label getter: 'box'\nBox.done on-setter bye:\n  WHEN this.done == True:\n    ('Box:' + this.kid) = None\n";
+    let pack = "PACK keep 1\nPROP Box.kid: text\nBox.label getter: 'box'\nBox.done on-setter bye:\n  WHEN this.done == True:\n    ('Box:' + this.kid) = None\n";
     let mk = || { let mut o = Options::new(None); o.effects = false; let h = Host::open(o).unwrap(); h.load_pack("keep", pack).unwrap(); h.rebuild(); h };
     let h = mk();
     for e in ["Box:1", "Box:1:x", "Box:10", "Box:2"] { h.born(e, "Box", Map::new(), "person"); }

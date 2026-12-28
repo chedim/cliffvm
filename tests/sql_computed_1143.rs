@@ -14,7 +14,7 @@ fn seat(extra: &str) -> Host {
     let mut o = Options::new(Some(tmpfile("a")));
     o.effects = true;
     let h = Host::open(o).unwrap();
-    h.load_pack("p", &format!("PACK p 1\nVm.state getter: 'connected'\nProbe.r getter: {extra} if this.go != None else None\n")).unwrap();
+    h.load_pack("p", &format!("PACK p 1\nPROP Probe.go: number\nVm.state getter: 'connected'\nProbe.r getter: {extra} if this.go != None else None\n")).unwrap();
     h.rebuild();
     h.born("Vm:a", "Vm", json!({"name": "x"}).as_object().unwrap().clone(), "person");
     h.born("Probe:a", "Probe", json!({"go": 1}).as_object().unwrap().clone(), "person");

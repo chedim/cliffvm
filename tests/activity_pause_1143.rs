@@ -35,7 +35,7 @@ fn run(h: &Host, clock: &Arc<AtomicU64>, from: f64, secs: u32) {
 fn a_getter_that_reads_only_the_identity_of_the_entity_is_not_a_consumer() {
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let clock = Arc::new(AtomicU64::new(1000f64.to_bits()));
-    let h = seat("PACK sp 1\nSpy.k getter: ${'Activity:main'}['cls']\nSpy.p getter: ${'Activity:main'}['parents']\nSpy.i getter: ${'Activity:main'}['eid']\n", &clock);
+    let h = seat("PACK sp 1\nPROP Activity.at: number\nPROP Activity.other: object\nPROP Activity.total_calls: number\nPROP Activity.total_ms: number\nPROP Activity.window_s: number\nPROP Spy.on: number\nPROP Stats.at: number\nPROP Stats.life_calls: number\nPROP Stats.life_ms: number\nPROP Stats.total_calls: number\nPROP Stats.total_ms: number\nPROP Stats.window_s: number\nSpy.k getter: ${'Activity:main'}['cls']\nSpy.p getter: ${'Activity:main'}['parents']\nSpy.i getter: ${'Activity:main'}['eid']\n", &clock);
     h.get("Spy:a", "k"); h.get("Spy:a", "p"); h.get("Spy:a", "i");   // the getters ran: they read the identity of the entity
     run(&h, &clock, 1000.0, 3 * ACT_HOLD_S as u32);
     assert!(!stats::is_activity_on(), "nothing reads what it publishes: it is paused");
@@ -74,7 +74,7 @@ fn a_getter_that_reads_its_data_is_a_permanent_consumer() {
 fn a_getter_that_read_its_data_and_is_gone_before_the_tick_still_turned_it_on() {
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let clock = Arc::new(AtomicU64::new(4000f64.to_bits()));
-    let h = seat("PACK sp 1\nSpy.r getter: ${'Activity:main'}['rows'] if this.on == 1 else None\n", &clock);
+    let h = seat("PACK sp 1\nPROP Spy.on: number\nSpy.r getter: ${'Activity:main'}['rows'] if this.on == 1 else None\n", &clock);
     run(&h, &clock, 4000.0, 3);
     assert!(!stats::is_activity_on(), "unread: paused");
     at(&clock, 4004.0);

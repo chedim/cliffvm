@@ -47,7 +47,7 @@ fn retiring_a_parent_takes_its_children_and_not_its_lookalikes() {
 fn many_retired_at_once_leave_what_read_them_right() {
     let mut o = Options::new(Some(tmpfile("many"))); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("t", "PACK t 1\nRESIDENT Count\nCount.n getter: len(instances('Box'))\n").unwrap();
+    h.load_pack("t", "PACK t 1\nPROP A.n: number\nRESIDENT Count\nCount.n getter: len(instances('Box'))\n").unwrap();
     h.rebuild();
     h.born("Count:c", "Count", props(json!({})), "person");
     for i in 0..60 { h.born(&format!("Box:{i}"), "Box", props(json!({"v": i})), "person"); h.born(&format!("Box:{i}:kid"), "Box", props(json!({"v": 1})), "person"); }
@@ -61,7 +61,7 @@ fn retire_time(m: usize, reads: usize) -> std::time::Duration {
     let mut o = Options::new(Some(tmpfile("cost"))); o.effects = false;
     let h = Host::open(o).unwrap();
     let expr = (0..reads).map(|j| format!("this.p{j}")).collect::<Vec<_>>().join(" + ");
-    h.load_pack("t", &format!("PACK t 1\nBox.d getter: {expr}\n")).unwrap();
+    h.load_pack("t", &format!("PACK t 1\nPROP A.n: number\nPROP Box.p0: number\nPROP Box.p1: number\nPROP Box.p10: number\nPROP Box.p11: number\nPROP Box.p12: number\nPROP Box.p13: number\nPROP Box.p14: number\nPROP Box.p15: number\nPROP Box.p16: number\nPROP Box.p17: number\nPROP Box.p18: number\nPROP Box.p19: number\nPROP Box.p2: number\nPROP Box.p20: number\nPROP Box.p21: number\nPROP Box.p22: number\nPROP Box.p23: number\nPROP Box.p24: number\nPROP Box.p25: number\nPROP Box.p26: number\nPROP Box.p27: number\nPROP Box.p28: number\nPROP Box.p29: number\nPROP Box.p3: number\nPROP Box.p30: number\nPROP Box.p31: number\nPROP Box.p32: number\nPROP Box.p33: number\nPROP Box.p34: number\nPROP Box.p35: number\nPROP Box.p36: number\nPROP Box.p37: number\nPROP Box.p38: number\nPROP Box.p39: number\nPROP Box.p4: number\nPROP Box.p5: number\nPROP Box.p6: number\nPROP Box.p7: number\nPROP Box.p8: number\nPROP Box.p9: number\nBox.d getter: {expr}\n")).unwrap();
     h.rebuild();
     let mut p = Map::new();
     for j in 0..reads { p.insert(format!("p{j}"), json!(j)); }
@@ -83,7 +83,7 @@ fn retiring_costs_what_is_retired_not_what_the_field_remembers() {
 fn a_reader_of_a_retired_entity_recomputes_and_the_others_keep_their_value() {
     let mut o = Options::new(Some(tmpfile("readers"))); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("t", "PACK t 1\nRESIDENT Sum\nBox.d getter: this.v * 2\nSum.s getter: Box:1.v + Box:2.v\n").unwrap();
+    h.load_pack("t", "PACK t 1\nPROP A.n: number\nRESIDENT Sum\nBox.d getter: this.v * 2\nSum.s getter: Box:1.v + Box:2.v\n").unwrap();
     h.rebuild();
     for i in 0..5 { h.born(&format!("Box:{i}"), "Box", props(json!({"v": i + 10})), "person"); }
     h.born("Sum:x", "Sum", props(json!({})), "person");

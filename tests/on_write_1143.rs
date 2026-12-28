@@ -3,7 +3,7 @@
 use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
 
-const PACK: &str = "PACK p 1\nThing.v getter: this.source\nThing.v on-write save:\n  this.got = this.v\n  this.runs += 1\n";
+const PACK: &str = "PACK p 1\nPROP Thing.got: text\nPROP Thing.source: text\nPROP Thing.runs: number\nThing.v getter: this.source\nThing.v on-write save:\n  this.got = this.v\n  this.runs += 1\n";
 
 fn host(pack: &str) -> Host {
     let mut o = Options::new(None);
@@ -37,14 +37,14 @@ fn a_write_runs_the_handler_with_the_value_and_the_getter_comes_back() {
 
 #[test]
 fn a_handler_that_changes_the_source_is_followed_by_the_getter() {
-    let h = host("PACK p 1\nThing.v getter: this.source\nThing.v on-write save:\n  this.source = this.v + '!'\n");
+    let h = host("PACK p 1\nPROP Thing.source: text\nThing.v getter: this.source\nThing.v on-write save:\n  this.source = this.v + '!'\n");
     write(&h, "v", json!("n"));
     assert_eq!((h.get("Thing:x", "source"), h.get("Thing:x", "v")), (json!("n!"), json!("n!")));
 }
 
 #[test]
 fn an_on_setter_of_the_same_property_still_hears_the_getters_changes() {
-    let h = host("PACK p 1\nThing.v getter: this.source\nThing.v on-setter seen:\n  this.log += this.v\n");
+    let h = host("PACK p 1\nPROP Thing.log: text\nPROP Thing.source: text\nThing.v getter: this.source\nThing.v on-setter seen:\n  this.log += this.v\n");
     write(&h, "source", json!("b"));
     assert!(h.get("Thing:x", "log").as_str().unwrap().ends_with('b'), "{}", h.get("Thing:x", "log"));
 }

@@ -25,6 +25,7 @@ impl W {
         let mut c = Core::new();
         c.load(T.into(), "Toy".into(), Map::new(), None, 0.0);
         let mut f = Fields::goalgraph();
+        f.set_pack("toy", "PACK toy 1\nPROP Toy.lamp: text\nPROP Toy.mode: text\n").unwrap();
         if learn { f.learn = Some(Learner::new()); }
         W { c, f, seq: 0, now: 1.0 }
     }

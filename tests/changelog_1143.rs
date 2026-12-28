@@ -8,6 +8,8 @@ fn props() -> Map<String, serde_json::Value> { let mut p = Map::new(); p.insert(
 #[test]
 fn a_burst_bigger_than_the_authored_feed_loses_nothing_and_each_reader_reads_it_once() {
     let h = Host::open(Options::new(None)).unwrap();
+    h.load_pack("note", "PACK note 1\nPROP Note.a: number\n").unwrap();
+    h.rebuild();
     let (a, b) = (h.log_open(), h.log_open());
     for i in 0..10_000 { h.born(&format!("Note:{i}"), "Note", props(), "person"); }
     let got = h.log_read(a);
@@ -21,6 +23,8 @@ fn a_burst_bigger_than_the_authored_feed_loses_nothing_and_each_reader_reads_it_
 #[test]
 fn an_entity_written_many_times_is_one_entry_per_read_and_a_closed_reader_holds_nothing() {
     let h = Host::open(Options::new(None)).unwrap();
+    h.load_pack("note", "PACK note 1\nPROP Note.a: number\n").unwrap();
+    h.rebuild();
     h.born("Note:1", "Note", props(), "person");
     let (a, b) = (h.log_open(), h.log_open());
     for i in 0..50 { h.write("Note:1", "a", json!(100 + i), "person"); }

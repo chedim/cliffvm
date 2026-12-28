@@ -15,7 +15,7 @@ impl Host for H {
     fn live(&self, _: &str, _: bool) -> Option<String> { None }
 }
 
-const PACK: &str = "PACK ents 1\n\
+const PACK: &str = "PACK ents 1\nPROP Box.chosen: list of object\nPROP Box.one: list of object\nPROP Box.both: object\n\
 Box.open getter: [t for t in instances('Thing') if t.on]\n\
 Box.first getter: head([t for t in instances('Thing') if t.on], 1)\n\
 Box.names getter: [t.name for t in this.open]\n\
@@ -71,7 +71,7 @@ fn the_stored_list_follows_the_entities() {
 
 use cliffvm::vm::Write;
 
-const SETTER_PACK: &str = "PACK sets 1\nIMPORT ents 1\n\
+const SETTER_PACK: &str = "PACK sets 1\nPROP Box.chosen: list of object\nPROP Box.one: list of object\nIMPORT ents 1\n\
 Box.fill on-setter fill:\n  ALWAYS:\n    this.chosen = [t for t in instances('Thing') if t.on]\n    this.one = head([t for t in instances('Thing') if t.on], 1)\n    this.both = {'first': head([t for t in instances('Thing') if t.on], 1), 'n': 2}\n\
 Box.chosen_names getter: [t.name for t in this.chosen]\n";
 

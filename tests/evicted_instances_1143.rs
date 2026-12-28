@@ -10,6 +10,9 @@ fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 fn tmpfile() -> String { std::env::temp_dir().join(format!("evi-{}-{}.sqlite3", std::process::id(), common::unique())).to_string_lossy().to_string() }
 const MB: u64 = 1 << 20;
 const PACK: &str = "PACK evi 1
+PROP Msg.at: number
+PROP Msg.room: text
+PROP View.poke: number
 RESIDENT View
 View.n getter: len(instances('Msg')) + (this.poke or 0) * 0
 View.kind getter: len(instances('Note')) + (this.poke or 0) * 0

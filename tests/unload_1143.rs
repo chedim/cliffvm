@@ -16,6 +16,16 @@ fn open(file: &str) -> Host { let mut o = Options::new(Some(file.to_string())); 
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 const PACK: &str = "PACK probe 1
+PROP Box.touched: list of text
+PROP Probe.read: list of number
+PROP Box.unload: bool
+PROP Keep.n: number
+PROP Probe.seen: number
+PROP Box.n: number
+PROP Box.text: text
+PROP Probe.snap: object
+PROP Box.running: object
+PROP Gone.ref: object
 RESIDENT Probe
 RESIDENT Keep
 VIRTUAL Gone
@@ -85,6 +95,13 @@ fn touched_follows_reads_and_writes_is_read_only_and_reading_it_touches_nothing(
 
 // ---- no write evicts: `unload` is an ordinary property --------------------------------------------------------------------------------------------------
 const PACK_WRITES_UNLOAD: &str = "PACK evictor 1
+PROP Box.touched: list of text
+PROP Probe.read: list of number
+PROP Box.unload: bool
+PROP Keep.n: number
+PROP Probe.seen: number
+PROP Box.n: number
+PROP Box.text: text
 IMPORT probe 1
 Probe.evict on-setter evict-box:
   ALWAYS:
@@ -228,8 +245,8 @@ fn unload_many_drops_cached_lazy_entries_and_stays_fast_with_many_loaded_deps() 
     use cliffvm::fields::Fields;
     use cliffvm::vm::Core;
     let mut f = Fields::goalgraph();
-    f.set_pack("p1", "PACK p1 1\nBox.double getter: this.n * 2\nBox.solo lazy cached getter: this.n * 7\n").unwrap();
-    f.set_pack("p2", "PACK p2 1\nIMPORT p1 1\nBox.double getter: this.n * 3\n").unwrap();
+    f.set_pack("p1", "PACK p1 1\nPROP Box.touched: list of text\nPROP Probe.read: list of number\nPROP Box.unload: bool\nPROP Keep.n: number\nPROP Probe.seen: number\nPROP Box.n: number\nPROP Box.text: text\nBox.double getter: this.n * 2\nBox.solo lazy cached getter: this.n * 7\n").unwrap();
+    f.set_pack("p2", "PACK p2 1\nPROP Box.touched: list of text\nPROP Probe.read: list of number\nPROP Box.unload: bool\nPROP Keep.n: number\nPROP Probe.seen: number\nPROP Box.n: number\nPROP Box.text: text\nIMPORT p1 1\nBox.double getter: this.n * 3\n").unwrap();
     let mut c = Core::new();
     c.set_lazy(f.lazy_handle());
     for i in 0..6000 {

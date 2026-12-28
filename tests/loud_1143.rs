@@ -7,8 +7,8 @@ use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 fn host() -> Host { let mut o = Options::new(None); o.effects = false; Host::open(o).unwrap() }
 
-const OWN: &str = "PACK own 1\nCls.tag getter: 'tag'\n";
-const DRAW: &str = "PACK draw 1\nTrig.go on-setter w:\n  ALWAYS: Ghost:made.val = 1\nTrig.mk on-setter c:\n  ALWAYS: Cls:made.val = 1\nTrig.ex on-setter e:\n  ALWAYS: Ghost:old.val = 1\n";
+const OWN: &str = "PACK own 1\nPROP Ghost.val: number\nCls.tag getter: 'tag'\n";
+const DRAW: &str = "PACK draw 1\nPROP Ghost.val: number\nTrig.go on-setter w:\n  ALWAYS: Ghost:made.val = 1\nTrig.mk on-setter c:\n  ALWAYS: Cls:made.val = 1\nTrig.ex on-setter e:\n  ALWAYS: Ghost:old.val = 1\n";
 
 fn refused(h: &Host) -> String { h.get("Trig:t", "refused").as_str().unwrap_or_default().to_string() }
 

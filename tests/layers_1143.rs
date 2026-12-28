@@ -17,7 +17,7 @@ impl Host for H {
     fn live(&self, _: &str, _: bool) -> Option<String> { None }
 }
 
-const BASE: &str = "PACK base 1\nLight.word getter WHEN this.level > 0: 'on'\nLight.word getter: 'off'\nLight.glow getter: this.level * 2\n";
+const BASE: &str = "PACK base 1\nPROP Store.run_rc: number\nPROP Store.run_result: object\nPROP Box.m: text\nPROP Box.u: text\nPROP Box.w: text\nPROP Store.run: object\nLight.word getter WHEN this.level > 0: 'on'\nLight.word getter: 'off'\nLight.glow getter: this.level * 2\n";
 
 fn world(packs: &[(&str, &str)]) -> (Core, Fields) {
     let mut f = Fields::goalgraph();

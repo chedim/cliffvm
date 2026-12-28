@@ -4,7 +4,7 @@
 use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
 
-const TWO: &str = "PACK two 1\nAlpha.sa getter: 'alpha:' + str(this.n)\nBeta.sb getter: 'beta:' + str(this.n)\nAlpha.go_a on-setter run-a:\n  WHEN this.go_a == True:\n    this.did_a = True\nBeta.go_b on-setter run-b:\n  WHEN this.go_b == True:\n    this.did_b = True\n";
+const TWO: &str = "PACK two 1\nPROP alpha.did_a: bool\nPROP alpha.did_b: bool\nPROP alpha.n: number\nPROP Thing.n: number\nPROP cls.name: text\nAlpha.sa getter: 'alpha:' + str(this.n)\nBeta.sb getter: 'beta:' + str(this.n)\nAlpha.go_a on-setter run-a:\n  WHEN this.go_a == True:\n    this.did_a = True\nBeta.go_b on-setter run-b:\n  WHEN this.go_b == True:\n    this.did_b = True\n";
 
 fn fresh() -> Host {
     let mut o = Options::new(None);
@@ -40,7 +40,7 @@ fn a_parents_write_on_an_existing_entity_binds_the_getters_and_setters_of_both_k
 #[test]
 fn a_getter_on_entity_applies_to_every_entity_and_a_nearer_class_beats_it() {
     let h = Host::open({ let mut o = Options::new(None); o.effects = false; o }).unwrap();
-    h.load_pack("root", "PACK root 1\nEntity.summary getter: this.cls + ' ' + this.eid\n").unwrap();
+    h.load_pack("root", "PACK root 1\nPROP Thing.n: number\nEntity.summary getter: this.cls + ' ' + this.eid\n").unwrap();
     h.load_pack("own", "PACK own 1\nIMPORT root 1\nOwn.summary getter: 'own'\n").unwrap();
     h.rebuild();
     h.born("Thing:x", "Thing", props(json!({"n": 1})), "person");

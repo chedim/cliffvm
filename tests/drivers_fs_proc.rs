@@ -23,6 +23,9 @@ fn dir() -> std::path::PathBuf {
 }
 
 const PACK: &str = "PACK std 1
+PROP Store.run_rc: number
+PROP Store.run_result: object
+PROP Store.run: text
 File.text getter: read(this.path) if this.path else None
 File.info getter: stat(this.path) if this.path else None
 Dir.names getter: [e['name'] for e in (listdir(this.path) or [])] if this.path else []

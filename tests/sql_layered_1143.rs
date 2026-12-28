@@ -25,7 +25,7 @@ fn a_gate_layer_over_a_getter_that_asks_sql_lets_the_answer_through_when_it_open
     let mut o = Options::new(Some(tmpfile("gate")));
     o.effects = true;
     let h = Host::open(o).unwrap();
-    h.load_pack("base", "PACK base 1\nBox.rows getter: sql('SELECT ? AS n', 7) if this.on != None else None\n").unwrap();
+    h.load_pack("base", "PACK base 1\nPROP Box.on: number\nPROP Gate.open: bool\nBox.rows getter: sql('SELECT ? AS n', 7) if this.on != None else None\n").unwrap();
     h.load_pack("gate", "PACK gate 1\nIMPORT base 1\nGate.kind getter: 'gate'\nBox.rows getter:\n  WHEN ${'Gate:g'}['open'] != True: None\n").unwrap();
     h.rebuild();
     h.born("Box:0", "Box", json!({"on": 1}).as_object().unwrap().clone(), "person");

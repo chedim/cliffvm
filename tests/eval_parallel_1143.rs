@@ -9,6 +9,10 @@ use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 const PACK: &str = "PACK par 1
+PROP Log.last: text
+PROP Log.n: number
+PROP Cfg.base: number
+PROP Item.k: number
 Item.v getter: ${'Cfg:main'}['base'] * 2 + this.k
 Item.w getter: this.v + 1
 Item.size getter: len(str(this.w))

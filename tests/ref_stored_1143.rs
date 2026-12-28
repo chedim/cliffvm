@@ -4,7 +4,7 @@ use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const PACK: &str = "PACK rs 1\n\
+const PACK: &str = "PACK rs 1\nPROP Peer.n: number\nPROP Box.n: number\nPROP Box.name: text\n\
 PROP Box.link: ref of number\n\
 Box.when getter: time(this.link)\n\
 Box.go on-setter mk:\n  this.link = ref(this.n)\n";

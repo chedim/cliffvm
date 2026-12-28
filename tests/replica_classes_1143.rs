@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 const X: &str = "p7a1b2c3d::Process:x";
 // the readers read a VALUE of the replica and count the entities of a class: none reads its `parents`
-const PACK: &str = "PACK r 1\nBox.n getter: ${'p7a1b2c3d::Process:x'}['n']\nBox.seen getter: len(instances('Temporary'))\nTemporary.never getter: 'ran'\n";
+const PACK: &str = "PACK r 1\nPROP Box.k: number\nBox.n getter: ${'p7a1b2c3d::Process:x'}['n']\nBox.seen getter: len(instances('Temporary'))\nTemporary.never getter: 'ran'\n";
 
 fn seat() -> Host {
     let mut o = Options::new(None); o.effects = false;

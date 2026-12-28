@@ -17,6 +17,9 @@ fn host(pack: &str, record: bool) -> Host {
     h
 }
 const PACK: &str = "PACK rec 1
+PROP Other.echo: text
+PROP Other.seen: text
+PROP Thing.name: text
 Thing.go on-setter put:
   WHEN this.go == True and this.name != None:
     this.note = this.name + '!'

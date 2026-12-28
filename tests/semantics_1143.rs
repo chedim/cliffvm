@@ -20,7 +20,7 @@ fn born(h: &Host, eid: &str, props: J) {
 
 #[test]
 fn a_missing_property_is_a_null_that_says_absent_and_names_the_entity_and_the_property() {
-    let h = host("PACK sem 1\nBox.why getter: why(this.price)\nBox.viaprop getter: why(${this}['cost'])\n");
+    let h = host("PACK sem 1\nPROP Box.price: number\nBox.why getter: why(this.price)\nBox.viaprop getter: why(${this}['cost'])\n");
     born(&h, "Box:a", json!({}));
     let w = h.get("Box:a", "why");
     let s = w.as_str().unwrap_or_else(|| panic!("why(missing) is {w}, the help says the reason `absent`"));
@@ -42,7 +42,7 @@ fn a_missing_property_is_still_null_the_old_ways() {
 
 #[test]
 fn a_reasoned_null_in_a_list_or_a_dict_keeps_its_reason_in_an_expression_and_in_a_stored_value() {
-    let h = host("PACK sem 1\n\
+    let h = host("PACK sem 1\nPROP Box.price: number\n\
 Box.l getter: [this.price, 3]\n\
 Box.d getter: {'a': this.price, 'b': {'c': None('boom')}}\n\
 Box.in_expr getter: why([this.price][0])\n\
@@ -67,7 +67,7 @@ Box.dw2 getter: why(this.d['b']['c'])\n");
 
 #[test]
 fn str_of_a_container_shows_the_reason_of_a_null_inside_it() {
-    let h = host("PACK sem 1\nBox.l getter: [this.price, 3]\nBox.t getter: str(this.l)\nBox.t2 getter: str({'k': None('boom')})\nBox.t3 getter: str([None])\n");
+    let h = host("PACK sem 1\nPROP Watch.last_keeps: number\nPROP Keep.title: text\nBox.l getter: [this.price, 3]\nBox.t getter: str(this.l)\nBox.t2 getter: str({'k': None('boom')})\nBox.t3 getter: str([None])\n");
     born(&h, "Box:a", json!({}));
     let t = h.get("Box:a", "t");
     assert!(t.as_str().is_some_and(|x| x.contains("absent") && x.contains("price")), "{t}");
@@ -91,7 +91,7 @@ fn a_class_the_owner_declares_resident_is_counted_whole_after_a_restart_where_a_
     let file = store_file("resident");
     {
         let h = open(&file);
-        h.load_pack("plan", &format!("PACK plan 1\n{WATCH}")).unwrap();
+        h.load_pack("plan", &format!("PACK plan 1\nPROP Keep.title: text\n{WATCH}")).unwrap();
         h.rebuild();
         for i in 0..6 { h.born(&format!("Keep:k{i}"), "Keep", json!({"title": format!("t{i}")}).as_object().unwrap().clone(), "person"); }
         h.born("Watch:main", "Watch", Default::default(), "person");
@@ -115,7 +115,7 @@ fn a_class_the_owner_declares_resident_is_counted_whole_after_a_restart_where_a_
 #[test]
 fn a_write_of_the_value_a_property_holds_runs_no_setter_and_a_new_value_does() {
     // the door's `entity_write` is a setter that writes `<entity>.<prop> = <value>` (door_tools.c1f `mcp-write`): a write by the field, which changes nothing when the value is the held one
-    let h = host(&format!("PACK sem 1\n{WATCH}Door.go on-setter w:\n  ALWAYS:\n    Watch:main.snap = this.go\n"));
+    let h = host(&format!("PACK sem 1\nPROP Keep.title: text\nPROP Watch.last_keeps: number\n{WATCH}Door.go on-setter w:\n  ALWAYS:\n    Watch:main.snap = this.go\n"));
     born(&h, "Watch:main", json!({}));
     born(&h, "Door:d", json!({}));
     let keep = |i: usize| { h.born(&format!("Keep:k{i}"), "Keep", json!({"title": "t"}).as_object().unwrap().clone(), "person"); h.pump(); };

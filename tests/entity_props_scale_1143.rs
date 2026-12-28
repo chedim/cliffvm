@@ -7,6 +7,8 @@ use std::time::Instant;
 #[test]
 fn an_entity_reads_its_port_values_without_a_scan_of_everyone_elses() {
     let h = Host::open(Options::new(None)).unwrap();
+    h.load_pack("note", "PACK note 1\nPROP Note.a: number\n").unwrap();
+    h.rebuild();
     let mut p = Map::new(); p.insert("a".into(), json!(1));
     for i in 0..200 { h.born(&format!("Note:{i}"), "Note", p.clone(), "person"); }
     for i in 0..400_000 { h.provide(&format!("Port:{}", i % 50_000), &format!("p{}", i / 50_000), json!(i)); }

@@ -5,6 +5,9 @@ use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 const PACK: &str = "PACK sl 1
+PROP Q.xs: list of number
+PROP Q.load_n: number
+PROP Q.plain_n: number
 Q.gone getter: [x for x in this.xs if x > 1]
 Q.gone on-setter plain:
   WHEN len(this.gone) > 0:

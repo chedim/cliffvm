@@ -20,6 +20,10 @@ fn seat(file: Option<&str>) -> Host {
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 const PACK: &str = "PACK gt 1
+PROP Box.n: number
+PROP Box.fired: number
+PROP Thing.n: number
+PROP Thing.payload: text
 Thing.twice getter: this.n * 2
 Thing.copy getter: this.payload
 Thing.copy2 getter: [this.copy]
@@ -54,6 +58,9 @@ fn a_getter_that_follows_a_change_is_still_right_and_a_restart_computes_it_again
 }
 
 const LAZY: &str = "PACK lz 1
+PROP Box.fired: number
+PROP Box.n: number
+PROP Box.hit: number
 Box.kind getter: 'box'
 Box.go on-setter hit:
   WHEN this.kind == 'box':
@@ -79,6 +86,10 @@ fn a_setter_on_a_row_that_is_loaded_by_the_write_finds_the_getters_it_reads_comp
 }
 
 const PULL: &str = "PACK pl 1
+PROP Box.n: number
+PROP Box.fired: number
+PROP Msg.n: number
+PROP Req.seen: text
 Req.go on-setter mk:
   ALWAYS:
     Msg:m = Msg(n: 3)
@@ -101,6 +112,9 @@ fn a_getter_that_reads_a_getter_of_another_entity_is_computed_after_it_not_befor
 }
 
 const READER: &str = "PACK rd 1
+PROP Box.n: number
+PROP Box.fired: number
+PROP Reader.target: text
 Box.view getter: this.n * 2
 Reader.out getter: ${this.target}['view']
 ";
@@ -124,6 +138,8 @@ fn a_getter_that_reads_a_getter_of_a_stored_entity_gets_its_value_after_a_restar
 }
 
 const HEARD: &str = "PACK hd 1
+PROP Box.fired: number
+PROP Box.n: number
 Box.size getter: this.n * 2
 Box.size on-setter heard:
   ALWAYS:

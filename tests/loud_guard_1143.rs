@@ -11,7 +11,7 @@ fn open() -> Host { let mut o = Options::new(None); o.effects = false; Host::ope
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 // like the door's `entity_write`: the target and the property are COMPUTED, so no load-time check can tell which class is written (a literal `Probe2:y.a` is refused at once: pack trig does not import probe2)
-const TRIG: &str = "PACK trig 1\nTrig.kind getter: 'trig'\nTrig.go on-setter push:\n  ALWAYS:\n    (this.target).[this.tprop] = 'open'\n";
+const TRIG: &str = "PACK trig 1\nPROP Trig.target: text\nPROP Trig.tprop: text\nTrig.kind getter: 'trig'\nTrig.go on-setter push:\n  ALWAYS:\n    (this.target).[this.tprop] = 'open'\n";
 const FIX: &str = "PACK probe2 1\nProbe2.kind getter: 'probe2'\nProbe2.a on-setter fix:\n  WHEN this.a == 'open':\n    this.a = 'owed'\n";
 // ALWAYS conditions: both setters fire on the one write and both rewrite `a` (a WHEN on `a` would see the upper layer's rewrite and the lower setter would not even run)
 const LOWER: &str = "PACK lower 1\nProbe5.kind getter: 'p5'\nProbe5.a on-setter lowfix:\n  ALWAYS:\n    this.a = 'low'\n";

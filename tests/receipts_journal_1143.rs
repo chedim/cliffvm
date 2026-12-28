@@ -16,6 +16,8 @@ fn store() -> String {
 /// `Store.run` is the one driver verb of a stored class here; `again` runs a second statement when the first one's receipt arrives (a setter that reacts to a receipt and asks an effect),
 /// `ran` counts how many times a receipt reached a setter (the setter that runs twice is the bug this file watches for).
 const PACK: &str = "PACK rc 1
+PROP Store.ran: number
+PROP Store.run: object
 VERB Store.run(sql: text)
 Store.run_rc on-setter count:
   WHEN this.run_rc == 0:
