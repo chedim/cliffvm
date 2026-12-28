@@ -422,3 +422,38 @@ fn a_bare_name_near_a_property_offers_it() {
     let r = with_known("class A(Phase):\n    @property\n    def chat(self):\n        return 1\n\n    @property\n    def x(self):\n        return chats\n", &["args"]).unwrap_err();
     assert_eq!(r[0], "line 8, col 16: `chats`: no name chats: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>; entity('<id>') reads any other entity. Did you mean self.chat?");
 }
+
+// ---- a property written inside an id ------------------------------------------------------------------------------------------------
+
+/// the live text of 12-28 15:44 (Haiku on Memo): the property is written inside the id; the class loaded and read an entity that does not exist
+#[test]
+fn a_property_written_inside_an_entity_id_is_refused_with_the_rewrite() {
+    let r = python_to_c1f("class A(Phase):\n    @property\n    def situations(self):\n        return entity('membrane::Chat:main.unanswered')\n", &opts()).unwrap_err();
+    let r: Vec<String> = r.iter().map(render).collect();
+    assert_eq!(r, vec!["line 4, col 16: `entity('membrane::Chat:main.unanswered')`: the property is not part of the id. entity('membrane::Chat:main').unanswered reads it, entity('membrane::Chat:main').unanswered = <value> writes it.".to_string()]);
+}
+
+#[test]
+fn a_second_argument_to_entity_is_refused_with_the_assignment() {
+    let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main.report', 1)\n", &opts()).unwrap_err();
+    let r: Vec<String> = r.iter().map(render).collect();
+    assert_eq!(r, vec!["line 4, col 16: `entity('membrane::Chat:main.report', 1)`: entity() takes one id; a property is written by assignment: entity('membrane::Chat:main').report = <value>.".to_string()]);
+    let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1', 1)\n", &opts()).unwrap_err();
+    let r: Vec<String> = r.iter().map(render).collect();
+    assert_eq!(r, vec!["line 4, col 16: `entity('Box:1', 1)`: entity() takes one id; a property is written by assignment: entity('Class:key').<prop> = <value>.".to_string()]);
+}
+
+#[test]
+fn an_id_as_the_argument_of_a_setter_decorator_is_refused() {
+    let r = python_to_c1f("class A(Phase):\n    @on_set('membrane::Chat:main.unanswered')\n    def run(self, v):\n        self.x = v\n", &opts()).unwrap_err();
+    let r: Vec<String> = r.iter().map(render).collect();
+    assert_eq!(r, vec!["line 2, col 5: `@on_set('membrane::Chat:main.unanswered')`: @on_set names a property of this class, as in @on_set('situations'); an id is read in the body with entity('<id>').".to_string()]);
+}
+
+/// nothing certain is refused: a plain id, a keyed id, an id whose tail is not a name
+#[test]
+fn ids_that_are_ids_are_not_refused() {
+    c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('membrane::Chat:main').unanswered\n");
+    c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Identifier:name:abc')\n");
+    c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1.5')\n");
+}
