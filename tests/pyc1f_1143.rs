@@ -1,0 +1,319 @@
+//! The Python / c1f transpiler (docs/python-c1f.md, #1143): each mapping of the page, each refusal's words, the model's likely wrong Python,
+//! the line map back from an engine refusal, the two builtins.
+use cliffvm::expr;
+use cliffvm::pyc1f::{c1f_to_python, engine_error, python_to_c1f, render, Options};
+use cliffvm::syntax::{self, Pack};
+
+fn opts() -> Options { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)] } }
+
+fn c1f(py: &str) -> String {
+    match python_to_c1f(py, &opts()) { Ok(o) => o.c1f, Err(d) => panic!("refused: {}", d.iter().map(render).collect::<Vec<_>>().join(" | ")) }
+}
+fn pack(py: &str) -> Pack {
+    let t = c1f(py);
+    syntax::parse_full(&t).unwrap_or_else(|e| panic!("the engine refused the c1f: {e}\n{t}"))
+}
+fn refused(py: &str) -> Vec<String> {
+    match python_to_c1f(py, &opts()) { Ok(o) => panic!("accepted:\n{}", o.c1f), Err(d) => d.iter().map(render).collect() }
+}
+fn one(py: &str) -> String { let r = refused(py); assert_eq!(r.len(), 1, "{r:?}"); r.into_iter().next().unwrap() }
+/// the syntax tree of an expression, as the engine reads it
+fn e(t: &str) -> String { format!("{:?}", expr::parse(t).unwrap_or_else(|x| panic!("{t}: {x}"))) }
+fn b(t: &str) -> String { format!("{:?}", expr::parse_block(t).unwrap_or_else(|x| panic!("{t}: {x}"))) }
+
+// ---- getters -----------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_property_is_a_getter() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        return self.y + 1\n");
+    assert_eq!((p.getters.len(), p.getters[0].cls.as_str(), p.getters[0].prop.as_str()), (1, "A", "x"));
+    assert_eq!(e(&p.getters[0].parts[0].1), e("this.y + 1"));
+    assert_eq!(p.getters[0].parts[0].0, None);
+}
+
+#[test]
+fn if_elif_else_are_the_arms_of_a_getter() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        if self.k == 'a':\n            return 1\n        elif self.k == 'b':\n            return 2\n        else:\n            return 3\n");
+    let g = &p.getters[0];
+    assert_eq!(g.parts.len(), 3);
+    assert_eq!((e(g.parts[0].0.as_ref().unwrap()), e(&g.parts[0].1)), (e("this.k == 'a'"), e("1")));
+    assert_eq!((e(g.parts[1].0.as_ref().unwrap()), e(&g.parts[1].1)), (e("this.k == 'b'"), e("2")));
+    assert_eq!((g.parts[2].0.clone(), e(&g.parts[2].1)), (None, e("3")));
+}
+
+#[test]
+fn an_early_return_makes_the_rest_the_else_arm() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        if self.k == None:\n            return 0\n        return self.k + 1\n");
+    let g = &p.getters[0];
+    assert_eq!(g.parts.len(), 2);
+    assert_eq!((g.parts[1].0.clone(), e(&g.parts[1].1)), (None, e("this.k + 1")));
+}
+
+#[test]
+fn locals_before_the_value_are_a_block() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        n = len(self.items)\n        return n * 2\n");
+    assert_eq!(b(&p.getters[0].parts[0].1), b("n = len(this.items)\nn * 2"));
+}
+
+#[test]
+fn lazy_and_cached_decorate_a_property() {
+    let p = pack("class A:\n    @lazy\n    @cached\n    @property\n    def x(self):\n        return 1\n    @lazy\n    @property\n    def y(self):\n        return 2\n");
+    assert_eq!((p.getters[0].lazy, p.getters[0].cached, p.getters[1].lazy, p.getters[1].cached), (true, true, true, false));
+}
+
+#[test]
+fn a_comment_above_a_definition_is_its_doc() {
+    let p = pack("class A:\n    # what x is\n    # in two lines\n    @property\n    def x(self):\n        return 1\n");
+    assert_eq!(p.getters[0].doc, "what x is\nin two lines");
+}
+
+// ---- setters -----------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn on_set_is_a_setter_and_the_underscores_of_its_name_are_hyphens() {
+    let p = pack("class A:\n    @on_set('status')\n    def replan_task(self):\n        if self.status == 'done':\n            self.goal.replan = 'x'\n        elif self.status == 'stuck':\n            self.note = 'y'\n        else:\n            self.note = ''\n");
+    let s = &p.setters[0];
+    assert_eq!((s.cls.as_str(), s.prop.as_str(), s.name.as_str()), ("A", "status", "replan-task"));
+    assert_eq!(e(&s.when), e("this.status == 'done'"));
+    assert_eq!(s.writes, vec![("this.goal".to_string(), "replan".to_string(), "'x'".to_string())]);
+    assert_eq!((e(&s.els[0].0), s.els[0].1.len()), (e("this.status == 'stuck'"), 1));
+    assert_eq!(s.els[1].0, "True");
+}
+
+#[test]
+fn a_setter_with_no_if_is_always() {
+    let p = pack("class A:\n    @on_set('x')\n    def go(self):\n        self.y = 1\n        self.z += [2]\n");
+    let s = &p.setters[0];
+    assert_eq!(s.when, "True");
+    assert_eq!(s.writes.len(), 2);
+    assert_eq!(s.writes[1].1, "+=z");
+}
+
+#[test]
+fn the_second_parameter_of_a_setter_is_the_value_written() {
+    let p = pack("class A:\n    @on_set('report')\n    def say(self, v):\n        self.out = v['text']\n");
+    assert_eq!(e(&p.setters[0].writes[0].2), e("this.report['text']"));
+}
+
+#[test]
+fn on_write_on_append_on_load_and_a_key() {
+    let p = pack("class A:\n    @on_write('p')\n    def w(self):\n        self.q = 1\n    @on_append('p')\n    def a(self):\n        self.q = 2\n    @on_load('p')\n    def l(self):\n        self.q = 3\n    @on_write('m', key='k')\n    def kk(self):\n        self.q = k\n");
+    let f = |i: usize| (p.setters[i].on_write, p.setters[i].on_append, p.setters[i].on_load, p.setters[i].key.clone());
+    assert_eq!((f(0), f(1), f(2), f(3)), ((true, false, false, String::new()), (false, true, false, String::new()), (false, false, true, String::new()), (true, false, false, "k".into())));
+}
+
+#[test]
+fn for_locals_constructors_deaths_apply_and_super() {
+    let p = pack("class A:\n    @on_set('fresh')\n    def open_cases(self):\n        if len(self.fresh) > 0:\n            for f in self.fresh:\n                n = f['key']\n                Case('Case:' + n, kind=f['kind'], at=clock)\n                delete(entity('Old:x'))\n            apply(self.code)\n            t = eval(self.code)\n            super()\n");
+    let w = &p.setters[0].writes;
+    let kinds: Vec<&str> = w.iter().map(|x| x.0.as_str()).collect();
+    assert_eq!(kinds, vec!["FOR", "LET", "('Case:' + n)", "Old:x", "END", "APPLY", "APPLY", "SUPER"]);
+    assert_eq!(w[0].1, "f");
+    assert_eq!(w[2].1, syntax::CTOR);
+    assert_eq!(w[2].2, "Case(kind: f['kind'], at: clock)");
+    assert_eq!(w[3].1, syntax::KILL);
+}
+
+// ---- entities ----------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn entity_is_a_literal_a_keyed_literal_or_a_read_by_id() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        return [entity('membrane::Chat:main').report, entity(f'Chat:message:{self.id}:response').text, entity('Pack:' + self.k)['text'], entity(self.t).failed]\n");
+    assert_eq!(e(&p.getters[0].parts[0].1), e("[membrane::Chat:main.report, Chat:message[this.id]:response.text, ${'Pack:' + this.k}['text'], ${this.t}.failed]"));
+}
+
+#[test]
+fn an_id_with_a_minus_is_a_read_by_id() {
+    let p = pack("class A:\n    @on_set('x')\n    def go(self):\n        entity('Pin:tool-calls').v = 1\n");
+    assert_eq!(p.setters[0].writes[0].0, "${'Pin:tool-calls'}");
+}
+
+#[test]
+fn django_shaped_reads_are_instances_and_entity() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        return [Chat.objects.all(), Chat.objects.filter(done=True, kind='m'), Chat.objects.get('main').report, Chat.get('main').report]\n");
+    assert_eq!(e(&p.getters[0].parts[0].1), e("[instances('Chat'), [_e for _e in instances('Chat') if _e.done == True and _e.kind == 'm'], Chat:main.report, Chat:main.report]"));
+}
+
+// ---- types, header, schedule -------------------------------------------------------------------------------------------------------
+
+#[test]
+fn annotations_are_props() {
+    let p = pack("class A(BaseModel):\n    a: str\n    b: float\n    c: bool\n    d: dict\n    e: Any\n    f: list[str]\n    g: Ref[B]\n    h: B\n");
+    let ty: Vec<String> = p.props.iter().map(|x| format!("{}.{}:{}", x.cls, x.prop, x.ty.name())).collect();
+    assert_eq!(ty, vec!["A.a:text", "A.b:number", "A.c:bool", "A.d:object", "A.e:any", "A.f:list of text", "A.g:ref of B", "A.h:B"]);
+}
+
+#[test]
+fn the_pack_and_imports_are_derived() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        return 1\n");
+    assert_eq!((p.name.as_deref(), p.version.as_str(), p.imports.clone()), (Some("t"), "1", vec![("phase".to_string(), 1)]));
+}
+
+#[test]
+fn module_directives_keep_their_own_header() {
+    let o = Options::default();
+    let r = python_to_c1f("pack('m', '2')\nrequires('boot', 1)\nresident('A')\nvirtual('B')\nexport('C')\nnamespace('n')\nmapped('D', 'f16')\n", &o).unwrap();
+    let p = syntax::parse_full(&r.c1f).unwrap();
+    assert_eq!((p.name.as_deref(), p.version.as_str()), (Some("m"), "2"));
+    assert_eq!((p.imports.clone(), p.residents.clone(), p.virtuals.clone(), p.exports.clone(), p.ns.clone(), p.mapped.clone()),
+        (vec![("boot".to_string(), 1)], vec!["A".to_string()], vec!["B".to_string()], vec!["C".to_string()], Some("n".to_string()), vec![("D".to_string(), "f16".to_string())]));
+}
+
+#[test]
+fn schedules_are_decorators() {
+    let p = pack("class A:\n    @every('10m')\n    @property\n    def x(self):\n        return clock\n    @offset('4s', after='self.at')\n    @on_set('p')\n    def s(self):\n        self.q = 1\n    @scheduler.scheduled_job('interval', minutes=5)\n    @on_set('p')\n    def t(self):\n        self.q = 2\n    @scheduler.scheduled_job('cron', minute='0', hour='3')\n    @on_set('p')\n    def u(self):\n        self.q = 3\n    @scheduler.scheduled_job('date', run_date='self.at')\n    @on_set('p')\n    def v(self):\n        self.q = 4\n");
+    use syntax::Sched;
+    assert_eq!(p.getters[0].sched, Some(Sched::Every { secs: 600.0 }));
+    assert_eq!(p.setters[0].sched, Some(Sched::After { secs: 4.0, anchor: "this.at".into() }));
+    assert_eq!(p.setters[1].sched, Some(Sched::Every { secs: 300.0 }));
+    assert_eq!(p.setters[2].sched, Some(Sched::Cron { text: "0 3 * * *".into() }));
+    assert_eq!(p.setters[3].sched, Some(Sched::After { secs: 0.0, anchor: "this.at".into() }));
+}
+
+// ---- Python habits that work -------------------------------------------------------------------------------------------------------
+
+#[test]
+fn methods_slices_is_none_isinstance_and_f_strings_work() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        return [self.a.lower(), self.a.strip(), self.a.startswith('x'), self.a.replace('a', 'b'), ', '.join(self.l), self.d.keys(), self.d.get('k'), self.a[:5], self.l[-3:], self.a is None, self.a is not None, isinstance(self.a, Error), isinstance(self.a, (A, B)), f'n={self.n} ok']\n");
+    assert_eq!(e(&p.getters[0].parts[0].1), e("[lower(this.a), strip(this.a), startswith(this.a, 'x'), replace(this.a, 'a', 'b'), join(this.l, ', '), keys(this.d), this.d['k'], head(this.a, 5), tail(this.l, 3), this.a == None, this.a != None, this.a is Error, this.a is (A, B), 'n=' + str(this.n) + ' ok']"));
+}
+
+#[test]
+fn imports_of_the_listed_libraries_are_ignored() {
+    let p = pack("from pydantic import BaseModel, computed_field\nfrom typing import Any, Optional\nfrom django.db import transaction\nfrom apscheduler.schedulers.background import BackgroundScheduler\n\nclass A(BaseModel):\n    @computed_field\n    @property\n    def x(self) -> int:\n        return 1\n");
+    assert_eq!(p.getters.len(), 1);
+}
+
+#[test]
+fn an_unrepresentable_expression_is_carried_as_c1f_text() {
+    let p = pack("class A:\n    @property\n    def x(self):\n        return c1f(\"this.a if this.b else 1\")\n");
+    assert_eq!(p.getters[0].parts[0].1, "this.a if this.b else 1");
+}
+
+// ---- the printer -------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn c1f_is_shown_as_python() {
+    let src = "PACK t 1\nIMPORT phase 1\nPROP A.status: text\n-- the state\nA.x getter:\n  WHEN this.status == 'a': 1\n  ELSE: ${this.target}['failed'] or {}\nA.status on-setter go-now:\n  WHEN this.status == 'done':\n    this.goal.replan = 'x'\n  ELSE:\n    Case:k = Case(kind: 'a')\n";
+    let py = c1f_to_python(src).unwrap();
+    let want = "pack('t', '1')\nrequires('phase', 1)\n\nclass A:\n    status: str\n\n    # the state\n    @property\n    def x(self):\n        if self.status == 'a':\n            return 1\n        else:\n            return entity(self.target)['failed'] or {}\n\n    @on_set('status')\n    def go_now(self):\n        if self.status == 'done':\n            self.goal.replan = 'x'\n        else:\n            Case(entity('Case:k'), kind='a')\n";
+    assert_eq!(py, want);
+}
+
+#[test]
+fn what_is_shown_comes_back_the_same() {
+    let src = "PACK t 1\nPROP A.status: text\nA.x getter:\n  WHEN this.status == 'a': 1\n  ELSE: ${this.target}['failed'] or {}\nA.status on-setter go-now:\n  WHEN this.status == 'done':\n    this.goal.replan = 'x'\n  ELSE:\n    Case:k = Case(kind: 'a')\n";
+    let py = c1f_to_python(src).unwrap();
+    let back = python_to_c1f(&py, &Options::default()).unwrap();
+    assert_eq!(syntax::parse_full(&back.c1f).unwrap().setters, syntax::parse_full(src).unwrap().setters);
+}
+
+// ---- refusals: the words -----------------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_import_of_a_library_is_refused_with_what_to_use() {
+    assert_eq!(one("import datetime\n"), "line 1, col 1: `import datetime`: no module datetime is loaded. The time is clock, in seconds.");
+    assert_eq!(one("from time import sleep\n"), "line 1, col 1: `from time import sleep`: no module time is loaded. The time is clock, in seconds.");
+    assert_eq!(one("import random\n"), "line 1, col 1: `import random`: no module random is loaded. A value that differs between runs cannot be replayed: derive it from self.eid.");
+    assert_eq!(one("import os\n"), "line 1, col 1: `import os`: no module os is loaded.");
+}
+
+#[test]
+fn statements_the_engine_has_no_form_for() {
+    assert_eq!(one("class A:\n    @on_set('x')\n    def go(self):\n        while True:\n            self.y = 1\n"), "line 4, col 9: `while True:`: a while loop has no end the engine can replay. Use for x in <list>, or a getter that recomputes when what it reads changes.");
+    assert_eq!(one("class A:\n    @property\n    def x(self):\n        try:\n            return 1\n        except Exception:\n            return 2\n"), "line 4, col 9: `try:`: a failure is a value, not an exception. A getter returns Error('why'); the failure lands in failed.");
+    assert_eq!(one("class A:\n    @property\n    def x(self):\n        raise ValueError('no')\n"), "line 4, col 9: `raise ValueError('no')`: a failure is a value, not an exception. A getter returns Error('why'); the failure lands in failed.");
+    assert_eq!(one("class A:\n    @on_set('x')\n    def go(self):\n        with transaction.atomic():\n            self.y = 1\n"), "line 4, col 9: `with transaction.atomic():`: a setter's writes land together or not at all. Write the body without with.");
+    assert_eq!(one("class A:\n    @property\n    def x(self):\n        return len(lambda r: r)\n"), "line 4, col 20: `lambda r: r`: there are no function values. Use a comprehension [f(x) for x in xs], or sort_by(rows, 'key', False).");
+    assert_eq!(one("class A:\n    @on_set('x')\n    def go(self):\n        global total\n"), "line 4, col 9: `global total`: there is no module state: state is the properties of an entity. Write self.<prop>, or read a getter.");
+    assert_eq!(one("class A:\n    @property\n    async def x(self):\n        return await self.y\n"), "line 3, col 5: `async def x(self):`: nothing waits or yields. A getter recomputes when the value it reads arrives.");
+}
+
+#[test]
+fn calls_of_what_the_engine_does_not_have() {
+    let get = |body: &str| one(&format!("class A:\n    @property\n    def x(self):\n        return {body}\n"));
+    assert_eq!(get("int(self.t)"), "line 4, col 16: `int(self.t)`: no int(). num(x) reads a number from a text.");
+    assert_eq!(get("sum(self.l)"), "line 4, col 16: `sum(self.l)`: no sum(). fold(0, [acc + x for x in xs]) adds a list.");
+    assert_eq!(get("range(3)"), "line 4, col 16: `range(3)`: no range(). A for statement loops over a list.");
+    assert_eq!(get("print(1)"), "line 4, col 16: `print(1)`: no print(). A class has no output but its properties.");
+    assert_eq!(get("lowr(self.t)"), "line 4, col 16: `lowr(self.t)`: no function lowr. Did you mean lower?");
+    assert_eq!(get("zzzz(1)"), "line 4, col 16: `zzzz(1)`: no function zzzz.");
+    assert_eq!(get("self.t.title()"), "line 4, col 16: `self.t.title()`: no method title(). The engine calls functions: f(x), not x.f().");
+    assert_eq!(get("self.l.append(1)"), "line 4, col 16: `self.l.append(1)`: a value is never changed in place. self.items += [x] appends to a property; concat(xs, [x]) makes a new list.");
+    assert_eq!(get("'{}'.format(1)"), "line 4, col 16: `'{}'.format(1)`: no format(). Join texts with +, and str(x) for a value.");
+    assert_eq!(get("self.a % 2"), "line 4, col 16: `self.a % 2`: % is not an operator here. The remainder of a by b is a - Int(a / b) * b.");
+    assert_eq!(get("self.a // 2"), "line 4, col 16: `self.a // 2`: // is not an operator here. Int(a / b) drops the fraction.");
+    assert_eq!(get("self.a ** 2"), "line 4, col 16: `self.a ** 2`: ** is not an operator here. A power is a repeated product (a * a).");
+    assert_eq!(get("self.l[1:3]"), "line 4, col 16: `self.l[1:3]`: a slice is not an expression here. head(x, n) is the first n, tail(x, n) the last n.");
+    assert_eq!(get("len(self.l, key=1)"), "line 4, col 16: `len(self.l, key=1)`: arguments are positional: f(value), not f(name=value).");
+}
+
+#[test]
+fn shapes_of_a_class_the_engine_has_no_form_for() {
+    assert_eq!(one("class A:\n    n: int = 5\n"), "line 2, col 5: `n: int = 5`: a field has no default: it is set by a write. A getter gives a fixed value: @property, return it.");
+    assert_eq!(one("class A(Thing):\n    pass\n"), "line 1, col 9: `Thing`: a class has no base but Phase, BaseModel or Entity.");
+    assert_eq!(one("class A:\n    def x(self):\n        return 1\n"), "line 2, col 5: `def x(self):`: a method needs a decorator: @property for a getter, @on_set('prop') for a setter.");
+    assert_eq!(one("class A:\n    @cache\n    @property\n    def x(self):\n        return 1\n"), "line 2, col 5: `@cache`: no decorator @cache. The decorators are @property, @lazy, @cached, @on_set('prop'), @on_write('prop'), @on_append('prop'), @on_load('prop'), @every('10m'), @offset('4s', after='expr').");
+    assert_eq!(one("class A:\n    @field_validator('x')\n    def v(self):\n        self.y = 1\n"), "line 2, col 5: `@field_validator('x')`: @field_validator checks before a write and returns the value; a setter reacts after the write. Use @on_set('prop').");
+    assert_eq!(one("class A:\n    @property\n    def x(self, k):\n        return 1\n"), "line 3, col 17: `k`: a getter takes self only.");
+    assert_eq!(one("class A:\n    @on_set('x')\n    def go(self):\n        return 1\n"), "line 4, col 9: `return 1`: a setter writes; it returns nothing. Write self.<prop> = <value>.");
+    assert_eq!(one("class A:\n    @property\n    def x(self):\n        self.y = 1\n        return 1\n"), "line 4, col 9: `self.y = 1`: a getter reads; a write belongs in a setter (@on_set('prop')).");
+    assert_eq!(one("class A:\n    @property\n    def x(self):\n        if self.a:\n            if self.b:\n                return 1\n            return 2\n        return 3\n"), "line 5, col 13: `if self.b:`: an arm of a getter is one expression. Write the inner if as a if c else b.");
+    assert_eq!(one("class A:\n    @on_set('x')\n    def go(self):\n        for i in self.l:\n            if i:\n                self.y = i\n"), "line 5, col 13: `if i:`: a for body holds writes only. Filter the list: for x in [x for x in xs if c].");
+    assert_eq!(one("class A:\n    @on_set('x')\n    def go(self):\n        if self.a:\n            self.y = 1\n        self.z = 2\n"), "line 6, col 9: `self.z = 2`: an if/else ends a setter. Move what follows into each branch.");
+    assert_eq!(one("class A:\n    x: Foo[int]\n"), "line 2, col 8: `Foo[int]`: no type Foo[int]. The types are str, float, bool, dict, Any, list[T], Ref[T], or a class name.");
+}
+
+#[test]
+fn shapes_of_an_expression_the_engine_has_no_form_for() {
+    let get = |body: &str| one(&format!("class A:\n    @property\n    def x(self):\n        return {body}\n"));
+    assert_eq!(get("{1: 2}"), "line 4, col 17: `1`: a dict key is a text literal: {'name': v}.");
+    assert_eq!(get("[a for a in self.l for b in a]"), "line 4, col 16: `[a for a in self.l for b in a]`: a comprehension has one for and one if.");
+    assert_eq!(get("(a for a in self.l)"), "line 4, col 16: `(a for a in self.l)`: a generator is not a value. Write [ ... ] for a list.");
+    assert_eq!(get("{1, 2}"), "line 4, col 16: `{1, 2}`: no set. A list [a, b]; distinct(xs) drops the repeats.");
+    assert_eq!(get("(y := 1)"), "line 4, col 17: `y := 1`: no := here. Write a local on its own line.");
+}
+
+#[test]
+fn the_wrong_python_a_model_writes_gets_a_reason_at_its_place() {
+    // JavaScript shapes: the class header and the methods
+    assert_eq!(one("class ChatReply extends Phase {\n  get unanswered() { return 1; }\n}\n"), "line 1, col 18: `extends`: not valid Python: expected ':' or '(', found the name extends.");
+    assert_eq!(one("class A:\n    get x() {\n        return 1\n    }\n"), "line 2, col 9: `x`: not valid Python: expected end of line, found the name x.");
+    assert_eq!(one("class A:\n    def x(self) {\n        return 1\n    }\n"), "line 2, col 17: `{`: not valid Python: expected ':', found '{'.");
+    assert_eq!(one("class A:\n    @property\n    def x(self):\n        return 1;\n        let y = 2;\n"), "line 5, col 13: `y`: not valid Python: expected end of line, found the name y.");
+}
+
+#[test]
+fn every_refusal_of_a_text_is_reported_not_only_the_first() {
+    let r = refused("import os\nclass A:\n    @property\n    def x(self):\n        return int(1)\n");
+    assert_eq!(r.len(), 2, "{r:?}");
+}
+
+// ---- the engine's own refusal, back at the model's line -----------------------------------------------------------------------------
+
+#[test]
+fn an_engine_refusal_names_the_line_of_the_python() {
+    let py = "class A:\n    @property\n    def x(self):\n        return self.y\n\n    @property\n    def z(self):\n        return self.x +\n";
+    let r = python_to_c1f(py, &opts());
+    // the transpiler refuses the half expression itself; an engine refusal of a text it accepted is mapped by the line map
+    assert!(r.is_err());
+    let o = python_to_c1f("class A:\n    @property\n    def x(self):\n        return self.y\n\n    @property\n    def z(self):\n        return self.x\n", &opts()).unwrap();
+    let c_line = o.c1f.lines().position(|l| l.starts_with("A.z getter")).unwrap() + 1;
+    assert_eq!(o.lines[c_line - 1], 7);
+    assert_eq!(engine_error(&format!("getter A.z: line {c_line}: boom"), &o.lines), "getter A.z: line 7: boom");
+}
+
+// ---- the builtins ------------------------------------------------------------------------------------------------------------------
+
+fn ev(src: &str) -> Result<serde_json::Value, String> { cliffvm::evaluate_json(src, "{}").map(|s| serde_json::from_str(&s).unwrap()) }
+
+#[test]
+fn py_to_c1f_and_c1f_to_py_are_builtins() {
+    assert!(expr::RESERVED.contains(&"py_to_c1f") && expr::RESERVED.contains(&"c1f_to_py"));
+    let v = ev("py_to_c1f('class A:\\n    @property\\n    def x(self):\\n        return 1\\n')").unwrap();
+    assert!(v.as_str().unwrap().contains("A.x getter"), "{v}");
+    let v = ev("c1f_to_py('A.x getter: 1\\n')").unwrap();
+    assert!(v.as_str().unwrap().contains("def x(self):"), "{v}");
+    let e = ev("py_to_c1f('import os\\n')").unwrap_err();
+    assert!(e.contains("line 1, col 1: `import os`: no module os is loaded."), "{e}");
+}
