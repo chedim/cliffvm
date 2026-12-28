@@ -65,7 +65,12 @@ fn every_shipped_pack_makes_the_round_trip() {
     // the host's own functions (a peer's walk, grep, ...): every lowercase name the packs call
     let mut functions: Vec<String> = vec![];
     for f in &fs { let s = std::fs::read_to_string(f).unwrap(); let b = s.as_bytes(); let mut i = 0; while i < b.len() { if b[i] == b'(' && i > 0 && (b[i - 1].is_ascii_lowercase() || b[i - 1] == b'_') { let mut j = i; while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') { j -= 1; } if j == 0 || b[j - 1] != b'.' { let n = s[j..i].to_string(); if !functions.contains(&n) { functions.push(n); } } } i += 1; } }
-    let opts = cliffvm::pyc1f::Options { functions, ..Default::default() };
+    // the known names: every name that appears in the packs (many shipped properties are stored ones, written by another pack or the door, that no getter, setter or PROP line declares), so the
+    // round trip tests the structure and never a name; what the check refuses is tested in pyc1f_1143.rs
+    let mut known: Vec<String> = vec![];
+    for f in &fs { let s = std::fs::read_to_string(f).unwrap(); let mut w = String::new(); for c in s.chars().chain(std::iter::once(' ')) { if c.is_alphanumeric() || c == '_' || c == '-' { w.push(c); } else { if !w.is_empty() { known.push(std::mem::take(&mut w)); } } } }
+    known.sort(); known.dedup();
+    let opts = cliffvm::pyc1f::Options { functions, known: Some(known), ..Default::default() };
     let (mut ok, mut bad, mut classes, mut defs) = (0, vec![], 0usize, 0usize);
     for f in &fs {
         let src = std::fs::read_to_string(f).unwrap();

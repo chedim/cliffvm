@@ -340,9 +340,10 @@ fn without_known_a_name_is_not_checked() {
 fn a_property_that_is_an_id_text_is_not_an_entity() {
     let py = "class A(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def n(self):\n        return len(self.chat.unanswered)\n";
     let r = refused(py);
-    assert_eq!(r, vec!["line 8, col 20: `self.chat`: self.chat is a text, not an entity. entity(self.chat).unanswered reads the entity.".to_string()]);
+    assert_eq!(r, vec!["line 8, col 20: `self.chat`: self.chat is a text, not an entity. entity(self.chat).unanswered is the entity's property.".to_string()]);
+    // a WRITE to it is the c1f form `(this.chat).report = v`: the target text names the entity (the shipped mentions pack writes `(this.ask_fetch).send`)
     let w = "class A(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @on_set('situations')\n    def run(self):\n        self.chat.report = {'text': 'x'}\n";
-    assert_eq!(refused(w), vec!["line 8, col 9: `self.chat`: self.chat is a text, not an entity. entity(self.chat).report reads the entity.".to_string()]);
+    assert!(python_to_c1f(w, &opts()).is_ok());
     // the entity read of the text is the form that works; a text that is no id is nobody's mistake
     let ok = "class A(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def n(self):\n        return len(entity(self.chat).unanswered)\n";
     assert!(python_to_c1f(ok, &opts()).is_ok());

@@ -121,3 +121,20 @@ fn edit(a: &str, b: &str) -> usize {
     }
     d[b.len()]
 }
+
+/// the nearest known names for a property written that nothing defines: a few edits away, or one the written name starts with or is the start of (`chat_ref`: `chat`)
+pub fn near_names(n: &str, names: &[&str]) -> Vec<String> {
+    let max = (n.chars().count() / 4).max(1);
+    let mut v: Vec<(usize, &str)> = names.iter().filter(|k| k.chars().next().map_or(false, |c| c.is_lowercase()))
+        .filter_map(|k| { let d = edit(n, k); let pre = k.len() >= 3 && (n.starts_with(*k) || k.starts_with(n)); (d <= max || pre).then_some((if pre { 0 } else { d }, *k)) }).collect();
+    v.sort();
+    v.dedup();
+    v.into_iter().take(3).map(|x| x.1.to_string()).collect()
+}
+
+pub fn unknown_property(n: &str, near: &[String]) -> String {
+    let base = format!("no property {n}: nothing in this class or its bases defines it.");
+    if near.is_empty() { base } else { format!("{base} Did you mean {}?", near.join(", ")) }
+}
+
+pub fn text_entity(x: &str, n: &str) -> String { format!("self.{x} is a text, not an entity. entity(self.{x}).{n} is the entity's property.") }

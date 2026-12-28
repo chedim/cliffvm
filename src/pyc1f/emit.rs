@@ -63,7 +63,9 @@ const KINDS: [&str; 8] = ["Int", "Float", "Num", "Text", "Bool", "List", "Dict",
 
 struct Cx { subst: Option<(String, String)>, bound: Vec<String>, depth: usize }
 
-pub struct Em<'a> { pub src: &'a str, pub diags: Vec<Diag>, pub out: Vec<Line>, pub m: &'a Module, pub functions: &'a [String] }
+/// `known`: the properties of the classes the model's class extends, as the host lists them (None: `self.<name>` is not checked); `own`: the names the class being read defines;
+/// `ids`: its properties whose getter returns one id text (`'membrane::Chat:main'`), which is a text and no entity
+pub struct Em<'a> { pub src: &'a str, pub diags: Vec<Diag>, pub out: Vec<Line>, pub m: &'a Module, pub functions: &'a [String], pub known: Option<&'a [String]>, pub own: Vec<String>, pub ids: Vec<String> }
 
 type X = Option<(String, u8)>;   // the c1f text and its precedence: 0 conditional, 1 or, 2 and, 3 not, 4 comparison, 5 + -, 6 * /, 7 unary minus, 8 atom
 
@@ -81,6 +83,23 @@ impl<'a> Em<'a> {
         if n == "self" { return "this".into(); }
         if let Some((p, prop)) = &cx.subst { if n == p && !cx.bound.iter().any(|b| b == n) { return format!("this.{prop}"); } }
         c1f_name(n)
+    }
+
+    /// `self.<n>` is a name the class, its bases or the VM define; a READ `self.<x>.<n>` of a property of an id text is refused (a write to it is the c1f form `(this.x).n = v`: the target is the entity the text names)
+    fn self_name_ok(&mut self, e: &E, b: &E, n: &str, read: bool) -> bool {
+        match &b.k {
+            K::Name(s) if s == "self" => {
+                let Some(known) = self.known else { return true };
+                let c = c1f_name(n);
+                if self.own.iter().chain(known.iter()).any(|k| k == n || *k == c) || crate::vm::vm_provided(&c).is_some() { return true; }
+                let names: Vec<&str> = self.own.iter().chain(known.iter()).map(String::as_str).collect();
+                let near = words::near_names(n, &names);
+                self.refuse(e.s, e.e, words::unknown_property(n, &near));
+                false
+            }
+            K::Attr(i, x) if read && matches!(&i.k, K::Name(s) if s == "self") && self.ids.iter().any(|y| y == x) => { self.refuse(b.s, b.e, words::text_entity(x, n)); false }
+            _ => true,
+        }
     }
 
     fn ex(&mut self, e: &E, cx: &mut Cx) -> X {
@@ -113,6 +132,7 @@ impl<'a> Em<'a> {
                 if ok { Some((format!("{{{}}}", o.join(", ")), 8)) } else { None }
             }
             K::Attr(b, n) => {
+                if !self.self_name_ok(e, b, n, true) { return None; }
                 let bx = self.ex(b, cx)?;
                 Some((format!("{}.{}", wrap(bx, 8), c1f_name(n)), 8))
             }
@@ -388,6 +408,20 @@ impl<'a> Em<'a> {
     fn class(&mut self, c: &Class, st: &St) {
         for b in &c.bases { if !matches!(&b.k, K::Name(n) if ["Phase", "BaseModel", "Entity", "object"].contains(&n.as_str())) { self.refuse(b.s, b.e, words::base()); } }
         let cls = c.name.clone();
+        self.own.clear();
+        self.ids.clear();
+        for s in &c.body {
+            match &s.k {
+                SK::Ann(t, ..) => { if let K::Name(p) = &t.k { self.own.push(p.clone()); } }
+                SK::Def(d) => {
+                    self.own.push(d.name.clone());
+                    for dec in &d.decs { if let K::Call(f, a, _) = &dec.k { if matches!(&f.k, K::Name(n) if n.starts_with("on_")) { if let Some(E { k: K::Str(p), .. }) = a.first() { self.own.push(p.clone()); } } } }
+                    let body: Vec<&St> = d.body.iter().filter(|x| !matches!(&x.k, SK::Pass | SK::Expr(E { k: K::Str(_), .. }))).collect();
+                    if let [St { k: SK::Return(Some(E { k: K::Str(v), .. })), .. }] = body.as_slice() { if is_entity_literal(v) { self.ids.push(d.name.clone()); } }
+                }
+                _ => {}
+            }
+        }
         for s in &c.body {
             match &s.k {
                 SK::Pass | SK::Expr(E { k: K::Str(_), .. }) => {}
@@ -508,7 +542,7 @@ impl<'a> Em<'a> {
     /// an expression written inside a text (a schedule's anchor): Python, read as such; its refusals are reported at the decorator
     fn sub_expr(&mut self, text: &str, dec: &E) -> Option<String> {
         let (e, mut diags) = super::parse::parse_expr_text(text);
-        let mut sub = Em { src: text, diags: vec![], out: vec![], m: self.m, functions: self.functions };
+        let mut sub = Em { src: text, diags: vec![], out: vec![], m: self.m, functions: self.functions, known: self.known, own: self.own.clone(), ids: self.ids.clone() };
         let mut cx = Cx { subst: None, bound: vec![], depth: 0 };
         let r = match &e { Some(e) => sub.ex(e, &mut cx), None => None };
         diags.append(&mut sub.diags);
@@ -666,7 +700,7 @@ impl<'a> Em<'a> {
                     let Some(val) = self.ex(v, cx) else { continue };
                     match &t.k {
                         K::Name(n) => { cx.bound.push(n.clone()); out.push((format!("{pad}{} = {}", c1f_name(n), val.0), line)); }
-                        K::Attr(b, f) => { let Some(bt) = self.ex(b, cx) else { continue }; out.push((format!("{pad}{}.{} = {}", wrap(bt, 8), c1f_name(f), val.0), line)); }
+                        K::Attr(b, f) => { if !self.self_name_ok(t, b, f, false) { continue; } let Some(bt) = self.ex(b, cx) else { continue }; out.push((format!("{pad}{}.{} = {}", wrap(bt, 8), c1f_name(f), val.0), line)); }
                         K::Index(b, i) => match &i.k {
                             K::Str(k) if k.chars().all(|c| name_char(c) || c == '-') && !k.is_empty() => { let Some(bt) = self.ex(b, cx) else { continue }; out.push((format!("{pad}{}.{} = {}", wrap(bt, 8), k, val.0), line)); }
                             _ => { let (Some(bt), Some(kt)) = (self.ex(b, cx), self.ex(i, cx)) else { continue }; out.push((format!("{pad}{}.[{}] = {}", wrap(bt, 8), kt.0, val.0), line)); }
@@ -677,6 +711,7 @@ impl<'a> Em<'a> {
                 SK::Aug(t, op, v) => {
                     if *op != "+" { self.refuse(st.s, st.e, words::aug(op)); continue; }
                     let K::Attr(b, f) = &t.k else { self.refuse(t.s, t.e, words::target()); continue };
+                    if !self.self_name_ok(t, b, f, false) { continue; }
                     let (Some(bt), Some(val)) = (self.ex(b, cx), self.ex(v, cx)) else { continue };
                     out.push((format!("{pad}{}.{} += {}", wrap(bt, 8), c1f_name(f), val.0), line));
                 }
