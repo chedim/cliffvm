@@ -317,3 +317,14 @@ fn py_to_c1f_and_c1f_to_py_are_builtins() {
     let e = ev("py_to_c1f('import os\\n')").unwrap_err();
     assert!(e.contains("line 1, col 1: `import os`: no module os is loaded."), "{e}");
 }
+
+#[test]
+fn py_error_gives_an_engine_refusal_the_line_of_the_python() {
+    assert!(expr::RESERVED.contains(&"py_error"));
+    // the second annotation is line 3 of the Python; the seat wrote 5 lines (PACK and IMPORTs) before the c1f, whose second line is the engine's line 7
+    let v = ev("py_error('class Bad(Phase):\\n    reply: str\\n    reply: str\\n', 'pack bad: line 7: PROP Bad.reply is declared twice', 5)").unwrap();
+    assert_eq!(v.as_str().unwrap(), "pack bad: line 3: PROP Bad.reply is declared twice");
+    // a line the seat wrote itself stays as the engine said it
+    let v = ev("py_error('class Bad(Phase):\\n    reply: str\\n', 'pack bad: line 2: unknown pack', 5)").unwrap();
+    assert_eq!(v.as_str().unwrap(), "pack bad: line 2: unknown pack");
+}

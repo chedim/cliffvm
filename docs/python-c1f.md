@@ -13,7 +13,7 @@ c1f stays the engine's language and the packs stay c1f. The transpiler sits in f
 | `pyc1f::render(&Diag)` | one refusal | the one-line text the model reads |
 | `pyc1f::engine_error(msg, &lines)` | an engine refusal of the c1f (`line N: ...`) | the same text with `line N` of the model's Python |
 
-Builtins for packs: `py_to_c1f(text)` (the c1f text, or an `Error` whose reason is the rendered refusals, one per line) and `c1f_to_py(text)`.
+Builtins for packs: `py_to_c1f(text)` (the c1f text, or an `Error` whose reason is the rendered refusals, one per line) and `c1f_to_py(text)`. A third, `py_error(python, message, header)`, is `engine_error` for a pack that writes the c1f it made behind `header` lines of its own (`PACK`, `IMPORT`): the engine's refusal `message` with each `line N` the line of the Python.
 
 `Options { pack, version, imports }`: when `pack` is set the transpiler writes the `PACK <name> <version>` and `IMPORT <pack> <major>` lines; the model's text never carries them. A Python text that carries the module-level directives below keeps its own.
 
