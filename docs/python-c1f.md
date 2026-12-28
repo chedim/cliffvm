@@ -1,0 +1,89 @@
+# Python and c1f: a two-way transpiler (#1143)
+
+Status: **built in `src/pyc1f.rs`**. Operator, 2026-12-28: "build a 2-way python/cliff transpiler ... mapping c1f onto python features ... in front of the model and transpile model's python into c1f as you go ... properly indicate reasoned compilation errors".
+
+c1f stays the engine's language and the packs stay c1f. The transpiler sits in front of the model: what the model is SHOWN (a getter, a setter, a class, a case source) is `c1f_to_python`, what the model WRITES is Python, and `python_to_c1f` makes the c1f text the engine loads. Rust is only the host; the behaviour is the mapping below.
+
+## The two functions
+
+| function | in | out |
+|---|---|---|
+| `pyc1f::c1f_to_python(src)` | a pack's c1f text | Python text; `Err` when the c1f does not parse |
+| `pyc1f::python_to_c1f(src, &Options)` | Python text | `Out { c1f, lines }` (`lines[i]` is the Python line of c1f line `i + 1`, 0 for a derived line), or the list of `Diag`s |
+| `pyc1f::render(&Diag)` | one refusal | the one-line text the model reads |
+| `pyc1f::engine_error(msg, &lines)` | an engine refusal of the c1f (`line N: ...`) | the same text with `line N` of the model's Python |
+
+Builtins for packs: `py_to_c1f(text)` (the c1f text, or an `Error` whose reason is the rendered refusals, one per line) and `c1f_to_py(text)`.
+
+`Options { pack, version, imports }`: when `pack` is set the transpiler writes the `PACK <name> <version>` and `IMPORT <pack> <major>` lines; the model's text never carries them. A Python text that carries the module-level directives below keeps its own.
+
+## Parser
+
+A small hand-written parser of the Python subset below, not a crate. Reasons: every refusal must be in the transpiler's own words with the position in the model's text, a crate gives a syntax tree for all of Python that has to be refused node by node anyway, and it adds no dependency to the engine or the wasm build. (A Rust Python parser crate was not tried.)
+
+## What maps to what
+
+A **module** is one pack. A **class** is a block of one pack's definitions of a class; a class may be opened again, and the transpiler keeps the order.
+
+| c1f | Python |
+|---|---|
+| `Class.prop getter: e` | `@property` `def prop(self): return e` (`@computed_field` is the same) |
+| getter arms `WHEN c: a` / `ELSE WHEN c: b` / `ELSE: d` | `if c: return a` / `elif c: return b` / `else: return d`; `if c: return a` then more statements: the rest is the `else` arm |
+| a getter block: `name = e` lines, then the value | `name = e` statements, then `return value` |
+| `X.f lazy getter:` / `lazy cached` | `@lazy` / `@lazy` `@cached` above `@property` |
+| `Class.prop on-setter name:` | `@on_set('prop')` `def name(self): ...` (`-` in the name is `_`) |
+| `on-write` / `on-append` / `on-load` | `@on_write('prop')` / `@on_append('prop')` / `@on_load('prop')`; `Class.prop[k] on-write`: `@on_write('prop', key='k')` |
+| the value written to `prop` in a setter | `self.prop`; a second parameter `def name(self, v)` is `v` = `self.prop` |
+| `WHEN c:` / `ELSE WHEN c:` / `ELSE:` / `ALWAYS:` | `if c:` / `elif c:` / `else:` / the statements of the function body |
+| `this` | `self` |
+| `target.field = e` | `target.field = e` |
+| `target.field += e` | `target.field += e` |
+| `name = e` (a local) | `name = e` |
+| `FOR v IN list:` | `for v in list:` (the body is writes) |
+| `Goal:board`, `membrane::Chat:main` (entity literal) | `entity('Goal:board')`, `entity('membrane::Chat:main')` |
+| `Chat:message[id]:response` | `entity(f'Chat:message:{id}:response')` |
+| `${expr}` | `entity(expr)`; `${e}['p']` is `entity(e)['p']`, `${e}.p` is `entity(e).p` |
+| `<id> = Class(a: 1)` | `Class(<id>, a=1)` as a statement; the first argument is the identity |
+| `<id> = None` (a death) | `delete(<id>)` |
+| `APPLY e` | `apply(e)`; `t = eval(e)` stays `t = eval(e)` |
+| `super` | `super()` |
+| `membrane::llm.call = e` | `llm_call(e)` |
+| `PROP Class.name: type` | in `class Class:` the annotation `name: type` (text `str`, number `float`, bool `bool`, object `dict`, any `Any`, `list of T` `list[T]`, `ref of T` `Ref[T]`, a class its name) |
+| `PACK`, `IMPORT`, `NS`, `EXPORT`, `RESIDENT`, `VIRTUAL`, `MAPPED`, `VERB` | module-level calls `pack("n", "1")`, `requires("pack", 1)`, `namespace("n")`, `export("C")`, `resident("C")`, `virtual("C")`, `mapped("C", "f16")`, `verb("Class.verb(args)")`; the model writes none of them |
+| `offset 4s after e` | `@offset('4s', after='e')`; `every 10m` and `every <cron>`: `@every('10m')`; the APScheduler forms `@scheduler.scheduled_job('interval', minutes=10)`, `('cron', minute='0', hour='3')`, `('date', run_date='e')` are the same lines |
+| `-- text` above a definition (its doc) | `# text` above it |
+| `X if c else Y`, `[e for v in l if c]`, `and or not`, `in`, `not in`, comparisons, `+ - * /`, dict and list literals | the same |
+| `x == None` | `x == None` (`x is None` is accepted and written `== None`) |
+| `x is Error`, `x is (A, B)`, `x is not K` | the same; `isinstance(x, K)` is accepted |
+| `f(a, b)` of an engine function | the same, positional |
+| an expression the printer cannot show (a `match` pattern, a block nested in an expression) | `c1f('<the expression as c1f text>')` |
+
+Names that are Python keywords get a trailing `_` (`from_`); the transpiler removes it.
+
+### Python habits that work
+
+`x.lower()` is `lower(x)`; the methods `strip`, `startswith`, `endswith`, `replace`, `keys`, `get` (a dict read) and `sep.join(xs)` (`join(xs, sep)`) likewise. `x[:n]` is `head(x, n)` and `x[-n:]` is `tail(x, n)`. `x is None` is `x == None`. `isinstance(x, K)` is `x is K`. An f-string is the `+` of its texts and `str(...)` of its holes. Django-shaped reads: `Class.objects.all()` is `instances('Class')`; `Class.objects.filter(a=1, b=2)` is `[_e for _e in instances('Class') if _e.a == 1 and _e.b == 2]`; `Class.objects.get('k')` and `Class.get('k')` are `entity('Class:k')`. Imports of the modules in the list below are accepted and ignored.
+
+### The technology list the prompt may carry (the operator approves its words)
+
+`Pydantic, Django ORM, APScheduler`
+
+## What is refused, and how it is said
+
+Every refusal is `line L, col C: `<what was written>`: <why>. <the rewrite that works>`. The position is in the model's Python. The words are terse and factual; they are the only teaching. The classes:
+
+1. an import of anything but the listed modules (`datetime`, `time`: `clock` is the time in seconds; `random`, `uuid`: a replay must give the same value);
+2. `while`, `try`, `raise`, `with`, `lambda`, `global`, `nonlocal`, `async`, `await`, `yield`, `del`, `assert`, `break`, `continue`, `match`, a nested `def` or `class`;
+3. a call of a name the engine has no function for (the nearest names), of `print`, `open`, `input`, `exec`, and the Python builtins that have an engine form (`int` `float` `sum` `sorted` `range` `any` `all` `map` `filter` `enumerate` `zip` `set` `type`);
+4. a method that is not mapped (`x.title()`), `.append(...)` and the other mutations, `.format(...)`, `%`, `//`, `**`, a general slice;
+5. a field with a default, a class base other than `Phase`, `BaseModel` or `Entity`, a getter with a parameter, a setter whose second parameter is not the one written value, a `return` in a setter, a write in a getter, a nested `if` in a getter arm, an `if` inside a `for`, statements after an `if`/`else` in a setter, a `def` without a decorator, an unknown decorator, `@field_validator` (it checks before the write and returns the value; a setter reacts after the write: `@on_set`);
+6. a dict key that is not a text literal, a tuple assignment, a chained assignment, a comprehension with two `for`, a generator expression, a set, a dict comprehension, a walrus, a starred argument, a keyword argument on an engine function (arguments are positional);
+7. an engine refusal of the c1f the transpiler made: its message, with `line N` of the Python (`engine_error`).
+
+The exact texts are in `pyc1f::WORDS` and are listed in the report of #1143 for the operator.
+
+## Round trip
+
+`c1f -> Python -> c1f` over every pack of `membrane/packs` and `membrane/apps` is the test `tests/pyc1f_corpus_1143.rs`: the packs are parsed (`syntax::parse_full`) before and after and compared field by field, each expression through the engine's own parser (`expr::parse`, the syntax tree compared, an entity literal and a `${'<same text>'}` read being the same read). What differs is listed here, with the reason.
+
+(filled from the test run, see the end of this page)
