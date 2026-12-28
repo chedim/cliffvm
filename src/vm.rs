@@ -1105,18 +1105,23 @@ impl Core {
         if !scratch { self.evicted.insert(eid.to_string(), (cls.clone(), parents)); }
         self.seen.remove(eid);
         self.state.remove(eid);
+        self.forget_evaluations(eid);
+        self.unloaded.insert(eid.to_string(), cls);
+        true
+    }
+
+    /// What the engine remembers of an entity's last evaluations (the reasons of its null getters, its null marks, its locals, what its getters read) leaves with the entity: by an unload
+    /// and by a destroy alike (a destroyed one left them behind for ever: a web request is an entity retired once answered, and each left ~500 rows, the memory of Memo grew with every request).
+    fn forget_evaluations(&mut self, eid: &str) {
         let lo = (eid.to_string(), String::new());
         let keys: Vec<(String, String)> = self.why.range(lo.clone()..).take_while(|(k, _)| k.0 == eid).map(|(k, _)| k.clone()).collect();
         for k in keys { self.why.remove(&k); }
         let keys: Vec<(String, String)> = self.nulled.range(lo.clone()..).take_while(|(e, _)| e == eid).cloned().collect();
         for k in keys { self.nulled.remove(&k); }
-        let keys: Vec<(String, String)> = self.locals.range(lo..).take_while(|(k, _)| k.0 == eid).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<(String, String)> = self.locals.range(lo.clone()..).take_while(|(k, _)| k.0 == eid).map(|(k, _)| k.clone()).collect();
         for k in keys { self.locals.remove(&k); }
-        let lo = (eid.to_string(), String::new());
         let keys: Vec<(String, String)> = self.getter_reads.range(lo..).take_while(|(k, _)| k.0 == eid).map(|(k, _)| k.clone()).collect();
         for k in keys { self.getter_reads.remove(&k); }
-        self.unloaded.insert(eid.to_string(), cls);
-        true
     }
 
     fn eids(&self) -> Vec<String> {
@@ -1132,6 +1137,7 @@ impl Core {
                 self.remove(&w.eid);
                 self.seen.remove(&w.eid);
                 self.state.remove(&w.eid);
+                self.forget_evaluations(&w.eid);
             } else if let Some((cls, props, pos)) = born {
                 let keys: Vec<String> = props.keys().cloned().collect();
                 self.load(w.eid.clone(), cls, props, pos, now);
@@ -2196,9 +2202,11 @@ impl Core {
         v.push(("core.locals".into(), self.locals.len() as u64, self.locals.iter().map(|((a, b), m)| (a.len() + b.len() + 96) as u64 + m.iter().map(|(k, x)| k.len() as u64 + 56 + jsize(x)).sum::<u64>()).sum()));
         v.push(("core.ref_in".into(), self.ref_in.len() as u64, self.ref_in.iter().map(|(k, m)| k.len() as u64 + 64 + m.iter().map(|(h, _)| h.len() as u64 + 40).sum::<u64>()).sum()));
         v.push(("core.ref_of".into(), self.ref_of.len() as u64, self.ref_of.iter().map(|((a, b), l)| (a.len() + b.len() + 64) as u64 + l.iter().map(|s| s.len() as u64 + 24).sum::<u64>()).sum()));
-        v.push(("core.ref_ix(referencing)".into(), self.ref_ix.borrow().len() as u64, self.ref_ix.borrow().values().map(|m| m.iter().map(|(k, s)| k.len() as u64 + 64 + s.iter().map(|x| x.len() as u64 + 48).sum::<u64>()).sum::<u64>()).sum()));
+        { let ix = self.ref_ix.borrow();
+            v.push(("core.ref_ix(referencing)".into(), ix.len() as u64, ix.values().map(|m| m.iter().map(|(k, s)| k.len() as u64 + 64 + s.iter().map(|x| x.len() as u64 + 48).sum::<u64>()).sum::<u64>()).sum()));
+        }
         v.push(("core.virt_live".into(), self.virt_live.len() as u64, self.virt_live.iter().map(|s| s.len() as u64 + 48).sum()));
-        v.push(("core.expr_cache".into(), self.cache.len() as u64, 0));
+        v.push(("core.expr_cache".into(), self.cache.borrow().len() as u64, 0));
         v
     }
 }

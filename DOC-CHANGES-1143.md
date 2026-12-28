@@ -440,3 +440,7 @@ Every write (a setter's, an outside write, a constructor argument, the props of 
 ## 0.8.8: the peers of the fact are entities
 
 At the first turn each peer of the fact `peers` becomes the entity `Peer:<name>` with its `entry` (the launch fact wins over a stored entity), and is managed like any other: a changed `entry` replaces it, a retired entity stops it, a seat started on an erased store makes them again. The comment of `Peers::entities` and docs/graph-link.md section 18 (membrane) say so.
+
+## 0.8.9: a destroyed entity leaves nothing in the core
+
+No doc of membrane changes. `Core::hear` of a destroy (a null write on the entity) now forgets what the engine remembers of its last evaluations (`why`, `nulled`, `locals`, `getter_reads`), as `unload` did; before, every retired entity (each web request) left ~500 rows there and the seat grew ~250 KB per request (test `tests/remove_forgets_1143.rs`). Also: the `alloc-stats` breakdown (`Core::mem_sizes`) no longer deadlocks (`ref_ix` was borrowed twice in one statement; `cache.len()` needed `borrow()`).
