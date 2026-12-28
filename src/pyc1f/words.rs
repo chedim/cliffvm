@@ -138,7 +138,7 @@ pub fn unknown_property(n: &str, near: &[String]) -> String {
 }
 
 pub fn unknown_name(n: &str, near: &[String]) -> String {
-    let base = format!("no name {n}: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>.");
+    let base = format!("no name {n}: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>; entity('<id>') reads any other entity.");
     if near.is_empty() { base } else { format!("{base} Did you mean {}?", near.join(", ")) }
 }
 
