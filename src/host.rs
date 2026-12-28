@@ -1686,6 +1686,8 @@ pub fn boot_started(h: &Host, facts: &Map<String, J>, announce: bool) {
         p.insert("name".into(), json!("this seat's start"));
         h.born("Boot:seat", "Boot", p, BOOT_WRITER);
     }
+    // the boot facts are the engine's own: their names are declared by the engine itself (docs: a write lands on a declared property)
+    { let mut g = h.eng(); for k in facts.keys() { g.1.register_engine_prop(k); } }
     for (k, v) in facts { h.write("Boot:seat", k, v.clone(), BOOT_WRITER); }
     let mut whole = h.get("Boot:seat", "facts").as_object().cloned().unwrap_or_default();
     for (k, v) in facts { whole.insert(k.clone(), v.clone()); }
