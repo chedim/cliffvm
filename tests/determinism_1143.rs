@@ -27,7 +27,7 @@ impl Host for H {
 
 fn long(cls: &str) -> String {
     let items = (0..600).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-    format!("PACK d{cls} 1\n{cls}.slow getter: this.w + len([x for x in [{items}]])\n{cls}.dep getter: str(this.slow)\n{cls}.fine getter: this.w + 1\n\
+    format!("PACK d{cls} 1\nPROP {cls}.out: number\n{cls}.slow getter: this.w + len([x for x in [{items}]])\n{cls}.dep getter: str(this.slow)\n{cls}.fine getter: this.w + 1\n\
              {cls}.w on-setter s:\n  WHEN this.w > 1:\n    this.out = 1\n")
 }
 fn world(cls: &str) -> (Core, Fields, i64) {

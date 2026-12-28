@@ -19,7 +19,7 @@ impl Host for H {
 const OWN: &str = "Thing.shown getter: this.eid\n";
 fn run(body: &str, props: J) -> Core {
     let mut f = Fields::goalgraph();
-    f.set_pack("t", &format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n{body}")).unwrap_or_else(|e| panic!("{e}"));
+    f.set_pack("t", &format!("PACK t 1\nPROP Thing.k: text\nPROP Thing.c_x: number\nPROP Thing.color: object\n{OWN}Box.go on-setter t:\n  ALWAYS:\n{body}")).unwrap_or_else(|e| panic!("{e}"));
     let mut c = Core::new();
     c.load("Box:a".into(), "Box".into(), props.as_object().unwrap().clone(), None, 0.0);
     c.load("Thing:t1".into(), "Thing".into(), Default::default(), None, 0.0);
@@ -60,8 +60,8 @@ fn it_creates_the_target_like_any_write_and_respects_ownership() {
     assert_eq!(p(&c, "Thing:new1")["k"], json!("v"));
     // a class another pack owns is refused as a receipt, not written
     let mut f = Fields::goalgraph();
-    f.set_pack("own", "PACK own 1\nCell.shown getter: this.eid\n").unwrap();
-    f.set_pack("t", "PACK t 1\nBox.go on-setter t:\n  ALWAYS:\n    Cell:c1.[this.field] = 'v'\n").unwrap();
+    f.set_pack("own", "PACK own 1\nPROP Thing.k: text\nCell.shown getter: this.eid\n").unwrap();
+    f.set_pack("t", "PACK t 1\nPROP Thing.k: text\nBox.go on-setter t:\n  ALWAYS:\n    Cell:c1.[this.field] = 'v'\n").unwrap();
     let mut c = Core::new();
     c.load("Box:a".into(), "Box".into(), json!({"field": "k"}).as_object().unwrap().clone(), None, 0.0);
     c.load("Cell:c1".into(), "Cell".into(), Default::default(), None, 0.0);
@@ -77,7 +77,7 @@ fn it_creates_the_target_like_any_write_and_respects_ownership() {
 
 #[test]
 fn it_prints_back_the_same_text() {
-    let src = "PACK t 1\nBox.go on-setter t:\n  ALWAYS:\n    (this.target).[this.field] = this.v\n";
+    let src = "PACK t 1\nPROP Thing.k: text\nBox.go on-setter t:\n  ALWAYS:\n    (this.target).[this.field] = this.v\n";
     let again = print(&parse(src).unwrap());
     assert!(again.contains("(this.target).[this.field] = this.v"), "{again}");
 }

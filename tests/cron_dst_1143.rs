@@ -10,7 +10,7 @@ fn next(s: &str, after: f64) -> Option<f64> {
     zone();
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("cn", "PACK cn 1\nBox.v getter: cron_next(this.s, this.a)\n").unwrap();
+    h.load_pack("cn", "PACK cn 1\nPROP Box.a: number\nPROP Box.s: text\nBox.v getter: cron_next(this.s, this.a)\n").unwrap();
     h.rebuild();
     h.born("Box:1", "Box", json!({"s": s, "a": after}).as_object().unwrap().clone(), "person");
     h.pump();

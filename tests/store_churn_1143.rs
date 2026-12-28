@@ -6,7 +6,7 @@ use cliffvm::host::{Host, Options};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value as J};
 
-const PACK: &str = "PACK churn 1\nRESIDENT Box\nBox.double getter: this.n * 2\nBox.label getter: 'box ' + str(this.n)\n";
+const PACK: &str = "PACK churn 1\nPROP Box.n: number\nPROP Box.note: text\nRESIDENT Box\nBox.double getter: this.n * 2\nBox.label getter: 'box ' + str(this.n)\n";
 
 fn tmpfile(tag: &str) -> String {
     let n = common::unique();

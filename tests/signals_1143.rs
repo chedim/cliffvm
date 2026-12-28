@@ -31,7 +31,7 @@ fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 #[test]
 fn an_uncovered_getter_that_reevaluates_is_a_signal() {
     let h = seat();
-    h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
+    h.load_pack("s", "PACK s 1\nPROP A.n: number\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
     h.born("A:1", "A", props(json!({"n": 1})), "person");
     h.rebuild();
     let sig = h.signals(0);
@@ -47,7 +47,7 @@ fn signals_are_coalesced_by_getter_so_a_replay_never_carries_stale_values() {
     // An uncovered getter is a LATEST-VALUE notification: however many times it reevaluates, a (re)subscribe from 0 gets ONE signal per getter, the newest value. So a peer that reconnects (a
     // reactor restart) does not re-see old values -- which re-queued OLD chat messages to the mind ("older messages go to the loop").
     let h = seat();
-    h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
+    h.load_pack("s", "PACK s 1\nPROP A.n: number\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
     h.born("A:1", "A", props(json!({"n": 1})), "person");
     h.rebuild();
     for n in 2..=6 { h.write("A:1", "n", json!(n), "person"); }
@@ -60,7 +60,7 @@ fn signals_are_coalesced_by_getter_so_a_replay_never_carries_stale_values() {
 #[test]
 fn a_signal_carries_its_cause_the_round_origin_writer() {
     let h = seat();
-    h.load_pack("s", "PACK s 1\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
+    h.load_pack("s", "PACK s 1\nPROP A.n: number\nA.x getter: this.n\nA.y getter: this.x\n").unwrap();
     h.born("A:1", "A", props(json!({"n": 1})), "person");
     h.rebuild();
     let since = h.signals(0).iter().map(|s| s["seq"].as_i64().unwrap_or(0)).max().unwrap_or(0);
@@ -112,7 +112,7 @@ fn boot_facts_are_engine_provided_under_derive() {
     let mut facts = Map::new();
     facts.insert("seat_name".into(), json!("Memo"));
     boot_started(&h, &facts, true);
-    h.load_pack("c", "PACK c 1\nBoot.n getter: this.seat_name\nBoot.f getter: this.facts\n").unwrap();
+    h.load_pack("c", "PACK c 1\nPROP Boot.seat_name: text\nBoot.n getter: this.seat_name\nBoot.f getter: this.facts\n").unwrap();
     h.rebuild();
     assert_eq!(h.get("Boot:seat", "n"), json!("Memo"), "a boot fact is an engine-provided port value, not a data cell");
     assert_eq!(h.get("Boot:seat", "f")["seat_name"], json!("Memo"));

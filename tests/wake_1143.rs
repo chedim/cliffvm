@@ -15,6 +15,12 @@ fn tmpfile(tag: &str) -> String {
 }
 const MB: u64 = 1 << 20;
 const PACK: &str = "PACK wake 1
+PROP Chain.heard: number
+PROP Src2.n: number
+PROP Waiter.fires: number
+PROP Waiter.seen: number
+PROP Chain.cp: text
+PROP Src.n_result: number
 RESIDENT Src
 Waiter.val getter: ${'Src:a'}['n_result']
 Chain.mid getter: ${'Src:a'}['n_result']
@@ -92,7 +98,7 @@ fn a_change_reaches_an_evicted_entity_through_another_evicted_entitys_getter() {
 #[test]
 fn a_write_that_is_not_a_result_wakes_nobody() {
     // the evicted waiter reads `n`, not a result: a change of it is an ordinary write, and an evicted history must not be loaded again for it
-    let pack = "PACK wake2 1\nRESIDENT Src2\nW2.val getter: ${'Src2:a'}['n']\nW2.val on-setter note-val2:\n  WHEN this.val != None:\n    this.seen = this.val\n";
+    let pack = "PACK wake2 1\nPROP Src2.n: number\nRESIDENT Src2\nW2.val getter: ${'Src2:a'}['n']\nW2.val on-setter note-val2:\n  WHEN this.val != None:\n    this.seen = this.val\n";
     let mut o = Options::new(Some(tmpfile("w2")));
     o.effects = false;
     let h = Host::open(o).unwrap();

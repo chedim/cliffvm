@@ -14,8 +14,8 @@ fn tmpfile(tag: &str) -> String {
 fn open(file: Option<&str>) -> Host { let mut o = Options::new(file.map(String::from)); o.effects = false; Host::open(o).unwrap() }
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
-const STATES: &str = "PACK states 1\nMAPPED St f16 derived\nSt.dim getter: len(this.v)\n";
-const RULE: &str = "PACK rule 1\nIMPORT states 1\nSrc.go on-setter put:\n  WHEN this.go != None:\n    ('St:' + this.go) = St(of: this.go, v: this.nums)\nProbe.top getter: near(this.q, 'St', 2)\n";
+const STATES: &str = "PACK states 1\nPROP Probe.q: list of number\nPROP Src.nums: list of number\nPROP St.of: text\nMAPPED St f16 derived\nSt.dim getter: len(this.v)\n";
+const RULE: &str = "PACK rule 1\nPROP Probe.q: list of number\nPROP Src.nums: list of number\nIMPORT states 1\nSrc.go on-setter put:\n  WHEN this.go != None:\n    ('St:' + this.go) = St(of: this.go, v: this.nums)\nProbe.top getter: near(this.q, 'St', 2)\n";
 
 fn host(file: Option<&str>) -> Host {
     let h = open(file);
@@ -27,10 +27,10 @@ fn host(file: Option<&str>) -> Host {
 
 #[test]
 fn the_header_takes_derived_after_the_dtype_and_refuses_another_word() {
-    let p = parse_full("PACK p 1\nMAPPED St f16 derived\nSt.dim getter: 1\n").unwrap();
+    let p = parse_full("PACK p 1\nPROP Probe.q: list of number\nPROP Src.nums: list of number\nMAPPED St f16 derived\nSt.dim getter: 1\n").unwrap();
     assert_eq!(p.mapped.len(), 1);
     assert_eq!(p.mapped[0].0, "St");
-    let e = parse_full("PACK p 1\nMAPPED St f16 sometimes\n").unwrap_err();
+    let e = parse_full("PACK p 1\nPROP Probe.q: list of number\nPROP Src.nums: list of number\nMAPPED St f16 sometimes\n").unwrap_err();
     assert!(e.contains("derived"), "the refusal names the one option: {e}");
 }
 
@@ -77,7 +77,7 @@ fn an_outside_write_to_a_derived_mapped_class_is_still_journalled_compact() {
 #[test]
 fn the_plain_mapped_class_still_journals_what_a_rule_writes() {
     let h = open(None);
-    h.load_pack("states", "PACK states 1\nMAPPED St f16\nSt.dim getter: len(this.v)\n").unwrap();
+    h.load_pack("states", "PACK states 1\nPROP Probe.q: list of number\nPROP Src.nums: list of number\nPROP St.of: text\nMAPPED St f16\nSt.dim getter: len(this.v)\n").unwrap();
     h.load_pack("rule", RULE).unwrap();
     h.rebuild();
     h.born("Src:1", "Src", props(json!({"nums": [1.0, 2.0, 3.0]})), "test");

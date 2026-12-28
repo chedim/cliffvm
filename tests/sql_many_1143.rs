@@ -33,21 +33,21 @@ fn settled(h: &Host, eid: &str, prop: &str) -> J {
 
 #[test]
 fn two_queries_in_one_getter_both_answer() {
-    let h = host("PACK sm 1\nBox.both getter:\n  a = sql('SELECT ? AS n', 1)\n  b = sql('SELECT ? AS n', 2)\n  None if a == None or b == None else [head(a, 1)[0]['n'], head(b, 1)[0]['n']]\n", "two");
+    let h = host("PACK sm 1\nPROP Box.n: number\nBox.both getter:\n  a = sql('SELECT ? AS n', 1)\n  b = sql('SELECT ? AS n', 2)\n  None if a == None or b == None else [head(a, 1)[0]['n'], head(b, 1)[0]['n']]\n", "two");
     born(&h, "Box:0", json!({"n": 0}));
     assert_eq!(settled(&h, "Box:0", "both"), json!([1, 2]), "both answers arrive and the getter has them together");
 }
 
 #[test]
 fn five_queries_in_one_getter_all_answer() {
-    let h = host("PACK sm 1\nBox.five getter:\n  a = sql('SELECT ? AS n', 1)\n  b = sql('SELECT ? AS n', 2)\n  c = sql('SELECT ? AS n', 3)\n  d = sql('SELECT ? AS n', 4)\n  e = sql('SELECT ? AS n', 5)\n  None if a == None or b == None or c == None or d == None or e == None else [head(a, 1)[0]['n'], head(b, 1)[0]['n'], head(c, 1)[0]['n'], head(d, 1)[0]['n'], head(e, 1)[0]['n']]\n", "five");
+    let h = host("PACK sm 1\nPROP Box.n: number\nBox.five getter:\n  a = sql('SELECT ? AS n', 1)\n  b = sql('SELECT ? AS n', 2)\n  c = sql('SELECT ? AS n', 3)\n  d = sql('SELECT ? AS n', 4)\n  e = sql('SELECT ? AS n', 5)\n  None if a == None or b == None or c == None or d == None or e == None else [head(a, 1)[0]['n'], head(b, 1)[0]['n'], head(c, 1)[0]['n'], head(d, 1)[0]['n'], head(e, 1)[0]['n']]\n", "five");
     born(&h, "Box:0", json!({"n": 0}));
     assert_eq!(settled(&h, "Box:0", "five"), json!([1, 2, 3, 4, 5]), "five queries, one getter");
 }
 
 #[test]
 fn a_getter_that_asks_one_query_still_refreshes_when_its_input_moves() {
-    let h = host("PACK sm 1\nBox.cnt getter:\n  a = sql('SELECT ? AS n', this.n)\n  None if a == None else head(a, 1)[0]['n']\n", "one");
+    let h = host("PACK sm 1\nPROP Box.n: number\nBox.cnt getter:\n  a = sql('SELECT ? AS n', this.n)\n  None if a == None else head(a, 1)[0]['n']\n", "one");
     born(&h, "Box:0", json!({"n": 7}));
     assert_eq!(settled(&h, "Box:0", "cnt"), json!(7));
     h.write("Box:0", "n", json!(9), "person");
@@ -58,7 +58,7 @@ fn a_getter_that_asks_one_query_still_refreshes_when_its_input_moves() {
 
 #[test]
 fn a_query_the_latest_evaluation_stopped_asking_is_let_go_and_the_new_one_answers() {
-    let h = host("PACK sm 1\nBox.sw getter:\n  a = sql('SELECT ? AS n', this.n) if this.use_a else sql('SELECT ? AS n', 100)\n  None if a == None else head(a, 1)[0]['n']\nBox.use_a getter: this.n < 5\n", "swap");
+    let h = host("PACK sm 1\nPROP Box.n: number\nBox.sw getter:\n  a = sql('SELECT ? AS n', this.n) if this.use_a else sql('SELECT ? AS n', 100)\n  None if a == None else head(a, 1)[0]['n']\nBox.use_a getter: this.n < 5\n", "swap");
     born(&h, "Box:0", json!({"n": 3}));
     assert_eq!(settled(&h, "Box:0", "sw"), json!(3));
     h.write("Box:0", "n", json!(8), "person");

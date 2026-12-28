@@ -70,7 +70,7 @@ fn peer_writes(w: &mut World, wid: &str, id: &str) {
 fn an_accepted_write_a_peer_asks_for_creates_the_entity_of_a_class_a_pack_owns() {
     // the driver applied an accepted write as an outside write, and the host drops an outside write to an entity that does not exist when a pack owns its class: the peer got `accepted` and nothing happened.
     // The driver creates the entity (as it makes the `LinkWrite` it asks the verdict of) and then writes.
-    let pack = "PACK lk 1\nLinkWrite.verdict getter: 'accept'\nOwned.kind getter: 'owned'\n";
+    let pack = "PACK lk 1\nPROP LinkWrite.id: text\nPROP LinkWrite.peer: text\nPROP LinkWrite.prop: text\nPROP LinkWrite.value: number\nPROP Vm.link: text\nPROP Vm.peer_build: text\nPROP Vm.peer_epoch: number\nPROP Vm.peer_name: text\nLinkWrite.verdict getter: 'accept'\nOwned.kind getter: 'owned'\n";
     let mut w = World::start_with(Some(("lk", pack)));
     let f = w.link.send(vec![Op::Wr { wid: "w1".into(), id: "Owned:made".into(), prop: "v".into(), value: json!(7) }]).unwrap();
     w.ctl.send(&f).unwrap();

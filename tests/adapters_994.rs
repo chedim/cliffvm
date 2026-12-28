@@ -70,6 +70,8 @@ fn run(on: bool) -> (Core, Fields) {
     c.load(OBJ.into(), "Toy".into(), Map::new(), None, 0.0);
     c.load("tool:executor".into(), "Tool".into(), Map::new(), None, 0.0);
     let mut f = Fields::goalgraph();
+    // the call path, its receipt and its rc are properties NAMED BY THE CALL (`call:poke`, `call:poke_result`, `call:poke_rc`): a name with a colon cannot be a `PROP`, so each is declared by a setter that does nothing
+    f.set_pack("toy", "PACK toy 1\nToy.call:poke on-setter keep-call:\n  ALWAYS:\n    this.kept = 1\nToy.call:poke_result on-setter keep-result:\n  ALWAYS:\n    this.kept = 1\nToy.call:poke_rc on-setter keep-rc:\n  ALWAYS:\n    this.kept = 1\nTool.call:poke on-setter tool-call:\n  ALWAYS:\n    this.kept = 1\nTool.call:poke_result on-setter tool-result:\n  ALWAYS:\n    this.kept = 1\nTool.call:poke_rc on-setter tool-rc:\n  ALWAYS:\n    this.kept = 1\nPROP Toy.kept: number\nPROP Tool.kept: number\n").unwrap();
     f.adapters = on;
     let (mut seq, mut now) = (0i64, 1.0);
     let mut runs = 0usize;

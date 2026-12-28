@@ -11,7 +11,7 @@ const ASKER: &str = "Box.go on-setter ask:\n  ALWAYS:\n    membrane::llm.call = 
 fn a_pack_that_owns_llmcall_gets_an_entity_per_call() {
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("handler", &format!("PACK handler 1\nLlmCall.kind getter: 'llm'\n{ASKER}")).unwrap();
+    h.load_pack("handler", &format!("PACK handler 1\nPROP Box.n: number\nLlmCall.kind getter: 'llm'\n{ASKER}")).unwrap();
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.write("Box:a", "go", json!(1), "person");
     h.pump();
@@ -28,7 +28,7 @@ fn a_pack_that_owns_llmcall_gets_an_entity_per_call() {
 fn a_seat_with_no_handler_still_refuses_the_write_and_says_so() {
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("nohandler", &format!("PACK nohandler 1\n{ASKER}")).unwrap();
+    h.load_pack("nohandler", &format!("PACK nohandler 1\nPROP Box.n: number\n{ASKER}")).unwrap();
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.write("Box:a", "go", json!(1), "person");
     h.pump();

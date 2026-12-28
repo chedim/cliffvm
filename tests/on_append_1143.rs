@@ -2,7 +2,7 @@
 use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
 
-const PACK: &str = "PACK p 1\nThing.v getter: this.source\nThing.v on-write save:\n  this.writes += 1\nThing.v on-append add:\n  this.source += this.v\n  this.got += [this.v]\nThing.go on-setter run:\n  FOR w IN this.words:\n    this.v += w\n";
+const PACK: &str = "PACK p 1\nPROP Thing.words: list of text\nPROP Thing.got: list of text\nPROP Thing.source: text\nThing.v getter: this.source\nThing.v on-write save:\n  this.writes += 1\nThing.v on-append add:\n  this.source += this.v\n  this.got += [this.v]\nThing.go on-setter run:\n  FOR w IN this.words:\n    this.v += w\n";
 
 fn host(source: &str, words: J) -> Host {
     let mut o = Options::new(None);
@@ -44,7 +44,7 @@ fn an_addition_equal_to_what_the_property_holds_still_runs_and_so_does_the_next_
 #[test]
 fn an_entity_that_the_append_makes_is_handed_the_addition_too() {
     let h = host("", json!(["a"]));
-    h.load_pack("q", "PACK q 1\nIMPORT p 1\nThing.make on-setter run:\n  (Thing:new).v += 'z'\n").unwrap();
+    h.load_pack("q", "PACK q 1\nPROP Thing.words: list of text\nPROP Thing.got: list of text\nIMPORT p 1\nThing.make on-setter run:\n  (Thing:new).v += 'z'\n").unwrap();
     h.rebuild();
     h.write("Thing:x", "make", json!(true), "person");
     h.pump();

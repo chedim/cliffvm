@@ -12,7 +12,7 @@ fn a_getter_over_meta_properties_sees_a_property_written_after_it_first_ran() {
     let mut o = Options::new(Some(std::env::temp_dir().join(format!("meta-new-{}-{n}.sqlite3", std::process::id())).to_string_lossy().to_string()));
     o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("room", "PACK room 1\nRoom.names getter: meta(this.eid)['properties']\n").unwrap();
+    h.load_pack("room", "PACK room 1\nPROP Room.other: number\nPROP Room.last: text\nRoom.names getter: meta(this.eid)['properties']\n").unwrap();
     h.rebuild();
     h.born("Room:a", "Room", props(json!({})), "person");
     h.pump();

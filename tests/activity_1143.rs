@@ -59,7 +59,7 @@ fn a_setter_firing_is_counted_under_the_entity_it_fired_on() {
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     stats::set_on(true);
     stats::set_activity_on(true);
-    let (mut c, mut f, mut seq) = world("ActB", "PACK ab 1\nActB.w on-setter copy:\n  ALWAYS:\n    this.z = this.w + 1\n", &["ActB:one"]);
+    let (mut c, mut f, mut seq) = world("ActB", "PACK ab 1\nPROP ActB.z: number\nActB.w on-setter copy:\n  ALWAYS:\n    this.z = this.w + 1\n", &["ActB:one"]);
     let _ = stats::global_activity_take();
     for i in 0..4 { poke(&mut c, &mut f, &mut seq, "ActB:one", "w", 5 + i, 2.0 + i as f64); }
     let w = stats::global_activity_take();

@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value as J};
 
 fn host() -> Host { let mut o = Options::new(None); o.effects = false; Host::open(o).unwrap() }
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
-const BASE: &str = "PACK base 1\nAnimal.tags getter: concat(super.tags or [], ['animal', str(this.n)])\nAnimal.label getter: 'plain'\n";
+const BASE: &str = "PACK base 1\nPROP thing.n: number\nAnimal.tags getter: concat(super.tags or [], ['animal', str(this.n)])\nAnimal.label getter: 'plain'\n";
 const CAT: &str = "PACK cat 1\nIMPORT base 1\nCat.tags getter: concat(super.tags, ['cat'])\nCat.label getter: 'cat over ' + join(super.tags, ',') + ' / ' + super.label\nKitten.tags getter: concat(super.tags, ['kitten'])\n";
 
 fn thing(h: &Host, parents: J) {

@@ -16,6 +16,13 @@ fn open(file: Option<&str>) -> Host { let mut o = Options::new(file.map(String::
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 const PACK: &str = "PACK bb 1
+PROP Box.by_box: bool
+PROP Box.by_o1: text
+PROP Box.by_t1: text
+PROP Other.k: number
+PROP Box.births_to: text
+PROP Gone.births_to: text
+PROP Thing.n: number
 VIRTUAL Gone
 Box.go on-setter make:
   ALWAYS:

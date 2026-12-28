@@ -15,11 +15,12 @@ impl Host for H {
     fn live(&self, _: &str, _: bool) -> Option<String> { None }
 }
 
-const PACK: &str = "PACK av 1\nBox.go on-setter run:\n  this.out = eval(this.src)\nBox.w getter: str(why(this.out))\n";
+/// `out` holds what the text gave: its declared type is the test's (`{ty}`)
+fn pack(ty: &str) -> String { format!("PACK av 1\nPROP Box.out: {ty}\nPROP Box.m: number\nBox.go on-setter run:\n  this.out = eval(this.src)\nBox.w getter: str(why(this.out))\n") }
 
-fn world(src: &str) -> (Core, Fields, i64) {
+fn world(src: &str, ty: &str) -> (Core, Fields, i64) {
     let mut f = Fields::goalgraph();
-    f.set_pack("av", PACK).unwrap();
+    f.set_pack("av", &pack(ty)).unwrap();
     let mut c = Core::new();
     c.set_lazy(f.lazy_handle());
     c.load("Box:a".into(), "Box".into(), json!({"n": 3, "src": src}).as_object().unwrap().clone(), None, 0.0);
@@ -28,8 +29,9 @@ fn world(src: &str) -> (Core, Fields, i64) {
     f.rebuild(&mut c, 1.0, &mut seq);
     (c, f, seq)
 }
-fn go(src: &str) -> (Core, Fields, i64) {
-    let (mut c, mut f, mut seq) = world(src);
+fn go(src: &str) -> (Core, Fields, i64) { go_as(src, "number") }
+fn go_as(src: &str, ty: &str) -> (Core, Fields, i64) {
+    let (mut c, mut f, mut seq) = world(src, ty);
     seq += 1;
     let w = Write { eid: "Box:a".into(), prop: "go".into(), new: json!(1), old: json!(null), writer: "person".into(), chain: json!({}), seq };
     c.hear(w.clone(), None, 2.0);
@@ -95,15 +97,15 @@ fn a_text_that_does_not_run_writes_nothing_and_says_why() {
 
 #[test]
 fn a_last_value_may_span_lines() {
-    let (c, _f, _s) = go("k = [1, 2, 3]\n[x * 2\n for x in k]");
+    let (c, _f, _s) = go_as("k = [1, 2, 3]\n[x * 2\n for x in k]", "list of number");
     assert_eq!(prop(&c, "Box:a", "out"), Some(json!([2, 4, 6])), "{:?}", c.docs["Box:a"].props);
 }
 
 #[test]
 fn a_block_may_break_a_list_a_dict_or_a_call_over_lines_anywhere() {
     // a newline between the elements of a list, the entries of a dict, the arguments of a call or the items of a tuple is a space; a parenthesised block still ends its lines at a newline
-    for src in ["k = [1, 2, 3]\nm = {'a': k[0],\n 'b': len(\n k)}\nm['b']", "[1,\n 2,\n 3]", "k = 5\n(k,\n k + 1)"] {
-        let (c, _f, _s) = go(src);
+    for (src, ty) in [("k = [1, 2, 3]\nm = {'a': k[0],\n 'b': len(\n k)}\nm['b']", "number"), ("[1,\n 2,\n 3]", "list of number"), ("k = 5\n(k,\n k + 1)", "list of number")] {
+        let (c, _f, _s) = go_as(src, ty);
         assert!(prop(&c, "Box:a", "out").is_some(), "{src:?}: {:?}", c.docs["Box:a"].props);
         assert_eq!(prop(&c, "Box:a", "refused"), None, "{src:?}");
     }
@@ -111,7 +113,7 @@ fn a_block_may_break_a_list_a_dict_or_a_call_over_lines_anywhere() {
 
 #[test]
 fn a_text_with_an_escaped_quote_or_a_bracket_inside_it_does_not_continue_the_line() {
-    let (c, _f, _s) = go("k = 'the seat\\'s (own'\n('Box:b').m = 5\nk");
+    let (c, _f, _s) = go_as("k = 'the seat\\'s (own'\n('Box:b').m = 5\nk", "text");
     assert_eq!(prop(&c, "Box:b", "m"), Some(json!(5)), "{:?}", c.docs["Box:b"].props);
     assert_eq!(prop(&c, "Box:a", "out"), Some(json!("the seat's (own")), "{:?}", c.docs["Box:a"].props);
 }

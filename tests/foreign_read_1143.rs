@@ -5,7 +5,7 @@ use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
 
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
-const PACK: &str = "PACK r 1\nBox.view getter: ${'p7a1b2c3d::Shell:main'}['view']\nBox.count getter: ${'p7a1b2c3d::Shell:main'}['n']\nBox.why getter: str(why(${'p7a1b2c3d::Shell:main'}['view']))\n";
+const PACK: &str = "PACK r 1\nPROP Box.n: number\nBox.view getter: ${'p7a1b2c3d::Shell:main'}['view']\nBox.count getter: ${'p7a1b2c3d::Shell:main'}['n']\nBox.why getter: str(why(${'p7a1b2c3d::Shell:main'}['view']))\n";
 
 fn seat() -> Host { seat_with(true) }
 fn seat_with(linked: bool) -> Host {
@@ -47,7 +47,7 @@ fn the_entities_of_a_class_in_another_namespace_are_listed_by_asking_its_owner()
     // `instances('<ns>::Class')` is the list the OWNER gives: it is asked as a read of the reserved id `<ns>::#list:<Class>` (prop `ids`), and the ids come back as the owner spells them, so each is an entity of that namespace
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("l", "PACK l 1\nBox.shells getter: instances('p7a1b2c3d::Shell')\nBox.why getter: str(why(instances('p7a1b2c3d::Shell')))\n").unwrap();
+    h.load_pack("l", "PACK l 1\nPROP Box.n: number\nBox.shells getter: instances('p7a1b2c3d::Shell')\nBox.why getter: str(why(instances('p7a1b2c3d::Shell')))\n").unwrap();
     h.set_linked("p7a1b2c3d", true);
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.pump();
@@ -64,7 +64,7 @@ fn the_names_of_an_entity_of_another_namespace_are_what_its_owner_says() {
     // `meta('<ns>::Class:id')` is the owner's answer: asked as a read of the reserved id `<ns>::#meta:Class:id` (prop `meta`): the names of its properties, getters and setters
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("m", "PACK m 1\nBox.m getter: meta('p7a1b2c3d::Shell:main')\nBox.why getter: str(why(meta('p7a1b2c3d::Shell:main')))\n").unwrap();
+    h.load_pack("m", "PACK m 1\nPROP Box.n: number\nBox.m getter: meta('p7a1b2c3d::Shell:main')\nBox.why getter: str(why(meta('p7a1b2c3d::Shell:main')))\n").unwrap();
     h.set_linked("p7a1b2c3d", true);
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.pump();
@@ -89,7 +89,7 @@ fn a_read_of_a_namespace_nobody_is_linked_to_says_so_instead_of_waiting_for_ever
     assert!(h.get("Box:a", "why").as_str().unwrap_or("").contains("not connected"), "the link went: the read says so: {}", h.get("Box:a", "why"));
 }
 
-const WAIT_PACK: &str = "PACK w 1\nBox.why getter: str(why(${'p7a1b2c3d::Shell:main'}['view']))\nBox.names getter: meta('p7a1b2c3d::Shell:main')['properties']\n";
+const WAIT_PACK: &str = "PACK w 1\nPROP Box.n: number\nBox.why getter: str(why(${'p7a1b2c3d::Shell:main'}['view']))\nBox.names getter: meta('p7a1b2c3d::Shell:main')['properties']\n";
 fn waiting(pending_s: f64) -> Host {
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();

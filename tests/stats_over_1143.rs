@@ -10,7 +10,7 @@ static ONE: Mutex<()> = Mutex::new(());   // the stats table is the process's
 
 fn pack() -> String {
     let items = (0..3000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-    format!("PACK hog 1\nRESIDENT Stats\nHog.big getter: this.w + len([x + 1 for x in [{items}]])\nHog.small getter: this.w + 1\n")
+    format!("PACK hog 1\nPROP Hog.w: number\nPROP Stats.at: number\nPROP Stats.life_calls: number\nPROP Stats.life_ms: number\nPROP Stats.total_calls: number\nPROP Stats.total_ms: number\nPROP Stats.window_s: number\nRESIDENT Stats\nHog.big getter: this.w + len([x + 1 for x in [{items}]])\nHog.small getter: this.w + 1\n")
 }
 
 fn seat(budget: Option<f64>, clock: &Arc<AtomicU64>) -> Host {

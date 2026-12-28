@@ -9,6 +9,8 @@ use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 
 const PACK: &str = "PACK ch 1
+PROP Q.cursor: number
+PROP T.n: number
 VIRTUAL Gone
 Box.go on-setter make:
   ALWAYS:

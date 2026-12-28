@@ -38,7 +38,7 @@ fn val(c: &Core, p: &str) -> J { c.docs["Box:a"].props.get(p).cloned().unwrap_or
 
 #[test]
 fn a_getter_block_ends_in_its_value_and_its_locals_feed_the_lines_below() {
-    let pack = "PACK t 1\nBox.total getter:\n  base = this.w * this.h\n  tax = base / 10\n  base + tax\n";
+    let pack = "PACK t 1\nPROP Box.o1: number\nPROP Box.o2: number\nPROP Box.p: number\nBox.total getter:\n  base = this.w * this.h\n  tax = base / 10\n  base + tax\n";
     let (mut c, mut f, mut s) = world(pack, json!({"w": 2, "h": 5}));
     assert_eq!(val(&c, "total"), json!(11.0));
     write(&mut c, &mut f, &mut s, "w", json!(4));
@@ -161,7 +161,7 @@ fn a_local_may_not_reuse_a_setters_loop_name_or_an_earlier_local() {
 
 #[test]
 fn a_setter_local_feeds_the_writes_below_it() {
-    let pack = "PACK t 1\nBox.k on-setter s:\n  d = this.k * 2\n  this.o1 = d\n  this.o2 = d + 1\n";
+    let pack = "PACK t 1\nPROP Box.o1: number\nPROP Box.o2: number\nBox.k on-setter s:\n  d = this.k * 2\n  this.o1 = d\n  this.o2 = d + 1\n";
     let (mut c, mut f, mut s) = world(pack, json!({}));
     write(&mut c, &mut f, &mut s, "k", json!(4));
     assert_eq!((val(&c, "o1"), val(&c, "o2")), (json!(8), json!(9)));
@@ -170,7 +170,7 @@ fn a_setter_local_feeds_the_writes_below_it() {
 
 #[test]
 fn a_setter_local_is_per_branch_and_ends_with_its_for() {
-    let pack = "PACK t 1\nBox.k on-setter s:\n  WHEN this.k > 0:\n    a = this.k\n    this.p = a\n  ELSE:\n    this.p = a\nBox.l on-setter t:\n  FOR i IN this.items:\n    sq = i * i\n    membrane::llm.call = {'sq': sq}\n  membrane::llm.call = {'after': sq}\n";
+    let pack = "PACK t 1\nPROP Box.p: number\nBox.k on-setter s:\n  WHEN this.k > 0:\n    a = this.k\n    this.p = a\n  ELSE:\n    this.p = a\nBox.l on-setter t:\n  FOR i IN this.items:\n    sq = i * i\n    membrane::llm.call = {'sq': sq}\n  membrane::llm.call = {'after': sq}\n";
     let (mut c, mut f, mut s) = world(pack, json!({"items": [1, 2, 3]}));
     write(&mut c, &mut f, &mut s, "k", json!(5));
     assert_eq!(val(&c, "p"), json!(5));

@@ -24,7 +24,7 @@ fn host() -> (Host, Arc<AtomicU64>, Arc<AtomicU64>) {
     let mut o = Options::new(Some(std::env::temp_dir().join(format!("pressure-{}-{n}.sqlite3", std::process::id())).to_string_lossy().to_string()));
     o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("p", "PACK p 1\nThing.val getter: 1\n").unwrap();
+    h.load_pack("p", "PACK p 1\nPROP Thing.n: number\nThing.val getter: 1\n").unwrap();
     h.rebuild();
     let rss = Arc::new(AtomicU64::new(0));
     let r2 = rss.clone();

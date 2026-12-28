@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value as J};
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
 fn tmpfile() -> String { std::env::temp_dir().join(format!("idirty-{}-{}.sqlite3", std::process::id(), common::unique())).to_string_lossy().to_string() }
 const PACK: &str = "PACK idirty 1
+PROP Msg.a: number
+PROP chat.a: number
 Msg.shown getter: this.eid
 View.n getter: len(instances('Msg'))
 View.ids getter: [m.eid for m in instances('Msg')]

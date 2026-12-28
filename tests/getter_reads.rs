@@ -6,6 +6,9 @@ use cliffvm::host::{Host, Options};
 use serde_json::json;
 
 const PACK: &str = "PACK gr 1
+PROP T.n: number
+PROP Q.tick: number
+PROP Q.who: text
 T.double getter: this.n * 2
 T.both getter: this.n + U:u.m
 T.none getter: 5

@@ -6,7 +6,7 @@ use cliffvm::host::{Host, Options};
 use serde_json::{json, Map, Value as J};
 
 fn props(v: J) -> Map<String, J> { v.as_object().unwrap().clone() }
-const PACK: &str = "PACK w 1\nOwn.k getter: 1\nBare.k getter: 1\nBox.go on-setter w:\n  ALWAYS:\n    ('p7a1b2c3d::Shell:main').view = 'settings'\n    ('membrane::Own:x').n = 1\n    Bare:y.n = 2\n";
+const PACK: &str = "PACK w 1\nPROP Note.text: text\nPROP Bare.n: number\nPROP Box.n: number\nPROP Own.n: number\nOwn.k getter: 1\nBare.k getter: 1\nBox.go on-setter w:\n  ALWAYS:\n    ('p7a1b2c3d::Shell:main').view = 'settings'\n    ('membrane::Own:x').n = 1\n    Bare:y.n = 2\n";
 
 fn seat(linked: bool) -> Host {
     let mut o = Options::new(None); o.effects = false;
@@ -60,7 +60,7 @@ fn a_double_colon_inside_a_key_is_the_keys_and_not_a_namespace() {
     // a namespace is the text before a LEADING `::` and has no `:` in it (`membrane::Thing:k` is a Thing); `Keep:a::b` is an ordinary local entity whose key holds `::`
     let mut o = Options::new(None); o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("k", "PACK k 1\nKeep.kind getter: 'keep'\nBox.go on-setter k:\n  ALWAYS:\n    ('Keep:a::b').n = 1\n").unwrap();
+    h.load_pack("k", "PACK k 1\nPROP Note.text: text\nPROP Box.n: number\nPROP Keep.n: number\nKeep.kind getter: 'keep'\nBox.go on-setter k:\n  ALWAYS:\n    ('Keep:a::b').n = 1\n").unwrap();
     h.born("Box:a", "Box", props(json!({"n": 1})), "person");
     h.write("Box:a", "go", json!(1), "person");
     h.pump();
@@ -69,7 +69,7 @@ fn a_double_colon_inside_a_key_is_the_keys_and_not_a_namespace() {
 }
 
 // ---- a birth and a death of another namespace's entity go to its owner too (prop "": `{cls, props}` is a birth, null a death) -----------------------------------------------------------------------
-const BORN: &str = "PACK b 1\nNote.kind getter: 'note'\nBox.go on-setter b:\n  ALWAYS:\n    ('p7a1b2c3d::Note:x') = Note(text: 'hi', n: 2)\n    ('p7a1b2c3d::Note:y') = None\n    ('Note:local') = Note(text: 'here')\n";
+const BORN: &str = "PACK b 1\nPROP Box.n: number\nPROP Note.text: text\nNote.kind getter: 'note'\nBox.go on-setter b:\n  ALWAYS:\n    ('p7a1b2c3d::Note:x') = Note(text: 'hi', n: 2)\n    ('p7a1b2c3d::Note:y') = None\n    ('Note:local') = Note(text: 'here')\n";
 
 #[test]
 fn a_constructor_and_a_death_aimed_at_another_namespace_are_kept_for_its_owner() {
@@ -90,7 +90,7 @@ fn a_constructor_and_a_death_aimed_at_another_namespace_are_kept_for_its_owner()
     assert_eq!((death.1.as_str(), &death.2), ("", &J::Null), "a death is `prop: \"\"` with null");
 }
 
-const BORN_FROM_VALUES: &str = "PACK b 1\nNote.kind getter: 'note'\nBox.go on-setter b:\n  ALWAYS:\n    ('p7a1b2c3d::Note:x') = make('Note', {'text': 'hi', 'n': 2})\n";
+const BORN_FROM_VALUES: &str = "PACK b 1\nPROP Note.text: text\nPROP Box.n: number\nNote.kind getter: 'note'\nBox.go on-setter b:\n  ALWAYS:\n    ('p7a1b2c3d::Note:x') = make('Note', {'text': 'hi', 'n': 2})\n";
 
 #[test]
 fn a_birth_from_values_goes_to_the_owner_as_one_write_with_every_property() {

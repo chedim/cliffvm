@@ -27,7 +27,7 @@ fn host() -> Host {
 }
 
 /// `own` owns Cls; `plain` is a pack that imports nothing and tries to write it, several ways.
-const OWN: &str = "PACK own 1\nCls.tag getter: 'tag'\n";
+const OWN: &str = "PACK own 1\nPROP Cls.val: number\nCls.tag getter: 'tag'\n";
 const PLAIN: &str = "PACK plain 1\nTrig.go on-setter w:\n  ALWAYS: Cls:a.val = 1\nTrig.mk on-setter c:\n  ALWAYS: Cls:made.val = 1\n";
 
 fn tried(h: &Host) { h.write("Trig:t", "go", json!(1), "person"); h.write("Trig:t", "mk", json!(1), "person"); }
@@ -70,7 +70,7 @@ fn a_granted_pack_writes_and_creates_any_class_and_a_revoke_takes_it_back() {
 #[test]
 fn a_creation_of_a_class_no_pack_owns_works_for_a_privileged_pack_only() {
     let h = host();
-    h.load_pack("plain", "PACK plain 1\nTrig.mk on-setter c:\n  ALWAYS: Nobody:x.val = 1\n").unwrap();
+    h.load_pack("plain", "PACK plain 1\nPROP Nobody.val: number\nTrig.mk on-setter c:\n  ALWAYS: Nobody:x.val = 1\n").unwrap();
     h.born("Trig:t", "Trig", props(json!({})), "person");
     h.write("Trig:t", "mk", json!(1), "person");
     assert!(!h.snapshot().contains_key("Nobody:x"));
@@ -154,7 +154,7 @@ fn the_grant_is_recorded_with_its_writer_a_pack_setter_grants_and_the_grant_outl
 fn a_grant_for_a_file_loaded_pack_does_not_remove_it_and_survives_a_restart() {
     let file = std::env::temp_dir().join(format!("priv-{}-{}.sqlite3", std::process::id(), common::unique())).to_string_lossy().to_string();
     let open = || { let mut o = Options::new(Some(file.clone())); o.clock = ticking(); o.effects = false; Host::open(o).unwrap() };
-    let t = "PACK filed 1\nBox.label getter: 'f' + str(this.w)\n";
+    let t = "PACK filed 1\nPROP Box.w: number\nBox.label getter: 'f' + str(this.w)\n";
     NOW.with(|n| n.set(0));
     expr::set_clock(Some(fake));
     {
@@ -184,8 +184,8 @@ fn a_grant_for_a_file_loaded_pack_does_not_remove_it_and_survives_a_restart() {
 #[test]
 fn a_removed_pack_leaves_no_stale_values_of_its_getters() {
     let h = host();
+    h.born("Pack:mine", "Pack", props(json!({"text": "PACK mine 1\nPROP Box.keep: text\nPROP Box.w: number\nBox.label getter: 'l' + str(this.w)\nBox.size getter: this.w * 10\n"})), "person");
     h.born("Box:a", "Box", props(json!({"w": 1, "keep": "me"})), "person");
-    h.born("Pack:mine", "Pack", props(json!({"text": "PACK mine 1\nBox.label getter: 'l' + str(this.w)\nBox.size getter: this.w * 10\n"})), "person");
     assert_eq!((h.get("Box:a", "label"), h.get("Box:a", "size")), (json!("l1"), json!(10)));
     h.write("Pack:mine", "text", json!(""), "person");
     assert_eq!(h.get("Box:a", "label"), J::Null, "the getter's value is cleared");

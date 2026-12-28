@@ -14,14 +14,14 @@ fn tmp(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("spec-harness-{}-{}", std::process::id(), tag))
 }
 
-const LAMP: &str = "PACK lamp 1\nLamp.lit getter: this.power == 'on'\nLamp.power on-setter g:\n  WHEN this.power == 'on':\n    this.seen = 'yes'\n";
+const LAMP: &str = "PACK lamp 1\nPROP Lamp.seen: text\nPROP Target.x: text\nLamp.lit getter: this.power == 'on'\nLamp.power on-setter g:\n  WHEN this.power == 'on':\n    this.seen = 'yes'\n";
 
 #[test]
 fn a_getter_reading_another_entitys_prop_set_by_a_setter_is_not_one_round_behind() {
     // the person's message goes through a SETTER that writes `Chat:main.last_person`; a getter on ANOTHER entity (Vm) reads it. It must not lag one write.
     let d = tmp("settercross");
     let p = pack_file(&d, "settercross",
-        "PACK settercross 1\nWriter.go on-setter w:\n  WHEN this.go != None:\n    ('Target:1').x = this.go\nReader.val getter: ${'Target:1'}['x']\n");
+        "PACK settercross 1\nPROP Target.x: text\nWriter.go on-setter w:\n  WHEN this.go != None:\n    ('Target:1').x = this.go\nReader.val getter: ${'Target:1'}['x']\n");
     let s = json!({"name": "settercross", "packs": [p],
         "given": [{"eid": "Target:1", "class": "Target", "props": {"x": "a"}}, {"eid": "Reader:1", "class": "Reader", "props": {}}, {"eid": "Writer:1", "class": "Writer", "props": {}}],
         "writes": [{"eid": "Writer:1", "prop": "go", "value": "b"}],
@@ -58,7 +58,7 @@ fn a_getter_reads_the_live_cell_not_a_stale_derivation_port() {
     // notification getter lagged one write.
     let d = tmp("portlag");
     let p = pack_file(&d, "portlag",
-        "PACK portlag 1\nWriter.go on-setter w:\n  WHEN this.go != None:\n    ('Target:1').x = this.go\nReader.val getter: ${'Target:1'}['x']\n");
+        "PACK portlag 1\nPROP Target.x: text\nWriter.go on-setter w:\n  WHEN this.go != None:\n    ('Target:1').x = this.go\nReader.val getter: ${'Target:1'}['x']\n");
     let s = json!({"name": "portlag", "packs": [p],
         "given": [{"eid": "Target:1", "class": "Target", "props": {"x": "a"}}, {"eid": "Reader:1", "class": "Reader", "props": {}}, {"eid": "Writer:1", "class": "Writer", "props": {}}],
         "ports": [{"eid": "Target:1", "prop": "x", "value": "a"}],

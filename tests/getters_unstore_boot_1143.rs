@@ -15,7 +15,7 @@ fn open(f: &str) -> Host {
     let mut o = Options::new(Some(f.to_string()));
     o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("gt", "PACK gt 1\nThing.twice getter: this.n * 2\n").unwrap();
+    h.load_pack("gt", "PACK gt 1\nPROP Thing.n: number\nThing.twice getter: this.n * 2\n").unwrap();
     h.rebuild();
     h
 }

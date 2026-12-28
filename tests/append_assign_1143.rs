@@ -6,7 +6,7 @@ fn run(body: &str) -> Host {
     let mut o = Options::new(None);
     o.effects = false;
     let h = Host::open(o).unwrap();
-    h.load_pack("p", &format!("PACK p 1\nThing.go on-setter run:\n{body}")).unwrap();
+    h.load_pack("p", &format!("PACK p 1\nPROP Thing.log: text\nPROP Thing.l: list of number\nPROP Thing.n: number\nPROP Thing.same: bool\nPROP Thing.key: text\nThing.go on-setter run:\n{body}")).unwrap();
     h.rebuild();
     h.born("Thing:x", "Thing", Map::new(), "person");
     h.born("Thing:y", "Thing", Map::new(), "person");

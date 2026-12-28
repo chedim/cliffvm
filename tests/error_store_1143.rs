@@ -18,7 +18,7 @@ fn born(h: &Host, eid: &str, props: J) { h.born(eid, eid.split(':').next().unwra
 
 #[test]
 fn a_getter_that_makes_an_error_stores_a_plain_null_and_reads_back_as_an_error() {
-    let h = host("PACK er 1\nBox.bad getter: Error('no such file; make it first')\nBox.nul getter: None('not applicable')\n\
+    let h = host("PACK er 1\nPROP error.price: number\nPROP Box.out: text\nBox.bad getter: Error('no such file; make it first')\nBox.nul getter: None('not applicable')\n\
 Box.is_bad getter: this.bad is Error\nBox.is_nul getter: this.nul is Error\nBox.bad_none getter: this.bad == None\nBox.nul_none getter: this.nul == None\n\
 Box.bad_why getter: why(this.bad)\nBox.nul_why getter: why(this.nul)\n");
     born(&h, "Box:a", json!({}));
@@ -48,7 +48,7 @@ Box.cw getter: why(this.c)\nBox.dw getter: why(this.d)\nBox.cis getter: this.c i
 
 #[test]
 fn an_error_goes_when_its_input_moves() {
-    let h = host("PACK er 1\nBox.q getter: Error('no price; set price') if this.price == None else this.price\nBox.qis getter: this.q is Error\nBox.qn getter: this.q == None\n");
+    let h = host("PACK er 1\nPROP error.price: number\nBox.q getter: Error('no price; set price') if this.price == None else this.price\nBox.qis getter: this.q is Error\nBox.qn getter: this.q == None\n");
     born(&h, "Box:a", json!({}));
     assert_eq!(h.get("Box:a", "qis"), json!(true));
     h.write("Box:a", "price", json!(5), "person"); h.pump();
@@ -111,7 +111,7 @@ fn the_failure_lives_in_the_entitys_failed_and_a_null_keeps_its_note_in_core_why
 
 #[test]
 fn a_setter_that_writes_an_error_is_refused_with_a_receipt_and_the_old_value_stays() {
-    let h = host("PACK er 1\nBox.go on-setter run:\n  ALWAYS:\n    this.out = Error('would hide a failure')\n");
+    let h = host("PACK er 1\nPROP Box.out: text\nBox.go on-setter run:\n  ALWAYS:\n    this.out = Error('would hide a failure')\n");
     born(&h, "Box:a", json!({"out": "kept"}));
     h.write("Box:a", "go", json!(true), "person"); h.pump();
     assert_eq!(h.get("Box:a", "out"), json!("kept"), "nothing is stored, the old value stays");
@@ -122,7 +122,7 @@ fn a_setter_that_writes_an_error_is_refused_with_a_receipt_and_the_old_value_sta
 
 #[test]
 fn a_setter_writing_a_value_that_is_a_plain_null_is_not_refused() {
-    let h = host("PACK er 1\nBox.go on-setter run:\n  ALWAYS:\n    this.out = None('not yet')\n");
+    let h = host("PACK er 1\nPROP Box.out: text\nBox.go on-setter run:\n  ALWAYS:\n    this.out = None('not yet')\n");
     born(&h, "Box:a", json!({"out": "old"}));
     h.write("Box:a", "go", json!(true), "person"); h.pump();
     assert_eq!(h.get("Box:a", "out"), J::Null);

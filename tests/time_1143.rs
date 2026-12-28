@@ -47,7 +47,7 @@ fn poke(c: &mut Core, f: &mut Fields, seq: &mut i64, v: i64) {
 
 fn long() -> String {
     let items = (0..600).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-    format!("PACK t 1\nBox.slow getter: len([x + this.w for x in [{items}]])\nBox.fine getter: this.w + 1\n")
+    format!("PACK t 1\nPROP Box.out: number\nBox.slow getter: len([x + this.w for x in [{items}]])\nBox.fine getter: this.w + 1\n")
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn a_short_getter_over_the_former_allowance_keeps_its_value() {
 #[test]
 fn a_setter_evaluation_over_the_former_allowance_writes() {
     use_clock(12);
-    let (mut c, mut f, mut s) = world("PACK t 1\nBox.w on-setter s:\n  WHEN this.w > 1:\n    this.out = 1\n");
+    let (mut c, mut f, mut s) = world("PACK t 1\nPROP Box.out: number\nBox.w on-setter s:\n  WHEN this.w > 1:\n    this.out = 1\n");
     poke(&mut c, &mut f, &mut s, 5);
     unuse_clock();
     assert_eq!(val(&c, "out"), json!(1), "the setter wrote");

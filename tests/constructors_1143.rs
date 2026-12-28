@@ -39,7 +39,7 @@ fn run_with(pack: &str, props: J, pre: &[(&str, &str, J)]) -> (Core, Fields) {
     }
     (c, f)
 }
-fn run(body: &str, props: J) -> (Core, Fields) { run_with(&format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n{body}"), props, &[]) }
+fn run(body: &str, props: J) -> (Core, Fields) { run_with(&format!("PACK t 1\nPROP Thing.n: number\nPROP Box.done: bool\nPROP thing.kind: text\n{OWN}Box.go on-setter t:\n  ALWAYS:\n{body}"), props, &[]) }
 fn born(f: &Fields) -> Vec<String> { f.out.iter().filter_map(|o| o.get("born").map(|_| o["eid"].as_str().unwrap().to_string())).collect() }
 fn p<'a>(c: &'a Core, e: &str) -> &'a serde_json::Map<String, J> { &c.docs.get(e).unwrap_or_else(|| panic!("no entity {e}: {:?}", c.docs.keys().collect::<Vec<_>>())).props }
 
@@ -52,7 +52,7 @@ fn a_constructor_is_born_once_though_the_setter_runs_twice() {
 
 #[test]
 fn an_entity_that_exists_is_not_born_again() {
-    let pack = format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    Thing:t1 = Thing(kind: 'new', n: 1, note: None)\n");
+    let pack = format!("PACK t 1\nPROP Thing.n: number\nPROP Thing.kind: text\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    Thing:t1 = Thing(kind: 'new', n: 1, note: None)\n");
     let pre = [("Thing:t1", "Thing", json!({"kind": "old", "n": null}))];
     let (c, f) = run_with(&pack, json!({}), &pre);
     assert!(born(&f).is_empty(), "an entity that exists is not created again");
@@ -60,7 +60,7 @@ fn an_entity_that_exists_is_not_born_again() {
 
 #[test]
 fn a_foreign_entity_that_exists_is_not_born_again_and_keeps_its_class_list() {
-    let pack = format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    membrane::Config:voice:in:z = Thing(kind: 'in', person: 'Z')\n");
+    let pack = format!("PACK t 1\nPROP Thing.n: number\nPROP thing.person: text\nPROP thing.kind: text\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    membrane::Config:voice:in:z = Thing(kind: 'in', person: 'Z')\n");
     let pre = [("membrane::Config:voice:in:z", "Config", json!({"person": "Zed", "parents": ["cls:thing"]}))];
     let (c, f) = run_with(&pack, json!({}), &pre);
     assert_eq!(p(&c, "membrane::Config:voice:in:z")["parents"], json!(["cls:thing"]), "loaded as it was stored: the constructor added no class");
@@ -87,7 +87,7 @@ fn a_null_or_bad_key_creates_nothing_and_says_why() {
 
 #[test]
 fn print_and_parse_round_trip_a_constructor() {
-    let src = format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    membrane::Chat:message[this.id]:response = Reply(text: this.t, n: 1)\n");
+    let src = format!("PACK t 1\nPROP Thing.n: number\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    membrane::Chat:message[this.id]:response = Reply(text: this.t, n: 1)\n");
     let a = parse(&src).unwrap();
     assert_eq!(a, parse(&print(&a)).unwrap());
     assert!(print(&a).contains("membrane::Chat:message[this.id]:response = Reply(text: this.t, n: 1)"), "{}", print(&a));
@@ -103,7 +103,7 @@ fn a_constructor_is_typed_as_its_class() {
 /// A class a pack declares with getters ONLY (no setter, no prop) is a class: a constructor of it makes the entity, whether the target's prefix is the class (`Queue:q`) or not (`Embed:queue = EmbedQueue(...)`,
 /// membrane's sentence-vector queue); a constructor that makes nothing is never silent.
 fn getters_only(target: &str) -> (Core, Fields) {
-    let pack = format!("PACK t 1\nEmbedQueue.kind getter: 'queue'\nEmbedQueue.shown getter: this.eid\nBox.go on-setter t:\n  ALWAYS:\n    {target} = EmbedQueue(name: 'p')\n");
+    let pack = format!("PACK t 1\nPROP Thing.n: number\nPROP EmbedQueue.name: text\nEmbedQueue.kind getter: 'queue'\nEmbedQueue.shown getter: this.eid\nBox.go on-setter t:\n  ALWAYS:\n    {target} = EmbedQueue(name: 'p')\n");
     run_with(&pack, json!({}), &[])
 }
 #[test]
@@ -124,7 +124,7 @@ fn a_constructor_of_a_getters_only_class_makes_the_entity_under_another_prefix()
 /// A getter of the made entity that fails (here: a sql read with no store) is the GETTER's receipt (`the value is null`, on the entity); it is not a failure of the setter that made the entity, and the birth stays.
 #[test]
 fn a_getter_of_the_made_entity_that_fails_does_not_undo_the_birth() {
-    let pack = "PACK t 1\nQueue.rows getter: sql('SELECT 1')\nQueue.kind getter: 'queue'\nBox.go on-setter t:\n  ALWAYS:\n    Queue:q = Queue(name: 'p')\n";
+    let pack = "PACK t 1\nPROP Thing.n: number\nPROP Queue.name: text\nQueue.rows getter: sql('SELECT 1')\nQueue.kind getter: 'queue'\nBox.go on-setter t:\n  ALWAYS:\n    Queue:q = Queue(name: 'p')\n";
     let (c, f) = run_with(pack, json!({}), &[]);
     assert!(c.docs.contains_key("Queue:q"), "the birth was undone; refusals {:?}", f.refusals);
     assert_eq!(p(&c, "Queue:q")["name"], json!("p"));
@@ -134,7 +134,7 @@ fn a_getter_of_the_made_entity_that_fails_does_not_undo_the_birth() {
 /// `refused` on the entity says why, so the door can answer it. Nothing is left silent.
 #[test]
 fn a_setter_that_stores_an_error_value_leaves_the_receipt_and_undoes_its_other_writes() {
-    let pack = "PACK t 1\nBox.go on-setter t:\n  ALWAYS:\n    this.done = True\n    this.val = eval(\"Error('boom')\")\n";
+    let pack = "PACK t 1\nPROP Thing.n: number\nPROP Box.done: bool\nBox.go on-setter t:\n  ALWAYS:\n    this.done = True\n    this.val = eval(\"Error('boom')\")\n";
     let (c, f) = run_with(pack, json!({}), &[]);
     let r = p(&c, "Box:a").get("refused").cloned();
     assert!(r.as_ref().map_or(false, |r| r.to_string().contains("boom")), "no receipt that says why; refused={r:?} refusals={:?} props={:?}", f.refusals, p(&c, "Box:a"));
@@ -189,7 +189,7 @@ fn the_static_form_still_works_beside_make() {
 
 #[test]
 fn print_and_parse_round_trip_make() {
-    let src = "PACK t 1\nThing.shown getter: this.eid\nBox.go on-setter t:\n  ALWAYS:\n    Thing:t1 = make('Thing', {'kind': 'in'})\n";
+    let src = "PACK t 1\nPROP Thing.n: number\nPROP Thing.kind: text\nThing.shown getter: this.eid\nBox.go on-setter t:\n  ALWAYS:\n    Thing:t1 = make('Thing', {'kind': 'in'})\n";
     let a = parse(src).unwrap();
     assert_eq!(a, parse(&print(&a)).unwrap());
     assert!(print(&a).contains("Thing:t1 = make('Thing', {'kind': 'in'})"), "{}", print(&a));
@@ -198,6 +198,6 @@ fn print_and_parse_round_trip_make() {
 #[test]
 fn make_with_one_argument_is_a_pack_error_that_names_the_form() {
     let mut f = Fields::goalgraph();
-    let e = f.set_pack("t", &format!("PACK t 1\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    Thing:t1 = make('Thing')\n")).unwrap_err();
+    let e = f.set_pack("t", &format!("PACK t 1\nPROP Thing.n: number\n{OWN}Box.go on-setter t:\n  ALWAYS:\n    Thing:t1 = make('Thing')\n")).unwrap_err();
     assert!(e.contains("make(cls, props)"), "{e}");
 }

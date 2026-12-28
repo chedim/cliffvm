@@ -14,7 +14,7 @@ impl Host for H {
     fn live(&self, _: &str, _: bool) -> Option<String> { None }
 }
 
-const PACK: &str = "PACK ap 1\nBox.go on-setter run:\n  APPLY this.src\n";
+const PACK: &str = "PACK ap 1\nPROP Box.m: number\nPROP Box.out: number\nBox.go on-setter run:\n  APPLY this.src\n";
 
 fn world(src: &str) -> (Core, Fields, i64) {
     let mut f = Fields::goalgraph();

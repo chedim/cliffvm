@@ -4,7 +4,12 @@
 use cliffvm::host::{Host, Options};
 use serde_json::{json, Map};
 
-fn host() -> Host { Host::open({ let mut o = Options::new(None); o.effects = false; o }).unwrap() }
+fn host() -> Host {
+    let h = Host::open({ let mut o = Options::new(None); o.effects = false; o }).unwrap();
+    h.load_pack("blob", "PACK blob 1\nPROP Blob.name: text\nPROP Blob.v: text\n").unwrap();
+    h.rebuild();
+    h
+}
 
 #[test]
 fn a_field_host_keeps_no_writes_in_the_trigger_queue() {

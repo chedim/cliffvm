@@ -15,7 +15,7 @@ fn host(tag: &str) -> Host {
     let mut o = Options::new(Some(tmpfile(tag)));
     o.effects = true;
     let h = Host::open(o).unwrap();
-    h.load_pack("ep", "PACK ep 1\nBox.out getter: eval(this, this.read) if this.read != None else None\n").unwrap();
+    h.load_pack("ep", "PACK ep 1\nPROP Box.read: text\nBox.out getter: eval(this, this.read) if this.read != None else None\n").unwrap();
     h.rebuild();
     h
 }
