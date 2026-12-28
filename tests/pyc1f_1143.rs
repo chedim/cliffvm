@@ -4,7 +4,7 @@ use cliffvm::expr;
 use cliffvm::pyc1f::{c1f_to_python, engine_error, python_to_c1f, render, Options};
 use cliffvm::syntax::{self, Pack};
 
-fn opts() -> Options { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![] } }
+fn opts() -> Options { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![], known: None } }
 
 fn c1f(py: &str) -> String {
     match python_to_c1f(py, &opts()) { Ok(o) => o.c1f, Err(d) => panic!("refused: {}", d.iter().map(render).collect::<Vec<_>>().join(" | ")) }
@@ -301,6 +301,61 @@ fn an_engine_refusal_names_the_line_of_the_python() {
     let c_line = o.c1f.lines().position(|l| l.starts_with("A.z getter")).unwrap() + 1;
     assert_eq!(o.lines[c_line - 1], 8);
     assert_eq!(engine_error(&format!("getter A.z: line {c_line}: boom"), &o.lines), "getter A.z: line 8: boom");
+}
+
+// ---- a name nothing defines ---------------------------------------------------------------------------------------------------------
+
+fn with_known(py: &str, known: &[&str]) -> Result<String, Vec<String>> {
+    let o = Options { known: Some(known.iter().map(|s| s.to_string()).collect()), ..opts() };
+    python_to_c1f(py, &o).map(|o| o.c1f).map_err(|d| d.iter().map(render).collect())
+}
+
+/// the live text of 12-28 (Haiku on Memo): `chat_ref` is defined nowhere, `chat` returns an id text
+const CHAT_REF: &str = "class ChatMessageAnswer(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def situations(self):\n        return [m for m in self.chat_ref.unanswered]\n";
+
+#[test]
+fn a_name_nothing_defines_is_refused_with_the_nearest_name() {
+    let r = with_known(CHAT_REF, &["args", "state"]).unwrap_err();
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0], "line 8, col 28: `self.chat_ref`: no property chat_ref: nothing in this class or its bases defines it. Did you mean chat?");
+}
+
+#[test]
+fn a_name_the_class_or_its_bases_or_the_vm_defines_is_accepted() {
+    let py = "class A(Phase):\n    reply: str\n\n    @property\n    def x(self):\n        return [self.reply, self.args, self.eid, self.updated, self.y]\n\n    @on_set('situations')\n    def run(self):\n        self.reply = self.x\n";
+    let c = with_known(py, &["args", "y"]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(c.contains("A.x getter"), "{c}");
+    // the property a trigger names is a name of the class too; a name written to that nothing defines is refused
+    assert!(with_known("class A(Phase):\n    @on_set('situations')\n    def run(self):\n        self.situations = self.situations\n", &["args"]).is_ok());
+    assert!(with_known("class A(Phase):\n    @on_set('situations')\n    def run(self):\n        self.out = 1\n", &["args"]).is_err());
+}
+
+#[test]
+fn without_known_a_name_is_not_checked() {
+    assert!(python_to_c1f(CHAT_REF, &opts()).is_ok(), "no known names given: nothing to check them against");
+    assert!(python_to_c1f("class A:\n    @property\n    def x(self):\n        return self.nowhere\n", &opts()).is_ok());
+}
+
+#[test]
+fn a_property_that_is_an_id_text_is_not_an_entity() {
+    let py = "class A(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def n(self):\n        return len(self.chat.unanswered)\n";
+    let r = refused(py);
+    assert_eq!(r, vec!["line 8, col 20: `self.chat`: self.chat is a text, not an entity. entity(self.chat).unanswered reads the entity.".to_string()]);
+    let w = "class A(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @on_set('situations')\n    def run(self):\n        self.chat.report = {'text': 'x'}\n";
+    assert_eq!(refused(w), vec!["line 8, col 9: `self.chat`: self.chat is a text, not an entity. entity(self.chat).report reads the entity.".to_string()]);
+    // the entity read of the text is the form that works; a text that is no id is nobody's mistake
+    let ok = "class A(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def n(self):\n        return len(entity(self.chat).unanswered)\n";
+    assert!(python_to_c1f(ok, &opts()).is_ok());
+    let plain = "class A(Phase):\n    @property\n    def t(self):\n        return 'hello there'\n\n    @property\n    def n(self):\n        return len(self.t.words)\n";
+    assert!(python_to_c1f(plain, &opts()).is_ok());
+}
+
+#[test]
+fn py_to_c1f_takes_the_known_names_as_a_second_argument() {
+    let v = ev("[str(why(r)) for r in [py_to_c1f('class A(Phase):\\n    @property\\n    def x(self):\\n        return self.chat_ref\\n', ['args'])]][0]").unwrap();
+    assert!(v.as_str().unwrap().contains("no property chat_ref"), "{v}");
+    let v = ev("py_to_c1f('class A(Phase):\\n    @property\\n    def x(self):\\n        return self.args\\n', ['args'])").unwrap();
+    assert!(v.as_str().unwrap().contains("A.x getter"), "{v}");
 }
 
 // ---- the builtins ------------------------------------------------------------------------------------------------------------------

@@ -11,9 +11,9 @@ pub use emit::is_entity_literal;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diag { pub line: usize, pub col: usize, pub written: String, pub why: String }
 
-/// What the host tells the transpiler: the `PACK` and `IMPORT` lines of the model's text, and the names of the functions the host registers besides the engine's own.
+/// What the host tells the transpiler: the `PACK` and `IMPORT` lines of the model's text, the names of the functions the host registers besides the engine's own, and the names of the properties of the classes the model's class extends (`known`: `None` = `self.<name>` is not checked).
 #[derive(Debug, Clone, Default)]
-pub struct Options { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String> }
+pub struct Options { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String>, pub known: Option<Vec<String>> }
 
 /// The c1f text, and for each of its lines the line of the Python it came from (0 for a derived line).
 #[derive(Debug, Clone, PartialEq)]
