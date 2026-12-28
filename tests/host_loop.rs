@@ -166,9 +166,10 @@ fn a_pack_entity_written_outside_loads_reloads_refuses_and_replays_to_the_same_p
     let tag = |s: &str| format!("PACK mine 1\nPROP Box.w: number\nBox.label getter: '{s}' + str(this.w)\n");
     let h = Host::open({ let mut o = Options::new(None); o.clock = ticking(); o }).unwrap();
     h.rebuild();
-    h.born("Box:a", "Box", props(json!({"w": 1})), "person");
+    h.born("Box:a", "Box", Map::new(), "person");   // `w` is declared by the pack, so it is written once the pack is there
     assert_eq!(h.get("Box:a", "label"), J::Null, "no pack yet");
     h.born("Pack:mine", "Pack", props(json!({"text": tag("one ")})), "person");
+    h.write("Box:a", "w", json!(1), "person");
     assert_eq!(h.get("Box:a", "label"), json!("one 1"));
     assert_eq!((h.get("Pack:mine", "loaded"), h.get("Pack:mine", "error")), (json!(true), J::Null));
     h.write("Pack:mine", "text", json!(tag("two ")), "person");                   // hot reload

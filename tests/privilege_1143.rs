@@ -184,8 +184,8 @@ fn a_grant_for_a_file_loaded_pack_does_not_remove_it_and_survives_a_restart() {
 #[test]
 fn a_removed_pack_leaves_no_stale_values_of_its_getters() {
     let h = host();
-    h.born("Box:a", "Box", props(json!({"w": 1, "keep": "me"})), "person");
     h.born("Pack:mine", "Pack", props(json!({"text": "PACK mine 1\nPROP Box.keep: text\nPROP Box.w: number\nBox.label getter: 'l' + str(this.w)\nBox.size getter: this.w * 10\n"})), "person");
+    h.born("Box:a", "Box", props(json!({"w": 1, "keep": "me"})), "person");
     assert_eq!((h.get("Box:a", "label"), h.get("Box:a", "size")), (json!("l1"), json!(10)));
     h.write("Pack:mine", "text", json!(""), "person");
     assert_eq!(h.get("Box:a", "label"), J::Null, "the getter's value is cleared");
