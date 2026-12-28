@@ -440,7 +440,7 @@ fn a_second_argument_to_entity_is_refused_with_the_assignment() {
     assert_eq!(r, vec!["line 4, col 16: `entity('membrane::Chat:main.report', 1)`: entity() takes one id; a property is written by assignment: entity('membrane::Chat:main').report = <value>.".to_string()]);
     let r = python_to_c1f("class A(Phase):\n    @property\n    def x(self):\n        return entity('Box:1', 1)\n", &opts()).unwrap_err();
     let r: Vec<String> = r.iter().map(render).collect();
-    assert_eq!(r, vec!["line 4, col 16: `entity('Box:1', 1)`: entity() takes one id; a property is written by assignment: entity('Class:key').<prop> = <value>.".to_string()]);
+    assert_eq!(r, vec!["line 4, col 16: `entity('Box:1', 1)`: entity() takes one id; a property is written by assignment: entity('Box:1').<prop> = <value>.".to_string()]);
 }
 
 #[test]
