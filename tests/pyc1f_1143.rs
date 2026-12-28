@@ -400,9 +400,9 @@ fn a_refusal_of_py_to_c1f_is_an_error_value_a_getter_can_read() {
 const CHANNEL: &str = "class AnswerUnansweredChat(Phase):\n    @property\n    def chat(self):\n        return 'membrane::Chat:main'\n\n    @property\n    def situations(self):\n        return [m for m in channel.chat.unanswered if m.via in ('api', 'chat')]\n\n    @on_set('situations')\n    def run(self, situation):\n        channel.chat.report = {'text': 'Yes, I am here.', 'since': situation.at}\n";
 
 #[test]
-fn a_bare_name_nothing_defines_is_refused_with_the_nearest_property() {
+fn a_bare_name_nothing_defines_is_refused() {
     let r = with_known(CHANNEL, &["args", "state"]).unwrap_err();
-    assert!(r.iter().any(|d| d == "line 8, col 33: `channel`: no name channel: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>. Did you mean self.chat?"), "{r:?}");
+    assert!(r.iter().any(|d| d == "line 8, col 28: `channel`: no name channel: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>."), "{r:?}");
     assert!(r.iter().any(|d| d.starts_with("line 12, col 9: `channel`: no name channel:")), "{r:?}");
 }
 
@@ -415,4 +415,10 @@ fn a_bare_name_the_code_defines_is_accepted() {
 #[test]
 fn a_bare_name_is_not_checked_without_the_known_names() {
     python_to_c1f(CHANNEL, &opts()).unwrap();
+}
+
+#[test]
+fn a_bare_name_near_a_property_offers_it() {
+    let r = with_known("class A(Phase):\n    @property\n    def chat(self):\n        return 1\n\n    @property\n    def x(self):\n        return chats\n", &["args"]).unwrap_err();
+    assert_eq!(r[0], "line 8, col 16: `chats`: no name chats: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>. Did you mean self.chat?");
 }

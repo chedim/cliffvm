@@ -137,4 +137,9 @@ pub fn unknown_property(n: &str, near: &[String]) -> String {
     if near.is_empty() { base } else { format!("{base} Did you mean {}?", near.join(", ")) }
 }
 
+pub fn unknown_name(n: &str, near: &[String]) -> String {
+    let base = format!("no name {n}: a name is a local, a parameter or a loop variable; the class's own properties are self.<name>.");
+    if near.is_empty() { base } else { format!("{base} Did you mean {}?", near.join(", ")) }
+}
+
 pub fn text_entity(x: &str, n: &str) -> String { format!("self.{x} is a text, not an entity. entity(self.{x}).{n} is the entity's property.") }

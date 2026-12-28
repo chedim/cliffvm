@@ -102,6 +102,18 @@ impl<'a> Em<'a> {
         }
     }
 
+    /// a bare name is a local the code assigns, a parameter (the one written value of a setter), a loop or comprehension variable, a class name, or a name of the engine (`acc`, the value so far inside `fold`); checked when the host lists the known names (the same switch as `self.<name>`)
+    fn bare_name_ok(&mut self, e: &E, n: &str, cx: &Cx) -> bool {
+        let Some(known) = self.known else { return true };
+        let is_param = cx.subst.as_ref().map_or(false, |(p, _)| p == n);
+        if n == "self" || n == "acc" || is_param || cx.bound.iter().any(|b| b == n) || n.chars().next().map_or(true, |c| !c.is_lowercase())
+            || crate::expr::RESERVED.contains(&n) || self.functions.iter().any(|f| f == n) { return true; }
+        let props: Vec<&str> = self.own.iter().chain(known.iter()).map(String::as_str).collect();
+        let near: Vec<String> = words::near_names(n, &props).into_iter().map(|x| format!("self.{x}")).collect();
+        self.refuse(e.s, e.e, words::unknown_name(n, &near));
+        false
+    }
+
     fn ex(&mut self, e: &E, cx: &mut Cx) -> X {
         match &e.k {
             K::Bad => None,
@@ -115,7 +127,7 @@ impl<'a> Em<'a> {
                 let one = pieces.len() == 1;
                 Some((pieces.join(" + "), if one { 8 } else { 5 }))
             }
-            K::Name(n) => Some((self.name(n, cx), 8)),
+            K::Name(n) => { if !self.bare_name_ok(e, n, cx) { return None; } Some((self.name(n, cx), 8)) }
             K::List(v) | K::Tuple(v) => {
                 let mut o = vec![];
                 for x in v { o.push(self.ex(x, cx)?.0); }
