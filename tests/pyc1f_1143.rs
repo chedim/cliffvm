@@ -4,7 +4,7 @@ use cliffvm::expr;
 use cliffvm::pyc1f::{c1f_to_python, engine_error, python_to_c1f, render, Options};
 use cliffvm::syntax::{self, Pack};
 
-fn opts() -> Options { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)] } }
+fn opts() -> Options { Options { pack: Some("t".into()), version: "1".into(), imports: vec![("phase".into(), 1)], functions: vec![] } }
 
 fn c1f(py: &str) -> String {
     match python_to_c1f(py, &opts()) { Ok(o) => o.c1f, Err(d) => panic!("refused: {}", d.iter().map(render).collect::<Vec<_>>().join(" | ")) }
@@ -268,7 +268,7 @@ fn shapes_of_a_class_the_engine_has_no_form_for() {
 fn shapes_of_an_expression_the_engine_has_no_form_for() {
     let get = |body: &str| one(&format!("class A:\n    @property\n    def x(self):\n        return {body}\n"));
     assert_eq!(get("{1: 2}"), "line 4, col 17: `1`: a dict key is a text literal: {'name': v}.");
-    assert_eq!(get("[a for a in self.l for b in a]"), "line 4, col 16: `[a for a in self.l for b in a]`: a comprehension has one for and one if.");
+    assert_eq!(get("[a for a in self.l for b in a]"), "line 4, col 16: `[a for a in self.l for b in a]`: a comprehension has one for.");
     assert_eq!(get("(a for a in self.l)"), "line 4, col 16: `(a for a in self.l)`: a generator is not a value. Write [ ... ] for a list.");
     assert_eq!(get("{1, 2}"), "line 4, col 16: `{1, 2}`: no set. A list [a, b]; distinct(xs) drops the repeats.");
     assert_eq!(get("(y := 1)"), "line 4, col 17: `y := 1`: no := here. Write a local on its own line.");
@@ -277,7 +277,7 @@ fn shapes_of_an_expression_the_engine_has_no_form_for() {
 #[test]
 fn the_wrong_python_a_model_writes_gets_a_reason_at_its_place() {
     // JavaScript shapes: the class header and the methods
-    assert_eq!(one("class ChatReply extends Phase {\n  get unanswered() { return 1; }\n}\n"), "line 1, col 18: `extends`: not valid Python: expected ':' or '(', found the name extends.");
+    assert_eq!(one("class ChatReply extends Phase {\n  get unanswered() { return 1; }\n}\n"), "line 1, col 17: `extends`: not valid Python: expected ':' or '(', found the name extends.");
     assert_eq!(one("class A:\n    get x() {\n        return 1\n    }\n"), "line 2, col 9: `x`: not valid Python: expected end of line, found the name x.");
     assert_eq!(one("class A:\n    def x(self) {\n        return 1\n    }\n"), "line 2, col 17: `{`: not valid Python: expected ':', found '{'.");
     assert_eq!(one("class A:\n    @property\n    def x(self):\n        return 1;\n        let y = 2;\n"), "line 5, col 13: `y`: not valid Python: expected end of line, found the name y.");
@@ -299,8 +299,8 @@ fn an_engine_refusal_names_the_line_of_the_python() {
     assert!(r.is_err());
     let o = python_to_c1f("class A:\n    @property\n    def x(self):\n        return self.y\n\n    @property\n    def z(self):\n        return self.x\n", &opts()).unwrap();
     let c_line = o.c1f.lines().position(|l| l.starts_with("A.z getter")).unwrap() + 1;
-    assert_eq!(o.lines[c_line - 1], 7);
-    assert_eq!(engine_error(&format!("getter A.z: line {c_line}: boom"), &o.lines), "getter A.z: line 7: boom");
+    assert_eq!(o.lines[c_line - 1], 8);
+    assert_eq!(engine_error(&format!("getter A.z: line {c_line}: boom"), &o.lines), "getter A.z: line 8: boom");
 }
 
 // ---- the builtins ------------------------------------------------------------------------------------------------------------------

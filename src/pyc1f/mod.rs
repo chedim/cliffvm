@@ -1,0 +1,60 @@
+//! The Python / c1f transpiler (docs/python-c1f.md, #1143): what the model is shown is c1f as Python (`show`), what it writes is Python made c1f (`emit`).
+mod emit;
+mod lex;
+mod parse;
+mod show;
+mod words;
+
+pub use emit::is_entity_literal;
+
+/// One refusal: where it is in the model's Python, what was written, and why the engine cannot take it (with the rewrite that works).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diag { pub line: usize, pub col: usize, pub written: String, pub why: String }
+
+/// What the host tells the transpiler: the `PACK` and `IMPORT` lines of the model's text, and the names of the functions the host registers besides the engine's own.
+#[derive(Debug, Clone, Default)]
+pub struct Options { pub pack: Option<String>, pub version: String, pub imports: Vec<(String, u32)>, pub functions: Vec<String> }
+
+/// The c1f text, and for each of its lines the line of the Python it came from (0 for a derived line).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Out { pub c1f: String, pub lines: Vec<usize> }
+
+/// A pack shown as Python, and the expressions the printer carried as c1f text (none for the packs of the seat except where the page lists them).
+#[derive(Debug, Clone)]
+pub struct Shown { pub python: String, pub hatched: Vec<String> }
+
+pub fn render(d: &Diag) -> String { format!("line {}, col {}: `{}`: {}", d.line, d.col, d.written, d.why) }
+
+pub fn python_to_c1f(src: &str, opt: &Options) -> Result<Out, Vec<Diag>> {
+    let (module, mut diags) = parse::parse_module(src);
+    let Some(m) = module else { return Err(diags) };
+    let mut em = emit::Em { src, diags: vec![], out: vec![], m: &m, functions: &opt.functions };
+    em.module(opt);
+    diags.append(&mut em.diags);
+    if !diags.is_empty() { diags.sort_by_key(|d| (d.line, d.col)); return Err(diags); }
+    let mut c1f = String::new();
+    let mut lines = vec![];
+    for (t, l) in em.out { c1f.push_str(&t); c1f.push('\n'); lines.push(l); }
+    Ok(Out { c1f, lines })
+}
+
+pub fn c1f_to_python(src: &str) -> Result<String, String> { show::show(src).map(|s| s.python) }
+pub fn show(src: &str) -> Result<Shown, String> { show::show(src) }
+
+/// An engine refusal of the c1f made from the model's Python, with each `line N` of the c1f as the line of the Python it came from.
+pub fn engine_error(msg: &str, lines: &[usize]) -> String {
+    let mut out = String::new();
+    let mut rest = msg;
+    while let Some(i) = rest.find("line ") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 5..];
+        let n: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        match n.parse::<usize>().ok().and_then(|k| lines.get(k.wrapping_sub(1))).copied() {
+            Some(py) if py > 0 => { out.push_str(&format!("line {py}")); }
+            _ => { out.push_str("line "); out.push_str(&n); }
+        }
+        rest = &after[n.len()..];
+    }
+    out.push_str(rest);
+    out
+}

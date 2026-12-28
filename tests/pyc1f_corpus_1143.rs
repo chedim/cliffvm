@@ -62,13 +62,17 @@ fn every_shipped_pack_makes_the_round_trip() {
     let mut fs = vec![];
     files(&root, &mut fs);
     assert!(fs.len() > 90, "the shipped packs: {} files", fs.len());
+    // the host's own functions (a peer's walk, grep, ...): every lowercase name the packs call
+    let mut functions: Vec<String> = vec![];
+    for f in &fs { let s = std::fs::read_to_string(f).unwrap(); let b = s.as_bytes(); let mut i = 0; while i < b.len() { if b[i] == b'(' && i > 0 && (b[i - 1].is_ascii_lowercase() || b[i - 1] == b'_') { let mut j = i; while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') { j -= 1; } if j == 0 || b[j - 1] != b'.' { let n = s[j..i].to_string(); if !functions.contains(&n) { functions.push(n); } } } i += 1; } }
+    let opts = cliffvm::pyc1f::Options { functions, ..Default::default() };
     let (mut ok, mut bad, mut classes, mut defs) = (0, vec![], 0usize, 0usize);
     for f in &fs {
         let src = std::fs::read_to_string(f).unwrap();
         let name = f.strip_prefix(&root).unwrap().display().to_string();
         let a = match syntax::parse_full(&src) { Ok(p) => p, Err(e) => { bad.push(format!("{name}: the original does not parse: {e}")); continue } };
         let py = match cliffvm::pyc1f::c1f_to_python(&src) { Ok(p) => p, Err(e) => { bad.push(format!("{name}: to Python: {e}")); continue } };
-        let back = match cliffvm::pyc1f::python_to_c1f(&py, &Default::default()) {
+        let back = match cliffvm::pyc1f::python_to_c1f(&py, &opts) {
             Ok(o) => o, Err(d) => { bad.push(format!("{name}: back: {}", d.iter().take(3).map(cliffvm::pyc1f::render).collect::<Vec<_>>().join(" | "))); continue }
         };
         let b = match syntax::parse_full(&back.c1f) { Ok(p) => p, Err(e) => { bad.push(format!("{name}: the engine refused the c1f made from the Python: {e}")); continue } };
