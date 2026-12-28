@@ -146,3 +146,18 @@ pub fn unknown_name(n: &str, near: &[String]) -> String {
 }
 
 pub fn text_entity(x: &str, n: &str) -> String { format!("self.{x} is a text, not an entity. entity(self.{x}).{n} is the entity's property.") }
+
+/// a field the class declares that nothing in it reads: the model fills it in for a run and no setter acts on it
+pub fn field_unread(f: &str, id: Option<&str>) -> String {
+    let base = format!("field {f} is never read: an @on_set('{f}') acts on what the model fills in");
+    match id { Some(i) => format!("{base}, e.g. entity('{i}').<prop> = self.{f}"), None => base }
+}
+
+/// an `entity('<text>')` whose text is no id (it has no `Class:key` shape) and names no entity
+pub fn no_such_entity(near: Option<&str>) -> String {
+    let base = "no such entity: an id is Class:key or ns::Class:key.".to_string();
+    match near { Some(n) => format!("{base} Did you mean entity('{n}')?"), None => base }
+}
+
+/// an `entity('Class:key')` of a class that does not exist
+pub fn no_such_class(class: &str) -> String { format!("no such class {class}: no entity of it exists or can be born.") }

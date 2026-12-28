@@ -390,7 +390,7 @@ fn a_refusal_of_py_to_c1f_is_an_error_value_a_getter_can_read() {
     // the seat reads the refusal inside a comprehension, so it is a value and no failure of the entity
     let v = ev("[(str(why(r)) if r is Error else r) for r in [py_to_c1f('import os\\n')]][0]").unwrap();
     assert!(v.as_str().unwrap().contains("line 1, col 1: `import os`: no module os is loaded."), "{v}");
-    let v = ev("[(str(why(r)) if r is Error else r) for r in [py_to_c1f('class A:\\n    x: str\\n')]][0]").unwrap();
+    let v = ev("[(str(why(r)) if r is Error else r) for r in [py_to_c1f('class A:\\n    x: str\\n\\n    @property\\n    def y(self):\\n        return self.x\\n')]][0]").unwrap();
     assert!(v.as_str().unwrap().contains("A.x"), "an accepted text is the c1f: {v}");
 }
 
@@ -515,13 +515,13 @@ const NOID: &str = "class AnswerChat(Phase):\n    @property\n    def situations(
 #[test]
 fn an_entity_text_that_is_no_id_is_refused() {
     let r = host(NOID, &["membrane::Chat:main"], &["Chat"]).unwrap_err();
-    assert!(r.iter().any(|d| d == "line 4, col 29: `entity('Chat_main')`: no such entity: an id is Class:key or ns::Class:key. Did you mean entity('membrane::Chat:main')?"), "{r:?}");
+    assert!(r.iter().any(|d| d == "line 4, col 28: `entity('Chat_main')`: no such entity: an id is Class:key or ns::Class:key. Did you mean entity('membrane::Chat:main')?"), "{r:?}");
 }
 
 #[test]
 fn an_entity_text_that_is_no_id_and_has_no_near_one_has_no_suggestion() {
     let r = host(&NOID.replace("Chat_main", "Zed_zed"), &["membrane::Chat:main"], &["Chat"]).unwrap_err();
-    assert!(r.iter().any(|d| d == "line 4, col 29: `entity('Zed_zed')`: no such entity: an id is Class:key or ns::Class:key."), "{r:?}");
+    assert!(r.iter().any(|d| d == "line 4, col 28: `entity('Zed_zed')`: no such entity: an id is Class:key or ns::Class:key."), "{r:?}");
 }
 
 #[test]

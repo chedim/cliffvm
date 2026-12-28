@@ -72,7 +72,7 @@ struct Cx { subst: Option<(String, String)>, bound: Vec<String>, depth: usize }
 
 /// `known`: the properties of the classes the model's class extends, as the host lists them (None: `self.<name>` is not checked); `own`: the names the class being read defines;
 /// `ids`: its properties whose getter returns one id text (`'membrane::Chat:main'`), which is a text and no entity
-pub struct Em<'a> { pub src: &'a str, pub diags: Vec<Diag>, pub out: Vec<Line>, pub m: &'a Module, pub functions: &'a [String], pub known: Option<&'a [String]>, pub exists: Option<&'a dyn Fn(&str) -> bool>, pub own: Vec<String>, pub ids: Vec<String> }
+pub struct Em<'a> { pub src: &'a str, pub diags: Vec<Diag>, pub out: Vec<Line>, pub m: &'a Module, pub functions: &'a [String], pub known: Option<&'a [String]>, pub exists: Option<&'a dyn Fn(&str) -> bool>, pub class_exists: Option<&'a dyn Fn(&str) -> bool>, pub own: Vec<String>, pub ids: Vec<String>, pub used: Vec<String> }
 
 type X = Option<(String, u8)>;   // the c1f text and its precedence: 0 conditional, 1 or, 2 and, 3 not, 4 comparison, 5 + -, 6 * /, 7 unary minus, 8 atom
 
@@ -96,6 +96,7 @@ impl<'a> Em<'a> {
     fn self_name_ok(&mut self, e: &E, b: &E, n: &str, read: bool) -> bool {
         match &b.k {
             K::Name(s) if s == "self" => {
+                self.used.push(n.to_string());
                 let Some(known) = self.known else { return true };
                 let c = c1f_name(n);
                 if self.own.iter().chain(known.iter()).any(|k| k == n || *k == c) || crate::vm::vm_provided(&c).is_some() { return true; }
@@ -242,6 +243,7 @@ impl<'a> Em<'a> {
         if args.len() != 1 || !kw.is_empty() { self.refuse(e.s, e.e, words::arity("entity", "one id: entity('Class:key')")); return None; }
         let a = &args[0];
         if let K::Str(s) = &a.k { if let Some((id, prop)) = self.split_id(s) { self.refuse(e.s, e.e, words::property_in_id(&id, &prop)); return None; } }
+        if let K::Str(s) = &a.k { if !self.id_text_ok(e, s) { return None; } }
         match &a.k {
             K::Str(s) if is_entity_literal(s) => Some((s.clone(), 8)),
             K::FStr(parts) => {
@@ -443,12 +445,13 @@ impl<'a> Em<'a> {
         let cls = c.name.clone();
         self.own.clear();
         self.ids.clear();
+        self.used.clear();
         for s in &c.body {
             match &s.k {
                 SK::Ann(t, ..) => { if let K::Name(p) = &t.k { self.own.push(p.clone()); } }
                 SK::Def(d) => {
                     self.own.push(d.name.clone());
-                    for dec in &d.decs { if let K::Call(f, a, _) = &dec.k { if matches!(&f.k, K::Name(n) if n.starts_with("on_")) { if let Some(E { k: K::Str(p), .. }) = a.first() { self.own.push(p.clone()); } } } }
+                    for dec in &d.decs { if let K::Call(f, a, _) = &dec.k { if matches!(&f.k, K::Name(n) if n.starts_with("on_")) { if let Some(E { k: K::Str(p), .. }) = a.first() { self.own.push(p.clone()); self.used.push(p.clone()); } } } }
                     let body: Vec<&St> = d.body.iter().filter(|x| !matches!(&x.k, SK::Pass | SK::Expr(E { k: K::Str(_), .. }))).collect();
                     if let [St { k: SK::Return(Some(E { k: K::Str(v), .. })), .. }] = body.as_slice() { if is_entity_literal(v) { self.ids.push(d.name.clone()); } }
                 }
@@ -468,7 +471,54 @@ impl<'a> Em<'a> {
                 _ => self.refuse(s.s, s.e, words::class_body()),
             }
         }
-        let _ = st;
+        if self.exists.is_some() {
+            let eg = self.first_id_in(&self.src[st.s.min(self.src.len())..st.e.min(self.src.len())]);
+            for s in &c.body {
+                if let SK::Ann(t, ..) = &s.k { if let K::Name(p) = &t.k { if !self.used.iter().any(|u| u == p) { self.refuse(s.s, s.e, words::field_unread(p, eg.as_deref())); } } }
+            }
+        }
+    }
+
+    /// the first entity id written as a literal in `entity('<id>')` in a text
+    fn first_id_in(&self, text: &str) -> Option<String> {
+        let mut rest = text;
+        while let Some(i) = rest.find("entity('") {
+            let after = &rest[i + 8..];
+            let id = after.split('\'').next().unwrap_or("");
+            if is_entity_literal(id) { return Some(id.to_string()); }
+            rest = after;
+        }
+        None
+    }
+
+    /// the entity a text names, when the host can say there is none and cannot be: no `Class:key` shape, or a class (no namespace) the host and the text's own classes lack
+    fn id_text_ok(&mut self, e: &E, s: &str) -> bool {
+        let Some(exists) = self.exists else { return true };
+        if exists(s) { return true; }
+        if !is_entity_literal(s) {
+            let near = self.near_id(s, exists);
+            self.refuse(e.s, e.e, words::no_such_entity(near.as_deref()));
+            return false;
+        }
+        if let (Some(class_exists), false) = (self.class_exists, s.contains("::")) {
+            let class = s.split(':').next().unwrap_or("");
+            let own = self.m.body.iter().any(|x| matches!(&x.k, SK::Class(c) if c.name == class));
+            if !class.is_empty() && !own && !class_exists(class) { self.refuse(e.s, e.e, words::no_such_class(class)); return false; }
+        }
+        true
+    }
+
+    /// an existing id near a text that is no id: the `_` read as `:`, with a namespace the text itself writes
+    fn near_id(&self, s: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+        let base = s.replace('_', ":");
+        let mut nss: Vec<String> = vec![];
+        let mut rest = self.src;
+        while let Some(i) = rest.find("::") {
+            let ns: String = rest[..i].chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+            if !ns.is_empty() && !nss.contains(&ns) { nss.push(ns); }
+            rest = &rest[i + 2..];
+        }
+        std::iter::once(base.clone()).chain(nss.iter().map(|n| format!("{n}::{base}"))).find(|c| exists(c))
     }
 
     fn type_of(&mut self, a: &E) -> Option<String> {
@@ -576,10 +626,11 @@ impl<'a> Em<'a> {
     /// an expression written inside a text (a schedule's anchor): Python, read as such; its refusals are reported at the decorator
     fn sub_expr(&mut self, text: &str, dec: &E) -> Option<String> {
         let (e, mut diags) = super::parse::parse_expr_text(text);
-        let mut sub = Em { src: text, diags: vec![], out: vec![], m: self.m, functions: self.functions, known: self.known, exists: self.exists, own: self.own.clone(), ids: self.ids.clone() };
+        let mut sub = Em { src: text, diags: vec![], out: vec![], m: self.m, functions: self.functions, known: self.known, exists: self.exists, class_exists: self.class_exists, own: self.own.clone(), ids: self.ids.clone(), used: vec![] };
         let mut cx = Cx { subst: None, bound: vec![], depth: 0 };
         let r = match &e { Some(e) => sub.ex(e, &mut cx), None => None };
         diags.append(&mut sub.diags);
+        self.used.append(&mut sub.used);
         let (line, col) = super::lex::line_col(self.src, dec.s);
         for d in diags { self.diags.push(Diag { line, col, written: text.to_string(), why: d.why }); }
         r.map(|x| x.0)

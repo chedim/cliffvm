@@ -38,7 +38,7 @@ pub fn render(d: &Diag) -> String { format!("line {}, col {}: `{}`: {}", d.line,
 pub fn python_to_c1f(src: &str, opt: &Options) -> Result<Out, Vec<Diag>> {
     let (module, mut diags) = parse::parse_module(src);
     let Some(m) = module else { return Err(diags) };
-    let mut em = emit::Em { src, diags: vec![], out: vec![], m: &m, functions: &opt.functions, known: opt.known.as_deref(), exists: opt.exists.map(|e| e.0), own: vec![], ids: vec![] };
+    let mut em = emit::Em { src, diags: vec![], out: vec![], m: &m, functions: &opt.functions, known: opt.known.as_deref(), exists: opt.exists.map(|e| e.0), class_exists: opt.class_exists.map(|e| e.0), own: vec![], ids: vec![], used: vec![] };
     em.module(opt);
     diags.append(&mut em.diags);
     if !diags.is_empty() { diags.sort_by_key(|d| (d.line, d.col)); return Err(diags); }
