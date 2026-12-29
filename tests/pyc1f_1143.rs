@@ -208,6 +208,16 @@ fn what_is_shown_comes_back_the_same() {
     assert_eq!(syntax::parse_full(&back.c1f).unwrap().setters, syntax::parse_full(src).unwrap().setters);
 }
 
+#[test]
+fn a_constructor_with_a_class_given_as_a_value_is_shown_and_comes_back() {
+    let src = "PACK t 1\nA.status on-setter go:\n  WHEN True:\n    (this.go['id']) = make(this.go['cls'], this.go['props'])\n";
+    let shown = cliffvm::pyc1f::show(src).unwrap();
+    assert!(shown.hatched.is_empty(), "no raw line: {:?}\n{}", shown.hatched, shown.python);
+    assert!(shown.python.contains("make(self.go['id'], self.go['cls'], self.go['props'])"), "{}", shown.python);
+    let back = python_to_c1f(&shown.python, &Options::default()).unwrap();
+    assert_eq!(syntax::parse_full(&back.c1f).unwrap().setters, syntax::parse_full(src).unwrap().setters);
+}
+
 // ---- refusals: the words -----------------------------------------------------------------------------------------------------------
 
 #[test]

@@ -44,6 +44,7 @@ A **module** is one pack. A **class** is a block of one pack's definitions of a 
 | `Chat:message[id]:response` | `entity(f'Chat:message:{id}:response')` |
 | `${expr}` | `entity(expr)`; `${e}['p']` is `entity(e)['p']`, `${e}.p` is `entity(e).p` |
 | `<id> = Class(a: 1)` | `Class(<id>, a=1)` as a statement; the first argument is the identity |
+| `<id> = make(cls, props)` (the class and the properties given as values) | `make(<id>, cls, props)` as a statement; the first argument is the identity, `cls` is a text and `props` a dict |
 | `<id> = None` (a death) | `delete(<id>)` |
 | `APPLY e` | `apply(e)`; `t = eval(e)` stays `t = eval(e)` |
 | `super` | `super()` |
@@ -95,7 +96,7 @@ Result of the run: 99 of 99 files round-trip (310 classes, 3011 getters and sett
 
 - the order of definitions across classes (they come back grouped by class; the order inside a class is kept);
 - a comment that is not the doc of a definition (the parser does not keep it);
-- `match` and a nested block expression are carried as `c1f('<text>')`; no shipped pack has either in a form the printer refuses, so the test never uses the hatch;
+- `match` and a nested block expression are carried as `c1f('<text>')`; no shipped pack has either in a form the printer refuses, so the test never uses the hatch (a constructor with a computed class, `<id> = make(cls, props)`, has its own spelling, `make(<id>, cls, props)`, and is no case of it);
 - a setter name that mixes `_` and `-` (no shipped setter name has a `_`);
 - the host's own functions (a peer's `walk`, `grep`) are accepted only when the host names them in `Options.functions`; the corpus test names every lowercase name the packs call.
 
