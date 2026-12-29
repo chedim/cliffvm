@@ -445,6 +445,6 @@ At the first turn each peer of the fact `peers` becomes the entity `Peer:<name>`
 
 No doc of membrane changes. `Core::hear` of a destroy (a null write on the entity) now forgets what the engine remembers of its last evaluations (`why`, `nulled`, `locals`, `getter_reads`), as `unload` did; before, every retired entity (each web request) left ~500 rows there and the seat grew ~250 KB per request (test `tests/remove_forgets_1143.rs`). Also: the `alloc-stats` breakdown (`Core::mem_sizes`) no longer deadlocks (`ref_ix` was borrowed twice in one statement; `cache.len()` needed `borrow()`).
 
-## Python <-> c1f transpiler (cliffvm `src/pyc1f/`, docs/python-c1f.md)
+## 0.8.10: the Python <-> c1f transpiler (cliffvm `src/pyc1f/`, docs/python-c1f.md)
 
 Three builtins: `py_error(python, message, header)` gives an engine refusal of the c1f the seat made the line of the Python (`header` = lines the seat wrote before it); `py_to_c1f(text)` makes the c1f of the model's Python (an Error whose reason is the refusals, one per line, `line L, col C: \`written\`: why`); `c1f_to_py(text)` shows a pack as Python. The Rust API is `cliffvm::pyc1f` (`python_to_c1f(src, &Options{pack, version, imports, functions})`, `c1f_to_python`, `engine_error`). Not wired into any membrane prompt. cliffvm:docs/python-c1f.md is the reference; add it to docs/README.md when membrane uses it.
