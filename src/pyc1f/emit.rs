@@ -815,6 +815,12 @@ impl<'a> Em<'a> {
                             let Some(id) = self.ident(&args[0], cx) else { continue };
                             out.push((format!("{pad}{id} = None"), line));
                         }
+                        "make" => {
+                            if args.len() != 3 || !kw.is_empty() { self.refuse(s, e, words::arity("make", "the identity, the class and the props: make(<id>, cls, props)")); continue; }
+                            let Some(id) = self.ident(&args[0], cx) else { continue };
+                            let (Some(cls), Some(props)) = (self.ex(&args[1], cx), self.ex(&args[2], cx)) else { continue };
+                            out.push((format!("{pad}{id} = make({}, {})", cls.0, props.0), line));
+                        }
                         c if c.chars().next().map_or(false, |x| x.is_uppercase()) && !KINDS.contains(&c) && c != "None" => {
                             if args.len() != 1 { self.refuse(s, e, words::arity(c, "the identity first, then name=value arguments")); continue; }
                             let Some(id) = self.ident(&args[0], cx) else { continue };

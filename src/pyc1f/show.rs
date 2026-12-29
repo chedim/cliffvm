@@ -152,6 +152,10 @@ impl Printer {
                             (Some(i), Some(a)) => format!("{cls}({}{}{})", i.0, if a.is_empty() { "" } else { ", " }, a.join(", ")),
                             _ => self.line_hatch(&format!("{t} = {v}")),
                         },
+                        (Ok(Node::Call(m, a)), Ok(id)) if m == crate::expr::MAKE && a.len() == 2 => match (py(id), py(&a[0]), py(&a[1])) {
+                            (Some(i), Some(c), Some(p)) => format!("make({}, {}, {})", i.0, c.0, p.0),
+                            _ => self.line_hatch(&format!("{t} = {v}")),
+                        },
                         _ => self.line_hatch(&format!("{t} = {v}")),
                     }
                 }
