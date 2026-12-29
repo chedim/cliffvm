@@ -92,7 +92,7 @@ The exact texts are in `src/pyc1f/words.rs` and are listed in the report of #114
 
 `c1f -> Python -> c1f` over every pack of `membrane/packs` and `membrane/apps` is the test `tests/pyc1f_corpus_1143.rs`: the packs are parsed (`syntax::parse_full`) before and after and compared field by field, each expression through the engine's own parser (`expr::parse`, the syntax tree compared, an entity literal and a `${'<same text>'}` read being the same read). What differs is listed here, with the reason.
 
-Result of the run: 99 of 99 files round-trip (310 classes, 3011 getters and setters). Nothing is listed as not round-tripping. What the comparison does not cover, and what is not kept:
+Result of the run: 100 of 100 files round-trip (316 classes, 3062 getters and setters). Nothing is listed as not round-tripping. What the comparison does not cover, and what is not kept:
 
 - the order of definitions across classes (they come back grouped by class; the order inside a class is kept);
 - a comment that is not the doc of a definition (the parser does not keep it);
