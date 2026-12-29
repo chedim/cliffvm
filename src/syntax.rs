@@ -155,12 +155,12 @@ pub const CTOR: &str = "(new)";
 /// A death in a setter's writes: `(<entity>, KILL, "<expr>")`, written `<entity> = None`: the mirror of a birth. Only a plain `None` destroys (fields.rs `kill`).
 pub const KILL: &str = "(gone)";
 
-fn is_name(s: &str) -> bool {
+pub(crate) fn is_name(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_') && !s.chars().next().unwrap().is_ascii_digit()
 }
 
 /// `name = expr` (a bare name, not a dotted target): a local's line.
-fn local_line(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn local_line(s: &str) -> Option<(&str, &str)> {
     let eq = assign_eq(s)?;
     let name = s[..eq].trim();
     if is_name(name) { Some((name, s[eq + 1..].trim())) } else { None }

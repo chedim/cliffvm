@@ -456,7 +456,7 @@ pub const RESERVED: &[&str] = &[
     "Int", "Float", "Num", "Text", "Bool", "List", "Dict", "Error", "None", "True", "False", "this", "x", "clock",
     "dot", "norm", "distance", "unit", "abs", "min", "max", "len", "bytes", "lower", "strip", "replace", "startswith", "endswith", "lines", "words", "spans",
     "join", "head", "tail", "sort_by", "unspeak", "before", "after", "pluck", "distinct", "group_by", "concat", "fit", "clip", "ago",
-    "plain", "num", "epoch", "localtime", "json", "str", "referencing", "why", "time", "ref",
+    "plain", "num", "py_to_c1f", "c1f_to_py", "py_error", "epoch", "localtime", "json", "str", "referencing", "why", "time", "ref",
     "instances", "jsonl", "listdir", "read", "sql", "stat", "recall", "rerank", "pronoun", "near", "vsum", "fold", "log", "exp", "cron_next", "vmean", "keys", "meta", "reads", "structure", "eval", "changes", "ordered", "by_value", "count_by", "dict", "split",
     "it", "that", "they", "them", "these", "those", "he", "him", "she", "her",
     "and", "or", "not", "in", "is", "if", "else", "lambda", "for", "await", "yield",
@@ -1424,6 +1424,14 @@ fn call(f: &str, a: Vec<V>, w: &dyn World) -> Result<V, Err> {
         "meta" => { argn(1)?; match &a[0] { V::Str(id) => Ok(w.meta(id)), V::None | V::Nil(_) => Ok(V::None), _ => Err("meta(eid): eid is an entity id".into()) } }
         "structure" => { argn(1)?; match &a[0] { V::Str(c) => Ok(w.structure(c)), V::None | V::Nil(_) => Ok(w.structure("")), _ => Err("structure(cls): cls is a class name ('' for every class)".into()) } }
         "changes" => { argn(1)?; let since = match &a[0] { V::Int(n) => *n, V::Float(f) => *f as i64, _ => 0 }; Ok(w.changes(since)) }
+        // the transpiler of docs/python-c1f.md: the model's Python as the c1f the engine loads (its refusals, one per line, are the reason), and a pack's c1f shown as Python
+        "py_to_c1f" => { if a.len() != 2 { argn(1)?; } let t = text_of(&a[0])?;
+            let known = match a.get(1) { None => None, Some(V::List(l)) => Some(l.iter().filter_map(|x| match x { V::Str(s) => Some(s.clone()), _ => None }).collect::<Vec<_>>()), Some(_) => return Err("py_to_c1f(text, known): known is a list of property names".into()) };
+            crate::pyc1f::python_to_c1f(&t, &crate::pyc1f::Options { known, exists: Some(crate::pyc1f::Exists(&|id: &str| matches!(w.meta(id), V::Dict(_)))), class_exists: Some(crate::pyc1f::ClassExists(&|c: &str| matches!(w.structure(c), V::Dict(_)))), ..Default::default() }).map(|o| V::Str(o.c1f)).or_else(|d| Ok(V::err(d.iter().map(crate::pyc1f::render).collect::<Vec<_>>().join("\n")))) }
+        "c1f_to_py" => { argn(1)?; let t = text_of(&a[0])?; crate::pyc1f::c1f_to_python(&t).map(V::Str) }
+        // an engine refusal of the c1f the seat made behind `header` lines of its own: each `line N` is the line of the Python
+        "py_error" => { argn(3)?; let (py, msg) = (text_of(&a[0])?, text_of(&a[1])?); let head = match &a[2] { V::Int(n) => *n as usize, V::Float(f) => *f as usize, _ => return Err("py_error(python, message, header): header is a number of lines".into()) };
+            Ok(V::Str(match crate::pyc1f::python_to_c1f(&py, &Default::default()) { Ok(o) => { let mut lines = vec![0; head]; lines.extend(o.lines); crate::pyc1f::engine_error(&msg, &lines) } Err(_) => msg })) }
         "words" => { argn(1)?; Ok(V::List(text_of(&a[0])?.split_whitespace().map(|w| V::Str(w.to_string())).collect())) }
         "spans" => {      // the tokenizer (#1143): [{start, end, text}] of a layer, offsets in chars (docs/semtext-and-legs.md)
             argn(2)?;

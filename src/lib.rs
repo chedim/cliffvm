@@ -5,6 +5,7 @@ pub mod adapters;
 pub mod learn;
 pub mod recall;
 pub mod syntax;
+pub mod pyc1f;
 pub mod text;
 #[cfg(unix)]
 pub mod mapped;
