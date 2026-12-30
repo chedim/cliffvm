@@ -33,7 +33,7 @@ impl State for PeerGraph {
 struct Cfg { ring: usize, queue: u64, window: u64, reassembly: u64, stall: f64, support: Vec<u32> }
 impl Cfg { fn new() -> Cfg { Cfg { ring: 65536, queue: 65536, window: 64, reassembly: 1 << 20, stall: 60.0, support: vec![V2] } } }
 
-struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, round: u64, joined: bool, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J>, writes: Vec<(String, String, J)>, answer: bool }
+struct World { h: Host, peers: Peers, ctl: Shm, link: Link, name: String, replica: Replica, owner: Option<Owner>, graph: PeerGraph, changes: Vec<Change>, round: u64, joined: bool, got_bye: Option<String>, t0: std::time::Instant, acks: bool, frames_in: u64, sig: Vec<J>, writes: Vec<(String, String, J)>, batches: Vec<Vec<(String, String, J)>>, singles: usize, answer: bool, refuse: Option<String> }
 
 fn entry(name: &str, c: &Cfg) -> J {
     let e = json!({"name": name, "ring_bytes": c.ring, "v2": {"queue_bytes": c.queue, "window": c.window, "reassembly_bytes": c.reassembly, "stall_s": c.stall}});
@@ -55,7 +55,7 @@ impl World {
         let peers = Peers::from_fact("membrane", &json!([entry(&name, &c)]), None, None, now).unwrap();
         let ctl = Shm::attach(format!("/gl-{name}-ctl")).unwrap();
         let link = Link::new(Me { ns: "tester".into(), build: "t".into(), epoch: 1.0, support: c.support.clone(), initiator: false });
-        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], round: 1, joined: false, got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![], writes: vec![], answer: true };
+        let mut w = World { h, peers, ctl, link, name, replica: Replica::new(ReaderLimits { reassembly_bytes: c.reassembly as usize }), owner: None, graph: PeerGraph::default(), changes: vec![], round: 1, joined: false, got_bye: None, t0: std::time::Instant::now(), acks: true, frames_in: 0, sig: vec![], writes: vec![], batches: vec![], singles: 0, answer: true, refuse: None };
         let limits = OwnerLimits { queue_bytes: c.queue as usize, window: c.window, stall_s: c.stall, frame_limit: w.ctl.frame_limit() };
         w.owner = Some(Owner::new(limits, V2, 0.0));
         for _ in 0..50 { w.turn(); if w.link.is_open() { break; } }
@@ -76,7 +76,8 @@ impl World {
                 match ev {
                     Event::Opened { .. } => sent_hello = true,
                     Event::Op(op @ (Op::Val { .. } | Op::Chunk { .. } | Op::End { .. })) => { let ch = self.replica.apply(&op); self.changes.extend(ch); }
-                    Event::Op(Op::Wr { wid, id, prop, value }) => { self.writes.push((id, prop, value)); if self.answer { let f = self.link.send(vec![Op::Res { wid, refused: None }]).unwrap(); self.ctl.send(&f).unwrap(); } }
+                    Event::Op(Op::Wr { wid, id, prop, value }) => { self.writes.push((id, prop, value)); self.singles += 1; if self.answer { let f = self.link.send(vec![Op::Res { wid, refused: self.refuse.clone() }]).unwrap(); self.ctl.send(&f).unwrap(); } }
+                    Event::Op(Op::WrBatch { wid, writes }) => { self.writes.extend(writes.iter().cloned()); self.batches.push(writes); if self.answer { let f = self.link.send(vec![Op::Res { wid, refused: self.refuse.clone() }]).unwrap(); self.ctl.send(&f).unwrap(); } }
                     Event::Op(Op::Signal { seq, eid, cls, prop, value, by }) => self.sig.push(json!({"seq": seq, "eid": eid, "cls": cls, "prop": prop, "value": value, "by": by})),
                     Event::Op(Op::Bye { why }) => self.got_bye = Some(why),
                     Event::Closed { .. } | Event::Failed { .. } => { if self.got_bye.is_none() { self.got_bye = Some("closed".into()); } }
@@ -351,6 +352,54 @@ fn a_write_to_an_entity_the_peer_owns_is_carried_and_the_writers_outbox_returns_
     w.wait("the writes never reached the peer", |w| w.writes.len() == 2);
     assert_eq!(w.writes[0], ("tester::Process:x".to_string(), "argv".to_string(), json!(["/usr/bin/uname", "-a"])));
     w.wait("the writer's outbox never came back to 0: the peer's answer is not taken on a v2 link", |w| w.h.get("Box:a", "outbox") == json!(0));
+}
+
+const BATCH3: &str = "PACK wb 1\nBox.go on-setter go:\n  WHEN this.go == True:\n    ('tester::Process:x').argv = ['/usr/bin/uname']\n    ('tester::Process:x').cwd = '/tmp'\n    ('tester::Process:x').env = {'A': '1'}\n";
+
+#[test]
+fn the_props_a_setter_run_wrote_to_a_peers_entity_reach_it_as_one_batch_answered_once() {
+    let mut w = World::start_with(Cfg::new(), Some(("wb", BATCH3)));
+    w.turns(10);
+    w.h.born("Box:a", "Box", Map::new(), "t");
+    w.h.write("Box:a", "go", json!(true), "person");
+    w.wait("the batch never reached the peer", |w| !w.batches.is_empty());
+    w.turns(10);
+    assert_eq!(w.batches.len(), 1, "ONE frame for the run: {:?}", w.batches);
+    assert_eq!(w.singles, 0, "no single `wr` besides it");
+    let props: Vec<&str> = w.batches[0].iter().map(|(_, p, _)| p.as_str()).collect();
+    assert_eq!(props, ["argv", "cwd", "env"], "in the order they were written");
+    assert!(w.batches[0].iter().all(|(id, ..)| id == "tester::Process:x"));
+    w.wait("the writer's outbox never came back to 0 after the one `res`", |w| w.h.get("Box:a", "outbox") == json!(0));
+}
+
+#[test]
+fn a_refused_batch_refuses_the_writer_once_with_the_peers_reason() {
+    let mut w = World::start_with(Cfg::new(), Some(("wb", BATCH3)));
+    w.refuse = Some("refused: argv is not an executable".into());
+    w.turns(10);
+    w.h.born("Box:a", "Box", Map::new(), "t");
+    w.h.write("Box:a", "go", json!(true), "person");
+    w.wait("the refusal never reached the writer", |w| w.h.get("Box:a", "refused").to_string().contains("argv is not an executable"));
+    w.turns(10);
+    assert_eq!(w.batches.len(), 1);
+    let shown = w.h.get("Box:a", "refused").to_string();
+    assert_eq!(shown.matches("argv is not an executable").count(), 1, "the reason once, not once per write: {shown}");
+}
+
+#[test]
+fn a_run_with_one_write_is_a_plain_wr_and_two_writers_are_two_batches() {
+    let pack = "PACK wc 1\nBox.go on-setter go:\n  WHEN this.go == True:\n    ('tester::Process:x').argv = ['/usr/bin/uname']\nBox.go2 on-setter go2:\n  WHEN this.go2 == True:\n    ('tester::Process:y').argv = ['a']\n    ('tester::Process:y').cwd = '/tmp'\n";
+    let mut w = World::start_with(Cfg::new(), Some(("wc", pack)));
+    w.turns(10);
+    w.h.born("Box:a", "Box", Map::new(), "t");
+    w.h.born("Box:b", "Box", Map::new(), "t");
+    w.h.write("Box:a", "go", json!(true), "person");
+    w.h.write("Box:b", "go2", json!(true), "person");
+    w.wait("the writes never reached the peer", |w| w.writes.len() == 3);
+    w.turns(10);
+    assert_eq!(w.singles, 1, "the run with one write is a `wr`");
+    assert_eq!(w.batches.len(), 1, "the run with two is a batch: {:?}", w.batches);
+    assert_eq!(w.batches[0].len(), 2);
 }
 
 /// The real `graphlink-os` program (its path in `GRAPHLINK_OS`; no path, no test) takes a write to a `Process` that does not exist yet, and the writer's `outbox` returns to 0.
