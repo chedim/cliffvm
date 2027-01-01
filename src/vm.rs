@@ -537,7 +537,7 @@ impl<'a> expr::World for View<'a> {
     fn meta(&self, eid: &str) -> V {
         let eid = &*self.core.resolved(eid);
         self.core.rec_read(eid, "meta");
-        if let Some(d) = self.core.def_props(eid) {   // a definition exposed as an entity: its class and the names it answers, no getters or setters of its own
+        if let Some(d) = self.core.def_props(eid).or_else(|| self.core.pack_view(eid)) {   // a definition exposed as an entity: its class and the names it answers, no getters or setters of its own
             let list = |v: Vec<String>| V::List(v.into_iter().map(V::Str).collect());
             let mut names: Vec<String> = d.keys().cloned().collect(); names.sort();
             return V::Dict(vec![("class".into(), V::Str(class_of_eid(eid))), ("parents".into(), list(vec![])), ("properties".into(), list(names)), ("uncovered".into(), list(vec![])), ("types".into(), V::List(vec![])),
@@ -1465,6 +1465,11 @@ impl Core {
         if !(eid.starts_with("Getter:") || eid.starts_with("Setter:")) { return None; }
         self.defs.read().unwrap_or_else(|e| e.into_inner()).get(eid).cloned()
     }
+    /// The view of a pack of the packs folder (`Pack:<name>`), unless an entity of the name exists: what it is running, read-only; writing it makes the Pack entity that replaces the file's pack.
+    fn pack_view(&self, eid: &str) -> Option<serde_json::Map<String, J>> {
+        if !eid.starts_with("Pack:") || self.docs.contains_key(eid) { return None; }
+        self.defs.read().unwrap_or_else(|e| e.into_inner()).get(eid).cloned()
+    }
     /// Is `eid` a definition the engine exposes as an entity (read-only)?
     pub fn is_def(&self, eid: &str) -> bool { (eid.starts_with("Getter:") || eid.starts_with("Setter:")) && self.defs.read().unwrap_or_else(|e| e.into_inner()).contains_key(eid) }
     /// The ids of the exposed definitions that start with `prefix` (`Getter:` / `Setter:`).
@@ -1474,7 +1479,7 @@ impl Core {
     }
     /// A read of a property of an exposed definition: `eid`, `cls`, or what the view holds; a name it does not hold is an absent property, as on any entity.
     fn def_attr(&self, eid: &str, attr: &str) -> Option<V> {
-        let p = self.def_props(eid)?;
+        let p = self.def_props(eid).or_else(|| self.pack_view(eid))?;
         Some(match attr {
             "eid" => V::Str(eid.to_string()),
             "cls" => V::Str(class_of_eid(eid)),
@@ -1514,6 +1519,11 @@ impl Core {
             };
             let mut ids: Vec<String> = ids.to_vec();
             if c.eq_ignore_ascii_case("Getter") || c.eq_ignore_ascii_case("Setter") { ids.extend(self.def_ids(&format!("{}:", if c.eq_ignore_ascii_case("Getter") { "Getter" } else { "Setter" }))); }   // the definitions exposed as entities (#1143)
+            if c.eq_ignore_ascii_case("Pack") {   // the packs of the packs folder read as entities too
+                let d = self.defs.read().unwrap_or_else(|e| e.into_inner());
+                ids.extend(d.range("Pack:".to_string()..).take_while(|(k, _)| k.starts_with("Pack:")).map(|(k, _)| k.clone()).filter(|k| !self.docs.contains_key(k)));
+                ids.sort();
+            }
             return Some(Ok(V::List(ids.iter().map(|k| V::Ent(k.clone())).collect())));
         }
         if f == "near" { return Some(self.near(a)); }

@@ -712,13 +712,16 @@ impl Host {
     /// How many times `instances(<class>)` walked every loaded entity so far (the engine's cache misses): a count of work for the tests.
     pub fn inst_scans(&self) -> u64 { self.eng().0.inst_scans() }
 
-    pub(crate) fn inject_born(&self, ts: f64, eid: &str, cls: &str, props: Map<String, J>, _engine_writer: &str, stamp: &str, by: Option<&str>) {
+    pub(crate) fn inject_born(&self, ts: f64, eid: &str, cls: &str, props: Map<String, J>, engine_writer: &str, stamp: &str, by: Option<&str>) {
         let _t = self.txn();
         let _r = self.round_at(ts);
         self.ensure_loaded(eid, ts);
         let props = crate::vm::birth_props(cls, props);   // the eid class is the birth default of the class list (the journal keeps what was said)
         self.store_born(eid, cls, &props, stamp, by);
-        if let Some(t) = props.get("text") { self.pack_text(eid, t); }
+        let both = props.contains_key("text") && props.contains_key("py") && eid.starts_with(PACK_PREFIX);
+        let born_py = props.get("py").cloned().filter(|_| eid.starts_with(PACK_PREFIX) && !both);
+        if both { self.refusals.lock().unwrap_or_else(|e| e.into_inner()).insert(eid[PACK_PREFIX.len()..].to_string(), "give text or py, not both: py is the same pack as Python".into()); self.packs_dirty.store(true, Ordering::SeqCst); }
+        else if let Some(t) = props.get("text") { self.pack_text(eid, t); }
         if let Some(v) = props.get("privileged") { self.note_outside_grant(eid, v, stamp); }
         {
             let mut g = self.eng();
@@ -731,6 +734,7 @@ impl Host {
             f.settle(core, &NullHost, ts, seq);
         }
         self.drain_apply();
+        if let Some(py) = born_py { self.pack_py(ts, eid, &py, engine_writer, stamp); }
     }
 
     /// Replay: apply a journal to this (fresh) host, line by line. The lines are journalled again (the new journal equals the old one).

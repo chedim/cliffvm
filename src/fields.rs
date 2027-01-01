@@ -1218,6 +1218,15 @@ impl Fields {
             let id = if s.key.is_empty() { format!("Setter:{}:{}:{}", s.cls, s.prop, s.name) } else { format!("Setter:{}:{}:{}:{}", s.cls, s.prop, s.name, s.key) };
             now.entry(id).or_insert(m);
         }
+        // the packs of the packs folder read as `Pack:<name>` (never stored; a Pack entity of the name shadows the view)
+        for n in self.boot_packs.iter().filter(|n| self.packs.contains_key(*n)) {
+            let Some(src) = self.pack_src.get(n) else { continue };
+            let mut m = serde_json::Map::new();
+            m.insert("text".into(), json!(src));
+            if let Ok(py) = crate::pyc1f::c1f_to_python(src) { m.insert("py".into(), json!(py)); }
+            m.insert("loaded".into(), json!(self.pack_active(n)));
+            now.insert(format!("Pack:{n}"), m);
+        }
         let old = std::mem::replace(&mut *self.defs.write().unwrap_or_else(|e| e.into_inner()), now.clone());
         let mut listed = false;
         for (id, m) in &now {
@@ -1229,7 +1238,7 @@ impl Fields {
             listed = true;
             for k in m.keys().map(String::as_str).chain(["eid", "cls", "meta"]) { self.mark(id, k); }
         }
-        if listed { for c in ["Getter", "Setter"] { self.mark(crate::vm::CLASS_READ, c); } }
+        if listed { for c in ["Getter", "Setter", "Pack"] { self.mark(crate::vm::CLASS_READ, c); } }
     }
 
     /// The packs `n` imports, directly or through the packs they import.
