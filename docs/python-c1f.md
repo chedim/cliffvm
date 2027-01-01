@@ -88,6 +88,16 @@ Every refusal is `line L, col C: `<what was written>`: <why>. <the rewrite that 
 
 The exact texts are in `src/pyc1f/words.rs` and are listed in the report of #1143 for the operator.
 
+## A pack as Python: `Pack:<name>.py`
+
+Every Pack entity has the property `py`, the Python view of the pack, so the model edits a pack through the tools it has for any entity (`examine`, `edit`) in the language it writes.
+
+- READ: `py` is `c1f_to_python` of the c1f the pack runs (the text the loader accepted; for an entity with no `text`, as a grant for a pack of the packs folder, the folder pack's text). It is derived by the host (writer `pack`, like `loaded` and `error`) each time the pack's `text` is written, and at once for an entity whose `text` is unset.
+- WRITE: the Python goes through `python_to_c1f` with no options (the whole pack: its own `pack(...)`/`requires(...)` lines, if any, become the `PACK`/`IMPORT` lines; `known` is not given, so `self.<x>` is not checked against a base class: a pack is not a `Phase` class, and the engine's loader is the check of the pack as a whole), and the c1f it made is written to `text` by the same writer, exactly as a write to `text`: the same loading and hot reload, the `loaded`/`error`/`good_text` mirror, the `PACK` line rule, and a refused text keeps the old pack running. An empty Python unloads the pack, as an empty text.
+- REFUSED: a Python the transpiler refuses sets `error` to its refusals, one per line, with `line L, col C` of the model's text, and changes nothing else (`text` and the running pack stay; `py` keeps what the model wrote, so the positions read against it). A c1f the engine refuses sets `error` to the engine's message with each `line N` made the line of the Python (`engine_error`).
+- BORN: `py` in the properties of a new Pack entity (the tool `create`, `make(cls, props)`) is transpiled exactly like a write of `py`. A birth that gives both `text` and `py` is refused (`error`: give `text` or `py`, not both) and neither loads.
+- FOLDER packs: a pack of the packs folder has no stored Pack entity and is not reloaded, but it is READABLE as one: `Pack:<name>` answers `text` (the c1f it runs), `py`, and `loaded` (true) from the loaded pack table (the engine's `defs` view, where `Getter:`/`Setter:` are exposed too), `meta('Pack:<name>')` lists them and `instances('Pack')` lists the folder packs with the stored ones. The view is never a row: reading stores nothing. A write to its `text` or `py` is a write to a Pack entity of that name, which replaces the file's pack as before; from then on the entity (stored, reloaded after a restart) answers and the view does not. An entity a grant made (`Pack:door_tools.privileged`) answers its own properties, `py` among them.
+
 ## Round trip
 
 `c1f -> Python -> c1f` over every pack of `membrane/packs` and `membrane/apps` is the test `tests/pyc1f_corpus_1143.rs`: the packs are parsed (`syntax::parse_full`) before and after and compared field by field, each expression through the engine's own parser (`expr::parse`, the syntax tree compared, an entity literal and a `${'<same text>'}` read being the same read). What differs is listed here, with the reason.
