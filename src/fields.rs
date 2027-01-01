@@ -566,6 +566,8 @@ pub struct Fields {
     fresh: Vec<usize>,
     /// cliffhanglet packs loaded at runtime (name -> its setters and getters), after the built-in goal graph
     packs: std::collections::BTreeMap<String, crate::syntax::Pack>,
+    /// the c1f text each loaded pack was made from (what `Pack:<name>.py` shows)
+    pack_src: std::collections::BTreeMap<String, String>,
     /// class -> the pack that owns it; pack -> the packs it imports; packs that aren't active, and why
     owner: std::collections::HashMap<String, String>,
     imports: std::collections::HashMap<String, Vec<String>>,
@@ -679,7 +681,7 @@ impl Fields {
     pub fn goalgraph() -> Self {
         let mut f = Fields { timers: Default::default(), armed: Default::default(), rebuilding: false, outbox: Default::default(), verbs: Default::default(), props: Default::default(), getter_threads: 1, pool: None, prefetch_min_us: 1000, spec: Default::default(), last_us: Default::default(), commit_log: vec![], commit_bumps: 0, spec_stats: (0, 0, 0), spec_log: None, record_setters: false, setter_records: vec![], rec_writes: None, getter_records: vec![], rec_order: 0, rec_round: 0, rec_phase: 0, cur_depth: 0, depth_of: Default::default(), sleeping: Default::default(), sleep_keys: Default::default(), woken: Default::default(), wake_chain: false, sleep_old: Default::default(), apply_depth: 0, last: None, deferred: vec![], below: None, link: Default::default(), setters: on_setters(), calls: vec![], fwd: vec![], writes: 0, reconcile_checks: 0, rank_checks: Default::default(), recall: false, adapters: false, derivation: false, uncovered: Default::default(), sink_log: Default::default(), sink_seq: 0, round_by: String::new(), pending_uncovered: vec![], engine_props: Default::default(), boot_packs: Default::default(), method_calls: vec![], learn: None, accepted: Default::default(), visited: Default::default(), undo: None, refusals: vec![], out: vec![], retired: vec![], inbound_by_host: false, calls_refused: false, refused_by: Default::default(), receipt_n: 0,
             getters: vec![], glevel: vec![], deps: Default::default(), reads: Default::default(), dirty: Default::default(),
-            known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(),
+            known: Default::default(), primed: false, fresh: vec![], late: vec![], flips: Default::default(), class_deferred: Default::default(), recon: Default::default(), in_run: false, packs: Default::default(), pack_src: Default::default(),
             appended: Default::default(), additions: Default::default(), keyed: Default::default(), key_bind: None, run_no: 0, owner: Default::default(), exported: Default::default(), imports: Default::default(), pack_errors: Default::default(), load_order: vec![], granted: Default::default(), layer_of: Default::default(), claimed: Default::default(), skipped: Default::default(), storage: Default::default(), members: Default::default(), facets: Default::default(), defs: Default::default(), lazy: Default::default(), lazy_getters: vec![], loaded: Default::default(), quiet_load: Default::default(), time_read: false, mapped: Default::default(), trigger_virtual: false };
         let gg = crate::syntax::parse_full(crate::translate::GOALGRAPH_CH).expect("packs/goalgraph.c1f parses");
         f.packs.insert("goalgraph".into(), gg);
@@ -713,13 +715,14 @@ impl Fields {
             if let Some(e) = stale_setter_read(&sets, &gets) { return Err(format!("pack {}: {}", name, e)); }
         }
         let old = self.packs.insert(name.to_string(), p);
+        let old_src = self.pack_src.insert(name.to_string(), src.to_string());
         if !self.load_order.iter().any(|n| n == name) { self.load_order.push(name.to_string()); }
         self.compose();
         if let Some(e) = self.pack_errors.get(name).cloned() {
             // an import problem: a pack that was active stays as it was; a new one waits for its imports
             match old {
-                Some(o) => { self.packs.insert(name.to_string(), o); self.compose(); }
-                None if e.contains("belongs to pack") || e.contains(OVERRIDE_RULE) => { self.packs.remove(name); self.load_order.retain(|n| n != name); self.compose(); }
+                Some(o) => { self.packs.insert(name.to_string(), o); if let Some(t) = old_src { self.pack_src.insert(name.to_string(), t); } self.compose(); }
+                None if e.contains("belongs to pack") || e.contains(OVERRIDE_RULE) => { self.packs.remove(name); self.pack_src.remove(name); self.load_order.retain(|n| n != name); self.compose(); }
                 None => {}                           // a new pack waiting for an import stays, and activates when it arrives
             }
             return Err(e);
@@ -730,11 +733,14 @@ impl Fields {
     /// Whether the named pack is loaded and ACTIVE (its imports are met, no composition error against it).
     pub fn pack_active(&self, name: &str) -> bool { self.packs.contains_key(name) && !self.pack_errors.contains_key(name) }
     pub fn has_pack(&self, name: &str) -> bool { self.packs.contains_key(name) }
+    /// The c1f text the loaded pack was made from.
+    pub fn pack_source(&self, name: &str) -> Option<&str> { self.pack_src.get(name).map(String::as_str) }
     /// Whether an active pack owns (declares) the class.
     pub fn owns_class(&self, cls: &str) -> bool { self.owner.contains_key(cls) }
 
     pub fn remove_pack(&mut self, name: &str) -> bool {
         let had = self.packs.remove(name).is_some();
+        self.pack_src.remove(name);
         self.load_order.retain(|n| n != name);
         if had { self.compose(); }
         had

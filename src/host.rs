@@ -245,6 +245,8 @@ pub struct Host {
     /// the last refusal of a Pack entity's text (parse, stale setter, PACK line, import clash): name -> message
     refusals: Mutex<std::collections::BTreeMap<String, String>>,
     packs_dirty: AtomicBool,
+    /// the packs whose `text` was written: `refresh_packs` shows their `py` again
+    py_dirty: Mutex<std::collections::HashSet<String>>,
     /// how many times `entity_props` ran
     props_reads: std::sync::atomic::AtomicU64,
     /// the store's write-ahead log file (None in memory): folded back and truncated by `tick` once it is over WAL_LIMIT_BYTES
@@ -473,7 +475,7 @@ impl Host {
         for n in ENGINE_VOCAB { fields.register_engine_prop(n); }   // the engine's own vocabulary, BEFORE packs load (the full rewrite)
         // TRUST BY POSITION: nothing is privileged at open (not even a pack named `boot`); `load_app(.., trusted)` marks the first app's packs
         let pack_dir = o.store.as_ref().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("packs"));   // the model's packs, as files (mirrored on write, loaded at boot): docs/field-as-derivation.md
-        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), pending_since: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), props_reads: Default::default(), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
+        let h = Host { eng: Mutex::new((core, fields, 0)), db, journal: Mutex::new(vec![]), journal_next: std::sync::atomic::AtomicU64::new(journal_next), llm_calls: Mutex::new(vec![]), llm_next: std::sync::atomic::AtomicU64::new(1), fwd_q: Mutex::new(vec![]), peer_out: Mutex::new(vec![]), refused_reads: Mutex::new(Default::default()), pending_since: Mutex::new(Default::default()), fwd_next: std::sync::atomic::AtomicU64::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64)), clock: o.clock, derivation: o.derivation, pack_dir, waiter, refusals: Mutex::new(Default::default()), packs_dirty: AtomicBool::new(false), py_dirty: Default::default(), props_reads: Default::default(), wal: o.store.as_ref().map(|p| std::path::PathBuf::from(format!("{p}-wal"))), depth: Default::default(), commits: Default::default(), pending: Mutex::new(None), wrote: AtomicBool::new(false), round_ts: Default::default(), warm_rows: std::sync::atomic::AtomicUsize::new(DEFAULT_WARM_ROWS), warm: Default::default(), memory: Default::default(), rss_reading: Default::default(), relief: Default::default() };
         // TEST ONLY: CLIFFVM_GETTER_THREADS (and CLIFFVM_PREFETCH_MIN_US) turn the parallel getters on in every host this process opens, so a whole test suite can be run on them (docs/waves.md, 5e)
         if let Some(n) = std::env::var("CLIFFVM_GETTER_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { h.set_getter_threads(n, std::env::var("CLIFFVM_PREFETCH_MIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0)); }
         Ok(h)
@@ -672,6 +674,7 @@ impl Host {
         let new = match self.vector_form(eid, prop, new, ts, false) { Ok(n) => n, Err(()) => return };   // a replayed line is compact already; the same values stored are a no-op
         let row = self.vector_row(eid, prop, &new);
         self.store_prop(eid, None, prop, &row, stamp);
+        let new_py = if prop == "py" { new.clone() } else { J::Null };
         if prop == "text" { self.pack_text(eid, &new); }
         if prop == "privileged" { self.note_outside_grant(eid, &new, stamp); }
         {
@@ -686,6 +689,7 @@ impl Host {
             *seq = s;
         }
         self.drain_apply();
+        if prop == "py" && engine_writer != PACK_WRITER { self.pack_py(ts, eid, &new_py, engine_writer, stamp); }
     }
 
     // ---- the graph link (docs/graph-link.md, 15b): the same notices and applies as the browser's `Field` -----------------------------------------------
@@ -925,7 +929,8 @@ impl Host {
         // the packs whose `text` this batch wrote: the reply tells whether each loaded (#1143, the silent pack: see `pack_reactions`)
         let text_empty = |w: &J| w["new"].as_str().map_or(true, |t| t.trim().is_empty());
         let packs_emptied: Vec<String> = out.iter().filter(|w| w["prop"] == "text" && text_empty(w)).filter_map(|w| w["eid"].as_str()).filter_map(|e| e.strip_prefix(PACK_PREFIX)).filter(|n| !n.is_empty()).map(String::from).collect();
-        let packs_written: Vec<String> = out.iter().filter(|w| w["prop"] == "text" && !text_empty(w)).filter_map(|w| w["eid"].as_str()).filter_map(|e| e.strip_prefix(PACK_PREFIX)).filter(|n| !n.is_empty()).map(String::from).collect();
+        let packs_written: Vec<String> = out.iter().filter(|w| (w["prop"] == "text" && !text_empty(w)) || w["prop"] == "py").filter_map(|w| w["eid"].as_str()).filter_map(|e| e.strip_prefix(PACK_PREFIX)).filter(|n| !n.is_empty()).map(String::from).collect();
+        let mut py_writes: Vec<(String, J, String, String)> = vec![];
         for w in out {
             if let Some(cls) = w.get("born").and_then(|c| c.as_str()) {
                 let eid = w["eid"].as_str().unwrap_or("").to_string();
@@ -942,9 +947,11 @@ impl Host {
             let row = self.vector_row(eid, prop, &w["new"]);   // a MAPPED `v`: the table takes the bytes, the row keeps the summary; the journal line below keeps the compact form
             self.store_prop(eid, None, prop, &row, &stamp);
             if prop == "text" { self.pack_text(eid, &w["new"]); }
+            if prop == "py" && eid.starts_with(PACK_PREFIX) { py_writes.push((eid.to_string(), w["new"].clone(), w["writer"].as_str().unwrap_or("").to_string(), stamp.clone())); }
             if prop == "privileged" && eid.starts_with(PACK_PREFIX) { self.packs_dirty.store(true, Ordering::SeqCst); }   // `granted_by` is mirrored
             if is_outside(&stamp) { self.journal_push(Line::Write { ts, writer: stamp, eid: eid.into(), prop: prop.into(), new: w["new"].clone() }); }
         }
+        for (eid, py, writer, stamp) in py_writes { self.pack_py(ts, &eid, &py, &writer, &stamp); }
         // `retire = true` (any writer): the entity leaves the engine and the store; what read it recalculates. Derived, so never journalled.
         // A parent owns its children by the colon path: retiring `A:1` retires `A:1:x` and `A:1:x:y` (not `A:10`).
         let retired = std::mem::take(&mut self.eng().1.retired);
@@ -1123,6 +1130,22 @@ impl Host {
             }
         }
         self.mirror_pack(name, &src);
+        self.py_dirty.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+        self.packs_dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// A write to `py` of `Pack:<name>` (docs/python-c1f.md, "A pack as Python"): the Python made c1f is written to `text` by the same writer, as a write to `text` is. A Python the transpiler refuses is
+    /// the pack's `error` (the lines of the model's text) and changes nothing else; the engine's refusal of the c1f is told with the lines of the Python.
+    fn pack_py(&self, ts: f64, eid: &str, py: &J, writer: &str, stamp: &str) {
+        let Some(name) = eid.strip_prefix(PACK_PREFIX).filter(|n| !n.is_empty()) else { return };
+        match crate::pyc1f::python_to_c1f(py.as_str().unwrap_or(""), &Default::default()) {
+            Ok(o) => {
+                self.inject_write(ts, eid, "text", json!(o.c1f), writer, stamp);
+                let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = refusals.get_mut(name) { *m = crate::pyc1f::engine_error(m, &o.lines); }
+            }
+            Err(d) => { self.refusals.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), d.iter().map(crate::pyc1f::render).collect::<Vec<_>>().join("\n")); }
+        }
         self.packs_dirty.store(true, Ordering::SeqCst);
     }
 
@@ -1143,6 +1166,7 @@ impl Host {
         let want: Vec<(String, J, J)> = {
             let g = self.eng();
             let refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+            let dirty = std::mem::take(&mut *self.py_dirty.lock().unwrap_or_else(|e| e.into_inner()));
             g.0.docs.iter().filter(|(k, e)| k.starts_with(PACK_PREFIX) && e.cls == PACK_CLASS).map(|(k, e)| {
                 let name = &k[PACK_PREFIX.len()..];
                 let active = g.1.pack_active(name);
@@ -1150,7 +1174,10 @@ impl Host {
                 let text = e.props.get("text").cloned().unwrap_or(J::Null);
                 let good = if active && !refusals.contains_key(name) { text } else { e.props.get("good_text").cloned().unwrap_or(J::Null) };
                 let by = g.1.granted_by(name).map(|b| json!(b)).unwrap_or(J::Null);
-                (k.clone(), json!(active), json!({"error": err.map(J::from).unwrap_or(J::Null), "good_text": good, "granted_by": by}))
+                // `py`: the pack that runs as Python, again when its text was written, and for an entity with no text (a folder pack) whenever it differs
+                let shown = if dirty.contains(name) || !e.props.contains_key("text") { g.1.pack_source(name).map(str::to_string).or_else(|| e.props.get("text").and_then(|t| t.as_str()).map(str::to_string)) } else { None };
+                let py = shown.and_then(|c| crate::pyc1f::c1f_to_python(&c).ok()).map(J::from);
+                (k.clone(), json!(active), json!({"error": err.map(J::from).unwrap_or(J::Null), "good_text": good, "granted_by": by, "py": py}))
             }).collect()
         };
         let ts = self.now();
@@ -1162,6 +1189,7 @@ impl Host {
             set("loaded", loaded);
             set("error", rest["error"].clone());
             set("good_text", rest["good_text"].clone());
+            if !rest["py"].is_null() { set("py", rest["py"].clone()); }
             set("granted_by", rest["granted_by"].clone());      // who wrote the grant, from the engine: never from the pack's own text
         }
     }
