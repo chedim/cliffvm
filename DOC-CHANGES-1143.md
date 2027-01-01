@@ -459,3 +459,11 @@ docs/cliffvm.md, where the writes to entities of other namespaces are described 
 - Version: the seat offers graphlink version 2 only and refuses a peer that does not speak it, and the batch form is part of the `wr` op of that version (graphlink-core 0.2.0 and later), so there is no link on which the seat falls back to one `wr` per write.
 - A peer program (graphlink-core) receives it as `Op::WrBatch { wid, writes }` from `Link::receive`, applies the writes as one run and sends `Op::Res { wid, refused }`; a peer that only matches `Op::Wr` does not see a batch and must add the arm. The frame: `{"op":"wr","wid":"7","writes":[{"id":"os::Process:x","prop":"argv","value":["/usr/bin/uname"]},{"id":"os::Process:x","prop":"cwd","value":"/tmp"}]}`.
 - graphlink docs/frames.md, the `wr` row: "the seat does not send it yet" becomes "the seat sends it for the writes of one writer in one turn to one peer".
+
+## 0.8.12: a value a peer pushes onto its own entity is a row of `changes(since)` (cliffvm `src/fields.rs` `Fields::apply_val`, `tests/peer_changes_1143.rs`)
+
+docs/cliffvm.md, where the change feed `changes(since)` is described (rows `{seq, eid, prop, new, by}` of the writes the seat decided on): add that **a value the owner of a namespace pushes onto an entity of its own (`hass::Sensor:kitchen.state`, a file of the fs peer) is a row too, with `by` the peer's namespace (`hass`)**, so the mind sees what a peer changes as it sees what a setter changes. Rules:
+
+- A row is made for each property whose pushed value DIFFERS from the one the entity holds; a push of the same value is no row. The first values of an entity that arrives are rows (each property went from nothing to a value); the arrival, retirement or refusal of the entity itself has no row.
+- The seat's own write to a peer's entity is not recorded by this path (it is the row its setter made, `by` the writer); the entities of the link's own bookkeeping (`<ns>::#meta:...`) and `VIRTUAL` classes are no rows, as before.
+- The feed keeps its 4096 rows; with a peer that mirrors many fast sensors the window of `changes(since)` is short, so a reader that is slower than the peer misses the rows that left it (membrane's mind reads it once a minute and keeps one case for each entity.property, docs/mind.md, "Changes").
