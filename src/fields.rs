@@ -2523,6 +2523,13 @@ impl Fields {
                     if old == v { continue; }
                     *seq += 1;
                     let w = Write { eid: eid.into(), prop: p, new: v, old, writer: "link:val".into(), chain: json!({}), seq: *seq };
+                    // a value the PEER pushed onto its own entity is a change the mind reads (`changes(since)`): `by` is the peer's namespace (the seat's own writes to it are its setters' rows)
+                    if let Some((ns, local)) = eid.split_once("::") {
+                        if !local.starts_with('#') && !core.docs.get(eid).map_or(false, |e| self.storage_of(&e.cls) == Storage::Virtual) {
+                            core.changes.push_back(json!({"seq": w.seq, "eid": w.eid, "prop": w.prop, "new": w.new, "by": ns}));
+                            while core.changes.len() > 4096 { core.changes.pop_front(); }
+                        }
+                    }
                     core.hear(w.clone(), None, now);
                     work.push_back(w);
                 }
