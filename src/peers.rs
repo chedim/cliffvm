@@ -64,7 +64,7 @@ struct Peer {
     /// a hello that failed its check: the link is closed and nothing the peer sends is taken
     refused: bool,
     /// the writes the seat sent this peer that it has not answered: wid -> the writer's entity (the peer's refusal goes back to it)
-    waiting: HashMap<String, String>,
+    waiting: HashMap<String, (String, usize)>,   // wid -> (the writer, how many of its writes the frame carried)
     /// the counter that names the seat's writes to this peer
     next_wid: u64,
     /// the SIGNAL channel (docs/signals.md): the peer subscribed (`signals`), the highest `seq` the seat has pushed, and the
@@ -216,6 +216,11 @@ fn v2_decl(o: &Map<String, J>, name: &str) -> Result<V2Decl, String> {
 }
 
 /// the versions the seat offers in its hello
+/// The peer's verdict of a frame that carried `n` writes of `by`: one refusal (with the reason) or nothing, and `n` fewer on its way (`outbox`).
+fn settle(h: &Host, by: &str, n: usize, refused: Option<String>) {
+    let rest = if let Some(why) = refused { h.refuse(by, why); n.saturating_sub(1) } else { n };
+    for _ in 0..rest { h.answered(by); }
+}
 fn supports() -> Vec<u32> { vec![V2] }
 
 fn epoch_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
@@ -439,15 +444,21 @@ impl Peers {
         self.route_new();
         // the writes setters made to entities of other namespaces: each goes to the peer that owns the namespace (the id on the wire has its namespace, as every other op)
         let mine: Vec<String> = self.list.iter().filter_map(|p| p.ns.clone()).collect();
+        // what ONE writer wrote in the turn to the entities of ONE peer goes as one frame: a single write as `wr`, several as `wr` with `writes` (the peer applies them whole, answers once)
+        let mut out: Vec<(usize, String, Vec<(String, String, J)>)> = vec![];
         for (id, prop, value, by) in h.take_forwarded(&|ns| mine.iter().any(|m| m == ns)) {
             let ns = id.split_once("::").map_or("", |x| x.0).to_string();
-            match self.list.iter_mut().find(|p| !p.gone && p.link.is_open() && p.ns.as_deref() == Some(ns.as_str())) {
-                Some(p) => {
-                    let wid = p.next_wid.to_string(); p.next_wid += 1;
-                    if let Ok(f) = p.link.send(vec![Op::Wr { wid: wid.clone(), id, prop, value }]) { p.say(&f); p.waiting.insert(wid, by); }
-                }
+            match self.list.iter().position(|p| !p.gone && p.link.is_open() && p.ns.as_deref() == Some(ns.as_str())) {
+                Some(i) => match out.iter_mut().find(|(j, w, _)| *j == i && *w == by) { Some((.., ws)) => ws.push((id, prop, value)), None => out.push((i, by, vec![(id, prop, value)])) },
                 None => h.refuse(&by, format!("refused: {ns} is not connected: nothing owns {id}, the write was not made")),
             }
+        }
+        for (i, by, mut writes) in out {
+            let p = &mut self.list[i];
+            let wid = p.next_wid.to_string(); p.next_wid += 1;
+            let n = writes.len();
+            let op = if n == 1 { let (id, prop, value) = writes.remove(0); Op::Wr { wid: wid.clone(), id, prop, value } } else { Op::WrBatch { wid: wid.clone(), writes } };
+            if let Ok(f) = p.link.send(vec![op]) { p.say(&f); p.waiting.insert(wid, (by, n)); }
         }
         for p in self.list.iter_mut() {
             p.supervise(h);
@@ -591,7 +602,7 @@ impl Peer {
             Event::Op(Op::Resync { have }) => { if let Some(r) = self.run2.as_mut() { r.owner.resync(&have, &SeatState { h }); } }
             Event::Op(Op::Wr { wid, id, prop, value }) => self.forwarded(h, wid, id, prop, value),
             // the peer's verdict of a write the seat sent it: a refusal is the writer's, as for any refused write
-            Event::Op(Op::Res { wid, refused }) => { if let Some(by) = self.waiting.remove(&wid) { match refused { Some(why) => h.refuse(&by, if why.starts_with("refused") { why } else { format!("refused: {why}") }), None => h.answered(&by) } } }
+            Event::Op(Op::Res { wid, refused }) => { if let Some((by, n)) = self.waiting.remove(&wid) { settle(h, &by, n, refused.map(|why| if why.starts_with("refused") { why } else { format!("refused: {why}") })) } }
             // the peer asks for the AUTHORED feed since a seq (a mind batching what changed): answer with a `page` of the rows the peer SUBSCRIBED to (its interest), not bounded: the feed is the whole graph and a mind does not want the seat's churn, and a page of the whole ring cannot cross the link
             Event::Op(Op::Changes { qid, since }) => {
                 let rows: Vec<J> = h.feed(since as i64).into_iter().filter(|r| {
@@ -760,7 +771,7 @@ impl Peer {
         self.gone = true;
         self.close_v2(h);
         if let Some(ns) = self.ns.clone() { h.set_linked(&ns, false); }
-        for (_, by) in std::mem::take(&mut self.waiting) { h.refuse(&by, format!("refused: {} left before it answered the write", self.ns.clone().unwrap_or_default())); }
+        for (_, (by, n)) in std::mem::take(&mut self.waiting) { settle(h, &by, n, Some(format!("refused: {} left before it answered the write", self.ns.clone().unwrap_or_default()))); }
         if let Some(eid) = self.eid() { h.write(&eid, "link", json!("gone"), WRITER); }
     }
 }
